@@ -6969,5 +6969,1560 @@ namespace UnityEngine
             self.assertFalse(_is_clean_code_ui_string(s), f"Should reject noisy string: {s!r}")
 
 
+class GodotUniversalGdcSceneAndRsrcV3Tests(unittest.TestCase):
+    def test_godot3_rsrc_v3_phash_smaz_and_rscc_patch_with_footer(self):
+        import zlib
+        from engines.godot.pck_parser import (
+            RSCC_MAGIC,
+            RSRC_MAGIC,
+            build_godot_translation_rsrc_blob,
+            extract_translation_resource_entries,
+            extract_translation_rsrc_details,
+            patch_godot_translation_rsrc_blob,
+        )
+
+        blob = build_godot_translation_rsrc_blob(
+            locale="en",
+            messages={
+                "MAIN_READY": "Click anywhere to start",
+                "DELETE_DATA_CONFIRM": "Are you sure?",
+                "UI_BACK": "back",
+            },
+            optimized=True,
+            godot_version=(3, 4, 4),
+            compress_smaz=True,
+        )
+        self.assertEqual(blob[-4:], RSRC_MAGIC)
+
+        details = extract_translation_rsrc_details(blob)
+        self.assertIsNotNone(details)
+        self.assertEqual(details["ver_format"], 3)
+        self.assertEqual(details["res_type"], "PHashTranslation")
+        self.assertEqual(len(details["entries"]), 3)
+        orig_hashes = [rec["key_hash"] for rec in details["slot_records"]]
+
+        patched = patch_godot_translation_rsrc_blob(
+            blob,
+            {0: "اضغط في أي مكان للبدء", 2: "رجوع"},
+            target_locale="ar",
+        )
+        self.assertIsNotNone(patched)
+        self.assertEqual(patched[-4:], RSRC_MAGIC)
+
+        re_details = extract_translation_rsrc_details(patched)
+        self.assertEqual(re_details["locale"], "ar")
+        self.assertEqual([rec["key_hash"] for rec in re_details["slot_records"]], orig_hashes)
+        re_vals = [v for _, v in re_details["entries"]]
+        self.assertIn("اضغط في أي مكان للبدء", re_vals)
+        self.assertIn("Are you sure?", re_vals)
+        self.assertIn("رجوع", re_vals)
+
+        # التحقق من فك ضغط RSCC (وضع zlib)
+        body_no_magic = blob[4:]
+        comp = zlib.compress(body_no_magic)
+        rscc_blob = (
+            RSCC_MAGIC
+            + struct.pack("<IIII", 1, 65536, len(body_no_magic), len(comp))
+            + comp
+        )
+        rscc_parsed = extract_translation_resource_entries(rscc_blob)
+        self.assertIsNotNone(rscc_parsed)
+        self.assertEqual(len(rscc_parsed[1]), 3)
+
+    def test_gdc_bytecode_sibling_diff_standalone_and_patching(self):
+        from engines.godot.gdscript_parser import (
+            build_gdc_bytecode_blob,
+            extract_translatable_gdc_entries,
+            is_safe_standalone_script_string,
+            parse_gdc_bytecode,
+            patch_gdc_bytecode,
+        )
+        from engines.godot.pck_parser import build_godot_pck_blob, parse_pck_header_and_entries
+
+        tokens = bytes([0x01, 0x82, 0x00, 0x00, 0x00, 0x04])
+        en_gdc = build_gdc_bytecode_blob(
+            ["Node", "raw_blocks"],
+            [
+                "screwdriver",
+                "numa_crying and not numa_quest_complete",
+                "You take the screwdriver.",
+                "yes",
+                "no",
+                42,
+            ],
+            tokens=tokens,
+        )
+        es_gdc = build_gdc_bytecode_blob(
+            ["Node", "raw_blocks"],
+            ["screwdriver", "numa_crying and not numa_quest_complete", "Tomas el destornillador.", "sí", "no", 42],
+            tokens=tokens,
+        )
+        fr_gdc = build_gdc_bytecode_blob(
+            ["Node", "raw_blocks"],
+            ["screwdriver", "numa_crying and not numa_quest_complete", "Vous prenez le tournevis.", "oui", "non", 42],
+            tokens=tokens,
+        )
+        ru_gdc = build_gdc_bytecode_blob(
+            ["Node", "raw_blocks"],
+            ["screwdriver", "numa_crying and not numa_quest_complete", "Вы берёте отвёртку.", "да", "нет", 42],
+            tokens=tokens,
+        )
+        standalone_gdc = build_gdc_bytecode_blob(
+            ["Node"],
+            [
+                "files/file",
+                ".save",
+                "content/room",
+                "^e4 d#4 e4",
+                "Button",
+                "Fadein",
+                "saving-ch",
+                "Options",
+                "Welcome to the forest.",
+            ],
+            tokens=tokens,
+        )
+
+        parsed_en = parse_gdc_bytecode(en_gdc)
+        self.assertIsNotNone(parsed_en)
+        self.assertEqual(parsed_en.tokens, tokens)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pck_path = os.path.join(tmp, "gdc_test.pck")
+            with open(pck_path, "wb") as f:
+                f.write(
+                    build_godot_pck_blob(
+                        {
+                            "res://scripts/dialog/all_dialog.gdc": en_gdc,
+                            "res://scripts/dialog/all_dialog_es.gdc": es_gdc,
+                            "res://scripts/dialog/all_dialog_fr.gdc": fr_gdc,
+                            "res://scripts/dialog/all_dialog_ru.gdc": ru_gdc,
+                            "res://scripts/standalone.gdc": standalone_gdc,
+                        },
+                        pack_format_version=1,
+                        godot_version=(3, 4, 4),
+                    )
+                )
+            pck_info = parse_pck_header_and_entries(pck_path)
+            by_path = {e.res_path: e for e in pck_info.entries}
+
+            is_sib, items, used_diff = extract_translatable_gdc_entries(
+                pck_info, by_path["res://scripts/dialog/all_dialog.gdc"]
+            )
+            self.assertFalse(is_sib)
+            self.assertTrue(used_diff)
+            vals = [v for _, _, v in items]
+            self.assertIn("You take the screwdriver.", vals)
+            self.assertIn("yes", vals)
+            self.assertIn("no", vals)
+            self.assertNotIn("screwdriver", vals)
+            self.assertNotIn("numa_crying and not numa_quest_complete", vals)
+
+            is_sib_es, items_es, _ = extract_translatable_gdc_entries(
+                pck_info, by_path["res://scripts/dialog/all_dialog_es.gdc"]
+            )
+            self.assertTrue(is_sib_es)
+            self.assertEqual(items_es, [])
+
+            _, standalone_items, standalone_diff = extract_translatable_gdc_entries(
+                pck_info, by_path["res://scripts/standalone.gdc"]
+            )
+            self.assertFalse(standalone_diff)
+            s_vals = [v for _, _, v in standalone_items]
+            self.assertEqual(s_vals, ["Options", "Welcome to the forest."])
+            self.assertFalse(is_safe_standalone_script_string("{él/ella/elle}"))
+
+            patched_en = patch_gdc_bytecode(en_gdc, {2: "أخذت المفك."})
+            re_parsed = parse_gdc_bytecode(patched_en)
+            self.assertIsNotNone(re_parsed)
+            self.assertEqual(re_parsed.tokens, tokens)
+            self.assertEqual(re_parsed.constants[0].value, "screwdriver")
+            self.assertEqual(re_parsed.constants[2].value, "أخذت المفك.")
+            self.assertEqual(re_parsed.constants[5].value, 42)
+
+    def test_gd_plaintext_dtl_and_dialogue_manager_extraction_and_patching(self):
+        from engines.godot.gdscript_parser import extract_translatable_gd_entries, patch_gd_script_text
+        from engines.godot.scene_parser import (
+            extract_dialogue_manager_entries,
+            extract_dtl_entries,
+            patch_dialogue_manager_text,
+            patch_dtl_text,
+        )
+
+        gd_src = (
+            "extends Control\n"
+            'const SCENE = preload("res://scenes/world.tscn")\n'
+            'var cfg = {"player_name": "Hero"}\n'
+            'func _ready():\n'
+            '\t$TitleLabel.text = "Press Start to Begin"\n'
+            '\tprint("debug: loaded")\n'
+            '\tvar msg = tr("A cold wind blows.")\n'
+        )
+        is_sib, gd_items, _, gd_spans = extract_translatable_gd_entries(
+            None, "res://scripts/menu.gd", raw_text=gd_src
+        )
+        self.assertFalse(is_sib)
+        gd_vals = [v for _, _, v in gd_items]
+        self.assertIn("Press Start to Begin", gd_vals)
+        self.assertIn("A cold wind blows.", gd_vals)
+        self.assertNotIn("player_name", gd_vals)
+        self.assertNotIn("debug: loaded", gd_vals)
+        self.assertNotIn("res://scenes/world.tscn", gd_vals)
+
+        idx_press = next(idx for idx, _, val in gd_items if val == "Press Start to Begin")
+        idx_wind = next(idx for idx, _, val in gd_items if val == "A cold wind blows.")
+        patched_gd = patch_gd_script_text(
+            gd_src,
+            gd_spans,
+            {idx_press: "اضغط ابدأ للبدء", idx_wind: "تهب ريح باردة."},
+        )
+        self.assertIn('$TitleLabel.text = "اضغط ابدأ للبدء"', patched_gd)
+        self.assertIn('tr("تهب ريح باردة.")', patched_gd)
+        self.assertIn('preload("res://scenes/world.tscn")', patched_gd)
+
+        dtl_src = (
+            "join Alice center\n"
+            "Alice (happy): Welcome to the cat cafe!\n"
+            "- Order coffee [if {coins} > 0]\n"
+            "[signal check_order]\n"
+        )
+        dtl_recs = extract_dtl_entries(dtl_src)
+        self.assertEqual([r[3] for r in dtl_recs], ["Welcome to the cat cafe!", "Order coffee"])
+        patched_dtl = patch_dtl_text(
+            dtl_src,
+            dtl_recs,
+            {dtl_recs[0][0]: "أهلاً بك في مقهى القطط!", dtl_recs[1][0]: "اطلب قهوة"},
+        )
+        self.assertIn("Alice (happy): أهلاً بك في مقهى القطط!", patched_dtl)
+        self.assertIn("- اطلب قهوة [if {coins} > 0]", patched_dtl)
+        self.assertIn("join Alice center", patched_dtl)
+
+        dm_src = (
+            "~ intro\n"
+            "if visited == false:\n"
+            "Nathan: Do you remember the key? [#k1]\n"
+            "- Check the drawer => drawer_node\n"
+            "=> END\n"
+        )
+        dm_recs = extract_dialogue_manager_entries(dm_src)
+        self.assertEqual([r[3] for r in dm_recs], ["Do you remember the key?", "Check the drawer"])
+        patched_dm = patch_dialogue_manager_text(
+            dm_src,
+            dm_recs,
+            {dm_recs[0][0]: "هل تتذكر المفتاح؟", dm_recs[1][0]: "افحص الدرج"},
+        )
+        self.assertIn("Nathan: هل تتذكر المفتاح؟ [#k1]", patched_dm)
+        self.assertIn("- افحص الدرج => drawer_node", patched_dm)
+
+    def test_tscn_multilang_subtrees_dedup_and_patching(self):
+        from engines.godot.scene_parser import extract_tscn_entries, patch_tscn_text
+
+        tscn_src = (
+            '[gd_scene load_steps=2 format=2]\n'
+            '[ext_resource path="res://scripts/flashback.gd" type="Script" id=1]\n\n'
+            '[sub_resource type="Animation" id=1]\n'
+            'tracks/0/path = NodePath("text:modulate")\n\n'
+            '[node name="root" type="Control"]\n\n'
+            '[node name="back_btn" type="Button" parent="."]\n'
+            'text = "back"\n\n'
+            '[node name="letter_a" type="Label" parent="."]\n'
+            'text = "A"\n\n'
+            '[node name="pronoun" type="Label" parent="."]\n'
+            'text = "PRONOUN1"\n\n'
+            '[node name="langs" type="Control" parent="."]\n\n'
+            '[node name="0" type="Control" parent="langs"]\n'
+            '[node name="lbl" type="RichTextLabel" parent="langs/0"]\n'
+            'bbcode_text = "You remember [u]the mountains[/u]."\n'
+            'text = "You remember the mountains."\n\n'
+            '[node name="1" type="Control" parent="langs"]\n'
+            '[node name="lbl" type="RichTextLabel" parent="langs/1"]\n'
+            'bbcode_text = "Recuerdas las montañas."\n'
+            'text = "Recuerdas las montañas."\n\n'
+            '[node name="2" type="Control" parent="langs"]\n'
+            '[node name="lbl" type="RichTextLabel" parent="langs/2"]\n'
+            'bbcode_text = "你想起了群山。"\n'
+            'text = "你想起了群山。"\n'
+        )
+        spans = extract_tscn_entries(tscn_src, covered_strings={"back"})
+        vals = [s.value for s in spans]
+        self.assertEqual(vals, ["You remember [u]the mountains[/u].", "You remember the mountains."])
+
+        patched = patch_tscn_text(
+            tscn_src,
+            spans,
+            {0: "تتذكر [u]الجبال[/u].", 1: "تتذكر الجبال."},
+        )
+        self.assertIn('bbcode_text = "تتذكر [u]الجبال[/u]."', patched)
+        self.assertIn('text = "تتذكر الجبال."', patched)
+        self.assertIn('bbcode_text = "Recuerdas las montañas."', patched)
+        self.assertIn('text = "back"', patched)
+        self.assertIn('tracks/0/path = NodePath("text:modulate")', patched)
+
+    def test_godot3_exported_pck_end_to_end_overrides_dedup_fonts_autoload_and_rollback(self):
+        from engines.godot.gdscript_parser import build_gdc_bytecode_blob, parse_gdc_bytecode
+        from engines.godot.pck_parser import (
+            build_godot_pck_blob,
+            build_godot_translation_rsrc_blob,
+            extract_translation_resource_entries,
+            parse_pck_header_and_entries,
+            read_pck_entry_bytes,
+        )
+
+        def _make_ecfg_binary() -> bytes:
+            entries = [
+                ("application/config/name", "PurrClone"),
+                ("autoload/Language", "*res://scripts/language.gd"),
+                ("locale/translations", "res://ui_translations.en.translation"),
+            ]
+            buf = bytearray(b"ECFG")
+            buf.extend(struct.pack("<I", len(entries)))
+            for k, v in entries:
+                kb = k.encode("utf-8")
+                buf.extend(struct.pack("<I", len(kb)))
+                buf.extend(kb)
+                vb_str = v.encode("utf-8") + b"\x00"
+                vdata = struct.pack("<II", 4, len(vb_str)) + vb_str
+                buf.extend(struct.pack("<I", len(vdata)))
+                buf.extend(vdata)
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "PurrClone.exe")
+            pck_path = os.path.join(tmp, "PurrClone.pck")
+            with open(exe_path, "wb") as f:
+                f.write(_make_minimal_x86_pe())
+
+            ui_en = build_godot_translation_rsrc_blob(
+                locale="en",
+                messages={"MAIN_READY": "Click to continue", "UI_QUIT": "Quit"},
+                optimized=True,
+                godot_version=(3, 4, 4),
+                compress_smaz=True,
+            )
+            tokens = bytes([0x01, 0x04])
+            all_en = build_gdc_bytecode_blob(
+                ["Node"], ["screwdriver", "numa_crying", "Hello, {bio.role_model}!"], tokens=tokens
+            )
+            all_es = build_gdc_bytecode_blob(
+                ["Node"], ["screwdriver", "numa_crying", "¡Hola, {bio.role_model}!"], tokens=tokens
+            )
+            all_ru = build_gdc_bytecode_blob(
+                ["Node"], ["screwdriver", "numa_crying", "Привет, {bio.role_model}!"], tokens=tokens
+            )
+            dead_gdc = build_gdc_bytecode_blob(
+                ["Node"], ["Unused backup dialogue line."], tokens=tokens
+            )
+            intro_tscn = (
+                '[gd_scene load_steps=2 format=2]\n'
+                '[ext_resource path="res://scripts/dialog/all_dialog.gd" type="Script" id=1]\n'
+                '[node name="intro" type="Control"]\n'
+                '[node name="sub1" type="Label" parent="."]\n'
+                'text = "A peaceful afternoon."\n'
+                '[node name="sub2" type="Label" parent="."]\n'
+                'text = "Follow the sound."\n'
+            ).encode("utf-8")
+            backup_tscn = (
+                '[gd_scene load_steps=2 format=2]\n'
+                '[ext_resource path="res://scripts/dialog/dead_backup.gd" type="Script" id=1]\n'
+                '[node name="bak" type="Control"]\n'
+                '[node name="lbl" type="Label" parent="."]\n'
+                'text = "Old unused screen."\n'
+            ).encode("utf-8")
+            temp_tscn = (
+                '[gd_scene load_steps=1 format=2]\n'
+                '[node name="tmp" type="Label"]\n'
+                'text = "Temporary test label."\n'
+            ).encode("utf-8")
+            dyn_tres = (
+                '[gd_resource type="DynamicFont" load_steps=2 format=2]\n'
+                '[ext_resource path="res://assets/fonts/FontA.ttf" type="DynamicFontData" id=1]\n'
+                '[resource]\n'
+                'size = 22\n'
+                'font_data = ExtResource( 1 )\n'
+            ).encode("utf-8")
+
+            with open(pck_path, "wb") as f:
+                f.write(
+                    build_godot_pck_blob(
+                        {
+                            "res://project.binary": _make_ecfg_binary(),
+                            "res://ui_translations.en.translation": ui_en,
+                            "res://scripts/dialog/all_dialog.gdc": all_en,
+                            "res://scripts/dialog/all_dialog_es.gdc": all_es,
+                            "res://scripts/dialog/all_dialog_ru.gdc": all_ru,
+                            "res://scripts/dialog/dead_backup.gdc": dead_gdc,
+                            "res://scenes/intro.tscn": intro_tscn,
+                            "res://dialog_backup.tscn": backup_tscn,
+                            "res://temp.tscn": temp_tscn,
+                            "res://assets/fonts/FontA.ttf": b"FAKE_TTF_A",
+                            "res://assets/fonts/FontB.otf": b"FAKE_OTF_B",
+                            "res://themes/dialog_font.tres": dyn_tres,
+                        },
+                        pack_format_version=1,
+                        godot_version=(3, 4, 4),
+                    )
+                )
+            orig_pck_sha = compute_sha256(pck_path)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace("Click to continue", "اضغط للمتابعة")
+                    .replace("Quit", "خروج")
+                    .replace("Hello", "مرحباً")
+                    .replace("A peaceful afternoon.", "ظهيرة هادئة.")
+                    .replace("Follow the sound.", "اتبع الصوت.")
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+
+            sel_rels = {c.relative_path for c in rep.selected_files}
+            self.assertIn("PurrClone.pck::res://ui_translations.en.translation", sel_rels)
+            self.assertIn("PurrClone.pck::res://scripts/dialog/all_dialog.gdc", sel_rels)
+            self.assertIn("PurrClone.pck::res://scenes/intro.tscn", sel_rels)
+            self.assertFalse(any("dead_backup.gdc" in r for r in sel_rels))
+            self.assertFalse(any("temp.tscn" in r for r in sel_rels))
+            self.assertFalse(any("dialog_backup.tscn" in r for r in sel_rels))
+
+            # التحقق من سلامة الأصل 100%
+            self.assertEqual(compute_sha256(pck_path), orig_pck_sha)
+
+            ar_trans = os.path.join(tmp, "arabic_l10n", "ui_translations.ar.translation")
+            ar_po = os.path.join(tmp, "arabic_l10n", "ui_translations.ar.po")
+            ov_en_trans = os.path.join(tmp, "arabic_l10n", "_pck_overrides", "ui_translations.en.translation")
+            ov_gdc = os.path.join(tmp, "arabic_l10n", "_pck_overrides", "scripts", "dialog", "all_dialog.gdc")
+            ov_tscn = os.path.join(tmp, "arabic_l10n", "_pck_overrides", "scenes", "intro.tscn")
+            autoload_gd = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
+            patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
+            override_cfg = os.path.join(tmp, "override.cfg")
+
+            for p in (ar_trans, ar_po, ov_en_trans, ov_gdc, ov_tscn, autoload_gd, patch_pck, override_cfg):
+                self.assertTrue(os.path.isfile(p), f"Missing output file: {p}")
+
+            with open(override_cfg, "r", encoding="utf-8") as f:
+                cfg_txt = f.read()
+            self.assertIn("[autoload]", cfg_txt)
+            self.assertIn('ArabicL10n="*res://arabic_l10n/arabic_autoload.gd"', cfg_txt)
+            self.assertNotIn("_pck_overrides", cfg_txt)
+            self.assertIn("res://arabic_l10n/ui_translations.ar.translation", cfg_txt)
+
+            patch_info = parse_pck_header_and_entries(patch_pck)
+            self.assertIsNotNone(patch_info)
+            p_by_res = {e.res_path: e for e in patch_info.entries}
+            for expected_res in (
+                "res://ui_translations.en.translation",
+                "res://scripts/dialog/all_dialog.gdc",
+                "res://scenes/intro.tscn",
+                "res://assets/fonts/FontA.ttf",
+                "res://assets/fonts/FontB.otf",
+                "res://arabic_l10n/arabic_autoload.gd",
+            ):
+                self.assertIn(expected_res, p_by_res)
+
+            # التحقق من إزالة التكرار للخطوط داخل arabic_patch.pck
+            self.assertEqual(
+                p_by_res["res://assets/fonts/FontA.ttf"].offset,
+                p_by_res["res://assets/fonts/FontB.otf"].offset,
+            )
+
+            # التحقق من محتوى .translation و .gdc داخل arabic_patch.pck
+            patched_tr_parsed = extract_translation_resource_entries(
+                read_pck_entry_bytes(patch_info, p_by_res["res://ui_translations.en.translation"])
+            )
+            self.assertRegex("\n".join(v for _, v in patched_tr_parsed[1]), r"[\uFE70-\uFEFF]")
+            patched_gdc_parsed = parse_gdc_bytecode(
+                read_pck_entry_bytes(patch_info, p_by_res["res://scripts/dialog/all_dialog.gdc"])
+            )
+            self.assertIsNotNone(patched_gdc_parsed)
+            self.assertEqual(patched_gdc_parsed.constants[0].value, "screwdriver")
+            self.assertIn("{bio.role_model}", patched_gdc_parsed.constants[2].value)
+            self.assertRegex(patched_gdc_parsed.constants[2].value, r"[\uFE70-\uFEFF]")
+
+            # Rollback الكامل
+            _, rb_warnings = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(rb_warnings, [])
+            for p in (ar_trans, ar_po, ov_en_trans, ov_gdc, ov_tscn, autoload_gd, patch_pck, override_cfg):
+                self.assertFalse(os.path.exists(p), f"File survived rollback: {p}")
+            self.assertEqual(compute_sha256(pck_path), orig_pck_sha)
+
+    def test_godot_dotted_placeholders_protection_and_shaping(self):
+        from engines.godot.scanner import is_translatable_value as godot_translatable
+
+        self.assertFalse(godot_translatable("k", "{bio.role_model}"))
+        line = "Meet {bio.role_model} at level {player.level:d}!"
+        masked = mask_line(line)
+        self.assertIn("{bio.role_model}", masked.placeholders)
+        self.assertIn("{player.level:d}", masked.placeholders)
+        unmasked, repairs = unmask_line(
+            masked.masked.replace("Meet", "قابل").replace("at level", "في المستوى"),
+            masked.placeholders,
+            masked.lead_ws,
+            masked.trail_ws,
+        )
+        self.assertEqual(repairs, 0)
+        self.assertEqual(verify_placeholders(masked.placeholders, unmasked), [])
+        shaped = process_text(unmasked)
+        self.assertIn("{bio.role_model}", shaped)
+        self.assertIn("{player.level:d}", shaped)
+
+    def test_godot_autoload_unconditional_fallback_and_guard_v3_and_v4(self):
+        import tempfile
+        from core.models import EngineInfo
+        from engines.godot.injector import ARABIC_AUTOLOAD_GD, ARABIC_DIR_NAME, GodotInjector
+
+        injector = GodotInjector()
+        slots = [
+            "font",
+            "normal_font",
+            "bold_font",
+            "italics_font",
+            "bold_italics_font",
+            "mono_font",
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp3:
+            eng3 = EngineInfo(engine_name="Godot 3", supported=True, game_dir=tmp3)
+            res3 = injector._deploy_runtime_autoload(
+                eng3,
+                font_res_path="res://arabic_l10n/arabic_font.tres",
+                raw_font_res_path="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+                custom_theme_res_path="res://themes/ui_theme.tres",
+                pck_font_paths=["res://assets/fonts/Krub-ExtraLight.ttf"],
+                pck_dynamic_font_tres_paths=["res://themes/ui_font_24.tres"],
+                has_game_autoloads=True,
+            )
+            self.assertEqual(res3, f"res://{ARABIC_DIR_NAME}/{ARABIC_AUTOLOAD_GD}")
+            gd3_path = os.path.join(tmp3, ARABIC_DIR_NAME, ARABIC_AUTOLOAD_GD)
+            with open(gd3_path, "r", encoding="utf-8") as fh:
+                gd3 = fh.read()
+            self.assertIn("func _ensure_dynamic_font_arabic(", gd3)
+            self.assertNotIn("get_fallback_count() == 0", gd3)
+            self.assertIn("df.add_fallback(_ar_font_data)", gd3)
+            self.assertIn("func _patch_theme_fonts(", gd3)
+            self.assertIn("language_changed", gd3)
+            self.assertIn("func _process(delta):", gd3)
+            for slot in slots:
+                self.assertIn(f'"{slot}"', gd3)
+
+        with tempfile.TemporaryDirectory() as tmp4:
+            eng4 = EngineInfo(
+                engine_name="Godot 4",
+                supported=True,
+                game_dir=tmp4,
+                requires_arabic_shaping=False,
+            )
+            res4 = injector._deploy_runtime_autoload(
+                eng4,
+                font_res_path="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+                raw_font_res_path="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+                custom_theme_res_path="res://themes/ui_theme.tres",
+                pck_font_paths=["res://assets/fonts/MainFont.ttf"],
+                pck_dynamic_font_tres_paths=["res://themes/ui_theme.tres"],
+                has_game_autoloads=True,
+            )
+            self.assertEqual(res4, f"res://{ARABIC_DIR_NAME}/{ARABIC_AUTOLOAD_GD}")
+            gd4_path = os.path.join(tmp4, ARABIC_DIR_NAME, ARABIC_AUTOLOAD_GD)
+            with open(gd4_path, "r", encoding="utf-8") as fh:
+                gd4 = fh.read()
+            self.assertIn("func _ensure_font_arabic(", gd4)
+            self.assertIn("FontVariation", gd4)
+            self.assertIn("func _patch_theme_fonts(", gd4)
+            self.assertIn("language_changed", gd4)
+            self.assertIn("func _process(delta: float)", gd4)
+            for slot in slots:
+                self.assertIn(f'"{slot}"', gd4)
+
+    def test_godot_standalone_script_filter_rejects_native_language_labels(self):
+        from engines.godot.gdscript_parser import is_safe_standalone_script_string
+
+        for native_label in (
+            "español (españa)",
+            "français",
+            "português (brasil)",
+            "norsk (bokmål)",
+        ):
+            self.assertFalse(
+                is_safe_standalone_script_string(native_label),
+                msg=f"Should reject native language label: {native_label}",
+            )
+        self.assertTrue(is_safe_standalone_script_string("Press any button to continue."))
+
+    def test_gdc_and_gd_token_context_protects_node_lookups_match_anims_and_shared_constants(self):
+        from core.models import EngineInfo
+        from engines.godot.gdscript_parser import (
+            build_gdc_bytecode_blob,
+            extract_translatable_gd_entries,
+            extract_translatable_gdc_entries,
+        )
+        from engines.godot.injector import ARABIC_AUTOLOAD_GD, ARABIC_DIR_NAME, GodotInjector
+        from engines.godot.pck_parser import build_godot_pck_blob, parse_pck_header_and_entries
+
+        identifiers = [
+            "spot", "name", "add_phrase", "find_node", "get_node",
+            "animation_player", "play", "change_bus_volume", "AudioServer",
+            "get_bus_index", "connect", "emit_signal", "x", "d",
+            "npc_reference", "npc_references", "phrase_text", "PlayGameButton",
+            "text", "close_button", "chapter_name", "String", "description",
+            "ui", "show_comment", "pressed", "self", "MyHandler",
+        ]
+        id_idx = {nm: idx for idx, nm in enumerate(identifiers)}
+        constants = [
+            "Albert",                                           # 0 (1-byte 0x02!)
+            "Bar",                                              # 1
+            "Buttons and Labels",                               # 2
+            "Pointer",                                          # 3
+            "Solvers",                                          # 4
+            "Bags",                                             # 5
+            "Edward",                                           # 6
+            "Oberon",                                           # 7
+            "Title",                                            # 8
+            "Welcome to the forest.",                           # 9
+            "Intro",                                            # 10
+            "New Anim",                                         # 11
+            "Master",                                           # 12
+            "Effects",                                          # 13
+            "MyHandler",                                        # 14
+            "Done",                                             # 15
+            "anim finished!",                                   # 16
+            "Ready",                                            # 17
+            "First",                                            # 18
+            "Second",                                           # 19
+            "Key",                                              # 20
+            "Sebastian",                                        # 21
+            "Edmund",                                           # 22
+            "NEW GAME",                                         # 23
+            "CONTINUE",                                         # 24
+            "Close",                                            # 25
+            "Prologue",                                         # 26
+            "Two bags filled with coins and gems.",             # 27
+            "This clue has been added to the Thinking Panel.",  # 28
+            "pressed",                                          # 29
+        ]
+
+        def enc(t: int, d: int = 0) -> bytes:
+            if t in (1, 2) and d == 0:
+                return bytes([t])
+            if d:
+                return struct.pack("<I", (t & 0x7F) | 0x80 | (d << 8))
+            return bytes([t])
+
+        def tid(name: str) -> bytes:
+            return enc(1, id_idx[name])
+
+        def tconst(idx: int) -> bytes:
+            return enc(2, idx)
+
+        NL = enc(89)
+        TOK_IN, TOK_EQ, TOK_ASSIGN = enc(6), enc(7), enc(23)
+        TOK_LBR, TOK_RBR = enc(76), enc(77)
+        TOK_LCU, TOK_RCU = enc(78), enc(79)
+        TOK_LPR, TOK_RPR = enc(80), enc(81)
+        TOK_COMMA, TOK_DOT, TOK_COLON, TOK_DOLLAR = enc(82), enc(84), enc(86), enc(87)
+        TOK_SELF, TOK_BTYPE_STR, TOK_BFUNC_PRINT = enc(3), enc(4, 4), struct.pack("<I", 5 | 0x80 | (63 << 8))
+
+        tok_buf = bytearray()
+        # match spot.name: "Albert": add_phrase(spot, "Albert")  (const[0] shared across match + call!)
+        tok_buf += enc(47) + tid("spot") + TOK_DOT + tid("name") + TOK_COLON + NL
+        tok_buf += tconst(0) + TOK_COLON + tid("add_phrase") + TOK_LPR + tid("spot") + TOK_COMMA + tconst(0) + TOK_RPR + NL
+        # "Bags": pass
+        tok_buf += tconst(5) + TOK_COLON + enc(45) + NL
+        # "Edward", "Oberon": pass
+        tok_buf += tconst(6) + TOK_COMMA + tconst(7) + TOK_COLON + enc(45) + NL
+        # find_node("Bar"), find_node("Buttons and Labels"), get_node("Pointer"), $"Solvers"
+        tok_buf += tid("find_node") + TOK_LPR + tconst(1) + TOK_RPR + NL
+        tok_buf += tid("find_node") + TOK_LPR + tconst(2) + TOK_RPR + NL
+        tok_buf += tid("get_node") + TOK_LPR + tconst(3) + TOK_RPR + NL
+        tok_buf += TOK_DOLLAR + tconst(4) + NL
+        # {"Title": "Welcome to the forest."}
+        tok_buf += enc(59) + tid("d") + TOK_ASSIGN + TOK_LCU + tconst(8) + TOK_COLON + tconst(9) + TOK_RCU + NL
+        # animation_player.play("Intro"), animation_player.play("New Anim")
+        tok_buf += tid("animation_player") + TOK_DOT + tid("play") + TOK_LPR + tconst(10) + TOK_RPR + NL
+        tok_buf += tid("animation_player") + TOK_DOT + tid("play") + TOK_LPR + tconst(11) + TOK_RPR + NL
+        # change_bus_volume("Master"), AudioServer.get_bus_index("Effects")
+        tok_buf += tid("change_bus_volume") + TOK_LPR + tconst(12) + TOK_RPR + NL
+        tok_buf += tid("AudioServer") + TOK_DOT + tid("get_bus_index") + TOK_LPR + tconst(13) + TOK_RPR + NL
+        # connect("pressed", self, "MyHandler"), emit_signal("Done"), print("anim finished!")
+        tok_buf += tid("connect") + TOK_LPR + tconst(29) + TOK_COMMA + TOK_SELF + TOK_COMMA + tconst(14) + TOK_RPR + NL
+        tok_buf += tid("emit_signal") + TOK_LPR + tconst(15) + TOK_RPR + NL
+        tok_buf += TOK_BFUNC_PRINT + TOK_LPR + tconst(16) + TOK_RPR + NL
+        # if x == "Ready": pass ; if x in ["First", "Second"]: pass ; d["Key"]
+        tok_buf += enc(38) + tid("x") + TOK_EQ + tconst(17) + TOK_COLON + enc(45) + NL
+        tok_buf += enc(38) + tid("x") + TOK_IN + TOK_LBR + tconst(18) + TOK_COMMA + tconst(19) + TOK_RBR + TOK_COLON + enc(45) + NL
+        tok_buf += tid("d") + TOK_LBR + tconst(20) + TOK_RBR + NL
+        # spot.npc_reference = "Oberon", const npc_references = ["Edward", "Oberon"], var phrase_text = ["Sebastian", "Edmund"]
+        tok_buf += tid("spot") + TOK_DOT + tid("npc_reference") + TOK_ASSIGN + tconst(7) + NL
+        tok_buf += enc(58) + tid("npc_references") + TOK_ASSIGN + TOK_LBR + tconst(6) + TOK_COMMA + tconst(7) + TOK_RBR + NL
+        tok_buf += enc(59) + tid("phrase_text") + TOK_ASSIGN + TOK_LBR + tconst(21) + TOK_COMMA + tconst(22) + TOK_RBR + NL
+        # Safe UI/text assignments & calls:
+        tok_buf += TOK_DOLLAR + tid("PlayGameButton") + TOK_DOT + tid("text") + TOK_ASSIGN + tconst(23) + NL
+        tok_buf += TOK_DOLLAR + tid("PlayGameButton") + TOK_DOT + tid("text") + TOK_ASSIGN + tconst(24) + NL
+        tok_buf += tid("close_button") + TOK_DOT + tid("text") + TOK_ASSIGN + tconst(25) + NL
+        tok_buf += enc(58) + tid("chapter_name") + TOK_COLON + TOK_BTYPE_STR + TOK_ASSIGN + tconst(26) + NL
+        tok_buf += tid("spot") + TOK_DOT + tid("description") + TOK_ASSIGN + tconst(27) + NL
+        tok_buf += tid("ui") + TOK_DOT + tid("show_comment") + TOK_LPR + tconst(28) + TOK_RPR + NL
+        tok_buf += enc(96)
+
+        main_gdc = build_gdc_bytecode_blob(identifiers, constants, tokens=bytes(tok_buf), version=13)
+        analytics_gdc = build_gdc_bytecode_blob(
+            ["post_event"],
+            ["Game launched", "wrong solution"],
+            tokens=enc(1, 0) + TOK_LPR + tconst(0) + TOK_RPR + NL + enc(96),
+            version=13,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pck_path = os.path.join(tmp, "ctx_test.pck")
+            with open(pck_path, "wb") as f:
+                f.write(
+                    build_godot_pck_blob(
+                        {
+                            "res://ui_main.gdc": main_gdc,
+                            "res://analytics.gdc": analytics_gdc,
+                        },
+                        pack_format_version=1,
+                        godot_version=(3, 4, 4),
+                    )
+                )
+            pck_info = parse_pck_header_and_entries(pck_path)
+            by_path = {e.res_path: e for e in pck_info.entries}
+
+            _, gdc_items, used_diff = extract_translatable_gdc_entries(pck_info, by_path["res://ui_main.gdc"])
+            self.assertFalse(used_diff)
+            gdc_vals = [v for _, _, v in gdc_items]
+            self.assertEqual(
+                set(gdc_vals),
+                {
+                    "Welcome to the forest.",
+                    "NEW GAME",
+                    "CONTINUE",
+                    "Close",
+                    "Prologue",
+                    "Two bags filled with coins and gems.",
+                    "This clue has been added to the Thinking Panel.",
+                },
+            )
+            _, analytics_items, _ = extract_translatable_gdc_entries(pck_info, by_path["res://analytics.gdc"])
+            self.assertEqual(analytics_items, [])
+
+        gd_src = (
+            "extends Control\n"
+            'const npc_references: Array[String] = ["Edward", "Oberon"]\n'
+            'var phrase_text: Array = ["Sebastian"]\n'
+            "func _ready():\n"
+            '\tconnect("pressed", self, "MyHandler")\n'
+            '\t$Tween.interpolate_property(self, "rect_position", Vector2.ZERO, Vector2.ONE, 0.2)\n'
+            '\t$AnimationPlayer.play("New Anim")\n'
+            '\tAudioServer.get_bus_index("Master")\n'
+            '\tmatch name:\n'
+            '\t\t"Bags":\n'
+            '\t\t\tpass\n'
+            '\tif x == "Ready" or x in ["First", "Second"]:\n'
+            '\t\tpass\n'
+            '\tspot.npc_reference = "Edward"\n'
+            '\t$PlayGameButton.text = "CONTINUE"\n'
+            '\tclose_button.text = "Close"\n'
+            '\tvar s = tr("Options")\n'
+            '\tspot.description = "Two bags filled with coins and gems."\n'
+        )
+        _, gd_items, _, _ = extract_translatable_gd_entries(None, "res://scripts/ui.gd", raw_text=gd_src)
+        gd_vals = [v for _, _, v in gd_items]
+        self.assertEqual(
+            set(gd_vals),
+            {
+                "CONTINUE",
+                "Close",
+                "Options",
+                "Two bags filled with coins and gems.",
+            },
+        )
+
+        # التحقق من وجود حماية is_instance_valid في arabic_autoload.gd لـ Godot 3 و 4
+        injector = GodotInjector()
+        for eng_name in ("Godot 3", "Godot 4"):
+            with tempfile.TemporaryDirectory() as tmp_auto:
+                eng = EngineInfo(
+                    engine_name=eng_name,
+                    supported=True,
+                    game_dir=tmp_auto,
+                    requires_arabic_shaping=(eng_name == "Godot 3"),
+                )
+                injector._deploy_runtime_autoload(
+                    eng,
+                    font_res_path="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+                    raw_font_res_path="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+                    has_game_autoloads=True,
+                )
+                with open(os.path.join(tmp_auto, ARABIC_DIR_NAME, ARABIC_AUTOLOAD_GD), "r", encoding="utf-8") as fh:
+                    autoload_txt = fh.read()
+                self.assertIn("is_instance_valid(root)", autoload_txt)
+                self.assertIn("is_instance_valid(node)", autoload_txt)
+
+
+class GodotPckV3V4AndDialogicTests(unittest.TestCase):
+    """اختبارات حزم Godot 4.5–4.7+ (PCK v3/v4) وحوارات Dialogic والخطوط المستوردة."""
+
+    def test_godot_pck_v3_and_v4_standalone_embedded_and_encrypted_dir(self):
+        from engines.godot.pck_parser import (
+            PCK_MAGIC,
+            _PACK_DIR_ENCRYPTED_FLAG,
+            _PACK_REL_FILEBASE_FLAG,
+            build_godot_pck_blob,
+            parse_pck_header_and_entries,
+            read_pck_entry_bytes,
+        )
+
+        shared_blob = b"IDENTICAL_RESOURCE_PAYLOAD_" * 5
+        files = {
+            "res://data/a.txt": b"Hello Godot 4.7",
+            "res://data/b_dup.txt": shared_blob,
+            "res://data/c_dup.txt": shared_blob,
+            "data/empty.txt": b"",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for fmt_ver, godot_ver in ((3, (4, 5, 1)), (4, (4, 7, 1))):
+                standalone_path = os.path.join(tmp, f"game_v{fmt_ver}.pck")
+                standalone_blob = build_godot_pck_blob(
+                    files,
+                    pack_format_version=fmt_ver,
+                    godot_version=godot_ver,
+                )
+                self.assertEqual(standalone_blob[:4], PCK_MAGIC)
+                with open(standalone_path, "wb") as f:
+                    f.write(standalone_blob)
+
+                embedded_path = os.path.join(tmp, f"game_v{fmt_ver}.exe")
+                embedded_blob = build_godot_pck_blob(
+                    files,
+                    pack_format_version=fmt_ver,
+                    godot_version=godot_ver,
+                    embedded_exe_prefix=_make_minimal_x64_pe() + (b"\x90" * 512),
+                )
+                with open(embedded_path, "wb") as f:
+                    f.write(embedded_blob)
+
+                for container_path, expected_embedded in (
+                    (standalone_path, False),
+                    (embedded_path, True),
+                ):
+                    info = parse_pck_header_and_entries(container_path)
+                    self.assertIsNotNone(info)
+                    self.assertEqual(info.is_embedded, expected_embedded)
+                    self.assertEqual(info.pack_format_version, fmt_ver)
+                    self.assertEqual((info.godot_major, info.godot_minor, info.godot_patch), godot_ver)
+                    self.assertTrue(info.flags & _PACK_REL_FILEBASE_FLAG)
+                    self.assertEqual(info.files_base, 112)
+                    self.assertGreater(info.dir_offset, info.files_base)
+                    self.assertEqual(info.dir_offset % 16, 0)
+                    self.assertFalse(info.dir_encrypted)
+
+                    by_res = {e.res_path: e for e in info.entries}
+                    self.assertEqual(
+                        set(by_res.keys()),
+                        {
+                            "res://data/a.txt",
+                            "res://data/b_dup.txt",
+                            "res://data/c_dup.txt",
+                            "res://data/empty.txt",
+                        },
+                    )
+                    self.assertEqual(by_res["res://data/b_dup.txt"].offset, by_res["res://data/c_dup.txt"].offset)
+                    for rp, expected_bytes in {
+                        "res://data/a.txt": files["res://data/a.txt"],
+                        "res://data/b_dup.txt": shared_blob,
+                        "res://data/c_dup.txt": shared_blob,
+                        "res://data/empty.txt": b"",
+                    }.items():
+                        self.assertEqual(read_pck_entry_bytes(info, by_res[rp]), expected_bytes)
+
+            enc_v4_path = os.path.join(tmp, "encrypted_v4.pck")
+            enc_hdr = bytearray(
+                build_godot_pck_blob(
+                    {"res://data/a.txt": b"secret"},
+                    pack_format_version=4,
+                    godot_version=(4, 7, 1),
+                )
+            )
+            struct.pack_into("<I", enc_hdr, 20, _PACK_DIR_ENCRYPTED_FLAG | _PACK_REL_FILEBASE_FLAG)
+            with open(enc_v4_path, "wb") as f:
+                f.write(enc_hdr)
+
+            enc_info = parse_pck_header_and_entries(enc_v4_path)
+            self.assertIsNotNone(enc_info)
+            self.assertTrue(enc_info.dir_encrypted)
+            self.assertEqual(enc_info.entries, [])
+
+    def test_godot47_pck_v4_dialogic_dtl_addons_filter_imported_fonts_and_rollback(self):
+        from engines.godot.pck_parser import (
+            build_godot_pck_blob,
+            parse_pck_header_and_entries,
+            read_pck_entry_bytes,
+        )
+
+        def _make_ecfg_v4() -> bytes:
+            entries = [
+                ("application/config/name", "The Outplace"),
+                ("autoload/Dialogic", "*uid://ds2q0uclmolvu"),
+                ("autoload/Keychain", "*uid://dgiia2xg7fsud"),
+            ]
+            buf = bytearray(b"ECFG")
+            buf.extend(struct.pack("<I", len(entries)))
+            for k, v in entries:
+                kb = k.encode("utf-8")
+                buf.extend(struct.pack("<I", len(kb)))
+                buf.extend(kb)
+                vb = v.encode("utf-8") + b"\x00"
+                vdata = struct.pack("<II", 4, len(vb)) + vb
+                buf.extend(struct.pack("<I", len(vdata)))
+                buf.extend(vdata)
+            return bytes(buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "The Outplace.exe")
+            pck_path = os.path.join(tmp, "The Outplace.pck")
+            with open(exe_path, "wb") as f:
+                f.write(_make_minimal_x64_pe())
+
+            report_dtl = (
+                "Do you want to report this as an anomaly?\n"
+                "- Yes\n"
+                '\t[signal arg="report_object"]\n'
+                "- No\n"
+            ).encode("utf-8")
+            librarian_dtl = (
+                "join Librarian center\n"
+                "Librarian: If you look closely, you will see it.\n"
+            ).encode("utf-8")
+            addon_en_po = (
+                'msgid ""\n'
+                'msgstr ""\n'
+                '"Language: en\\n"\n\n'
+                'msgid "OK"\n'
+                'msgstr "OK"\n'
+            ).encode("utf-8")
+            addon_el_po = (
+                'msgid ""\n'
+                'msgstr ""\n'
+                '"Language: el_GR\\n"\n\n'
+                'msgid "OK"\n'
+                'msgstr "Εντάξει"\n'
+            ).encode("utf-8")
+            font_import = (
+                "[remap]\n\n"
+                'importer="font_data_dynamic"\n'
+                'type="FontFile"\n'
+                'path="res://.godot/imported/PixeloidSans.ttf-abc.fontdata"\n'
+            ).encode("utf-8")
+
+            with open(pck_path, "wb") as f:
+                f.write(
+                    build_godot_pck_blob(
+                        {
+                            "res://project.binary": _make_ecfg_v4(),
+                            "res://data/timelines/report_object.dtl": report_dtl,
+                            "res://data/timelines/librarian.dtl": librarian_dtl,
+                            "res://addons/keychain/translations/en.po": addon_en_po,
+                            "res://addons/keychain/translations/el_GR.po": addon_el_po,
+                            "res://assets/font/PixeloidSans.ttf.import": font_import,
+                        },
+                        pack_format_version=4,
+                        godot_version=(4, 7, 1),
+                    )
+                )
+            orig_pck_sha = compute_sha256(pck_path)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace(
+                        "Do you want to report this as an anomaly?",
+                        "هل تريد الإبلاغ عن هذا كشذوذ؟",
+                    )
+                    .replace("Yes", "نعم")
+                    .replace("No", "لا")
+                    .replace(
+                        "If you look closely, you will see it.",
+                        "إذا نظرت عن كثب، فستراه.",
+                    )
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertEqual(rep.engine.engine_name, "Godot 4")
+            self.assertEqual(rep.engine.scripting_backend, "GDScript (4.7.1)")
+            self.assertFalse(rep.engine.requires_arabic_shaping)
+
+            sel_rels = {c.relative_path for c in rep.selected_files}
+            self.assertEqual(
+                sel_rels,
+                {
+                    "The Outplace.pck::res://data/timelines/report_object.dtl",
+                    "The Outplace.pck::res://data/timelines/librarian.dtl",
+                },
+            )
+            self.assertFalse(any("addons/keychain" in r for r in sel_rels))
+            self.assertEqual(compute_sha256(pck_path), orig_pck_sha)
+
+            patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
+            autoload_gd = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
+            override_cfg = os.path.join(tmp, "override.cfg")
+            font_ttf = os.path.join(tmp, "arabic_l10n", "IBMPlexSansArabic-Regular.ttf")
+            for expected_path in (patch_pck, autoload_gd, override_cfg, font_ttf):
+                self.assertTrue(os.path.isfile(expected_path), f"Missing output: {expected_path}")
+
+            patch_info = parse_pck_header_and_entries(patch_pck)
+            self.assertIsNotNone(patch_info)
+            self.assertEqual(patch_info.pack_format_version, 4)
+            p_by_res = {e.res_path: e for e in patch_info.entries}
+            self.assertIn("res://data/timelines/report_object.dtl", p_by_res)
+            self.assertIn("res://data/timelines/librarian.dtl", p_by_res)
+            self.assertNotIn("res://assets/font/PixeloidSans.ttf", p_by_res)
+
+            patched_report = read_pck_entry_bytes(
+                patch_info, p_by_res["res://data/timelines/report_object.dtl"]
+            ).decode("utf-8")
+            self.assertIn("هل تريد الإبلاغ عن هذا كشذوذ؟", patched_report)
+            self.assertIn("- نعم", patched_report)
+            self.assertIn("- لا", patched_report)
+            self.assertIn('\t[signal arg="report_object"]', patched_report)
+
+            patched_librarian = read_pck_entry_bytes(
+                patch_info, p_by_res["res://data/timelines/librarian.dtl"]
+            ).decode("utf-8")
+            self.assertIn("join Librarian center", patched_librarian)
+            self.assertIn("Librarian: إذا نظرت عن كثب، فستراه.", patched_librarian)
+
+            with open(autoload_gd, "r", encoding="utf-8") as fh:
+                gd_txt = fh.read()
+            self.assertIn("load_dynamic_font", gd_txt)
+            self.assertIn("Array[Font]", gd_txt)
+            self.assertIn("ThemeDB", gd_txt)
+            self.assertIn("res://assets/font/PixeloidSans.ttf", gd_txt)
+            patch_fn_body = gd_txt.split("func _patch_cached_fonts() -> void:", 1)[1].split("func _reapply_all()", 1)[0]
+            self.assertNotIn("CACHE_MODE_REPLACE", patch_fn_body)
+
+            _, rb_warnings = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(rb_warnings, [])
+            for expected_path in (patch_pck, autoload_gd, override_cfg, font_ttf):
+                self.assertFalse(os.path.exists(expected_path), f"Survived rollback: {expected_path}")
+            self.assertEqual(compute_sha256(pck_path), orig_pck_sha)
+
+    def test_godot47_binary_scn_remap_dch_po_generation_and_autoload_runtime(self):
+        from engines.godot.pck_parser import (
+            RSRC_MAGIC,
+            _pack_rsrc_str,
+            build_godot_pck_blob,
+            parse_pck_header_and_entries,
+            read_pck_entry_bytes,
+        )
+
+        def _build_minimal_godot4_scn_rsrc(nodes_spec) -> bytes:
+            names: list = []
+            name_map: dict = {}
+
+            def _name_idx(s: str) -> int:
+                if s not in name_map:
+                    name_map[s] = len(names)
+                    names.append(s)
+                return name_map[s]
+
+            variants_blobs: list = []
+
+            def _add_variant(kind: str, val) -> int:
+                idx = len(variants_blobs)
+                if kind == "STRING":
+                    variants_blobs.append(struct.pack("<I", 5) + _pack_rsrc_str(str(val)))
+                elif kind == "STRING_NAME":
+                    variants_blobs.append(struct.pack("<I", 44) + _pack_rsrc_str(str(val)))
+                elif kind == "NODE_PATH":
+                    variants_blobs.append(
+                        struct.pack("<IHHI", 22, 1, 0, 0x80000000) + _pack_rsrc_str(str(val))
+                    )
+                elif kind == "PV2":
+                    variants_blobs.append(struct.pack("<II4f", 37, 2, 0.0, 0.0, 10.0, 20.0))
+                else:
+                    raise ValueError(f"Unsupported test variant kind: {kind}")
+                return idx
+
+            nodes_ints: list = []
+            for parent_idx, node_type, node_name, props in nodes_spec:
+                t_idx = _name_idx(node_type)
+                n_idx = _name_idx(node_name)
+                nodes_ints.extend([parent_idx, -1 if parent_idx == -1 else 0, t_idx, n_idx, -1, len(props)])
+                for prop_name, kind, val in props:
+                    pn = _name_idx(prop_name)
+                    pv = _add_variant(kind, val)
+                    nodes_ints.extend([pn, pv])
+                nodes_ints.append(0)
+
+            hdr = bytearray()
+            hdr.extend(RSRC_MAGIC)
+            hdr.extend(struct.pack("<IIIII", 0, 0, 4, 7, 6))
+            hdr.extend(_pack_rsrc_str("PackedScene"))
+            hdr.extend(struct.pack("<Q", 0))  # importmd_ofs
+            hdr.extend(struct.pack("<IQ", 3, 0))  # flags, uid
+            hdr.extend(b"\x00" * (11 * 4))
+            hdr.extend(struct.pack("<I", 1))
+            hdr.extend(_pack_rsrc_str("_bundled"))
+            hdr.extend(struct.pack("<II", 0, 1))
+            hdr.extend(_pack_rsrc_str("local://PackedScene_test"))
+            ofs_pos = len(hdr)
+            hdr.extend(struct.pack("<Q", 0))
+            body_ofs = len(hdr)
+            struct.pack_into("<Q", hdr, ofs_pos, body_ofs)
+
+            body = bytearray()
+            body.extend(_pack_rsrc_str("PackedScene"))
+            body.extend(struct.pack("<I", 1))
+            body.extend(struct.pack("<II", 0, 26))  # _bundled: DICT
+            body.extend(struct.pack("<I", 5))  # 5 dict entries
+
+            body.extend(struct.pack("<I", 5) + _pack_rsrc_str("names"))
+            body.extend(struct.pack("<II", 34, len(names)))
+            for nm in names:
+                body.extend(_pack_rsrc_str(nm))
+
+            body.extend(struct.pack("<I", 5) + _pack_rsrc_str("variants"))
+            body.extend(struct.pack("<II", 30, len(variants_blobs)))
+            for vb in variants_blobs:
+                body.extend(vb)
+
+            body.extend(struct.pack("<I", 5) + _pack_rsrc_str("node_count"))
+            body.extend(struct.pack("<Ii", 3, len(nodes_spec)))
+
+            body.extend(struct.pack("<I", 5) + _pack_rsrc_str("nodes"))
+            body.extend(struct.pack("<II", 32, len(nodes_ints)))
+            for ni in nodes_ints:
+                body.extend(struct.pack("<i", ni))
+
+            body.extend(struct.pack("<I", 5) + _pack_rsrc_str("version"))
+            body.extend(struct.pack("<Ii", 3, 3))
+
+            body.extend(RSRC_MAGIC)
+            return bytes(hdr) + bytes(body)
+
+        def _make_ecfg_v4() -> bytes:
+            entries = [
+                ("application/config/name", "The Outplace"),
+                ("autoload/Dialogic", "*uid://ds2q0uclmolvu"),
+            ]
+            buf = bytearray(b"ECFG")
+            buf.extend(struct.pack("<I", len(entries)))
+            for k, v in entries:
+                kb = k.encode("utf-8")
+                buf.extend(struct.pack("<I", len(kb)))
+                buf.extend(kb)
+                vb = v.encode("utf-8") + b"\x00"
+                vdata = struct.pack("<II", 4, len(vb)) + vb
+                buf.extend(struct.pack("<I", len(vdata)))
+                buf.extend(vdata)
+            return bytes(buf)
+
+        menu_scn = _build_minimal_godot4_scn_rsrc(
+            [
+                (-1, "Control", "Menu", [("polygon", "PV2", None)]),
+                (
+                    0,
+                    "Button",
+                    "PlayButton",
+                    [
+                        ("theme_type_variation", "STRING_NAME", "FirstButton"),
+                        ("focus_neighbor_top", "NODE_PATH", "../ExitButton"),
+                        ("text", "STRING", "Play"),
+                    ],
+                ),
+                (0, "Button", "ExitButton", [("text", "STRING", "Exit game")]),
+                (0, "Control", "langs", []),
+                (3, "Control", "0", []),
+                (4, "Label", "lbl", [("text", "STRING", "Start now")]),
+                (3, "Control", "1", []),
+                (6, "Label", "lbl", [("text", "STRING", "Empezar ahora")]),
+                (3, "Control", "2", []),
+                (8, "Label", "lbl", [("text", "STRING", "现在开始")]),
+            ]
+        )
+        controls_scn = _build_minimal_godot4_scn_rsrc(
+            [
+                (-1, "Control", "Controls", []),
+                (0, "Button", "ReturnButton", [("text", "STRING", "Return")]),
+            ]
+        )
+        addon_editor_scn = _build_minimal_godot4_scn_rsrc(
+            [
+                (-1, "Control", "Editor", []),
+                (0, "Button", "AddonBtn", [("text", "STRING", "Addon Editor Button")]),
+            ]
+        )
+
+        mayor_dch = (
+            '{\n'
+            '"@path": "res://addons/dialogic/Resources/character.gd",\n'
+            '"@subpath": NodePath(""),\n'
+            '&"color": Color(1, 1, 1, 1),\n'
+            '&"display_name": "Mayor",\n'
+            '&"scale": 1.0\n'
+            '}\n'
+        ).encode("utf-8")
+        intro_dtl = b"Mayor: Welcome!\n"
+        font_import = (
+            "[remap]\n\n"
+            'importer="font_data_dynamic"\n'
+            'type="FontFile"\n'
+            'path="res://.godot/imported/PixeloidSans.ttf-abc.fontdata"\n'
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "The Outplace.exe")
+            pck_path = os.path.join(tmp, "The Outplace.pck")
+            with open(exe_path, "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(pck_path, "wb") as f:
+                f.write(
+                    build_godot_pck_blob(
+                        {
+                            "res://project.binary": _make_ecfg_v4(),
+                            "res://src/Menu/menu.tscn.remap": b'[remap]\n\npath="res://.godot/exported/133200997/export-abc-menu.scn"\n',
+                            "res://.godot/exported/133200997/export-abc-menu.scn": menu_scn,
+                            "res://src/Menu/controls.tscn.remap": b'[remap]\n\npath="res://.godot/exported/133200997/export-def-controls.scn"\n',
+                            "res://.godot/exported/133200997/export-def-controls.scn": controls_scn,
+                            "res://addons/dialogic/Editor/editor.tscn.remap": b'[remap]\n\npath="res://.godot/exported/133200997/export-999-editor.scn"\n',
+                            "res://.godot/exported/133200997/export-999-editor.scn": addon_editor_scn,
+                            "res://data/dialogic_characters/Mayor.dch": mayor_dch,
+                            "res://data/timelines/intro.dtl": intro_dtl,
+                            "res://assets/font/PixeloidSans.ttf.import": font_import,
+                        },
+                        pack_format_version=4,
+                        godot_version=(4, 7, 1),
+                    )
+                )
+            orig_pck_sha = compute_sha256(pck_path)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace("Exit game", "خروج من اللعبة")
+                    .replace("Start now", "ابدأ الآن")
+                    .replace("Play", "لعب")
+                    .replace("Return", "رجوع")
+                    .replace("Mayor", "العمدة")
+                    .replace("Welcome!", "أهلاً بكم!")
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+
+            sel_rels = {c.relative_path for c in rep.selected_files}
+            self.assertEqual(
+                sel_rels,
+                {
+                    "The Outplace.pck::res://src/Menu/menu.tscn.remap",
+                    "The Outplace.pck::res://src/Menu/controls.tscn.remap",
+                    "The Outplace.pck::res://data/dialogic_characters/Mayor.dch",
+                    "The Outplace.pck::res://data/timelines/intro.dtl",
+                },
+            )
+            self.assertFalse(any("addons/dialogic" in r or "export-999-editor" in r for r in sel_rels))
+            self.assertEqual(compute_sha256(pck_path), orig_pck_sha)
+
+            menu_po = os.path.join(tmp, "arabic_l10n", "src", "Menu", "menu.ar.po")
+            controls_po = os.path.join(tmp, "arabic_l10n", "src", "Menu", "controls.ar.po")
+            dch_ov = os.path.join(tmp, "arabic_l10n", "_pck_overrides", "data", "dialogic_characters", "Mayor.dch")
+            override_cfg = os.path.join(tmp, "override.cfg")
+            autoload_gd = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
+            patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
+
+            for p in (menu_po, controls_po, dch_ov, override_cfg, autoload_gd, patch_pck):
+                self.assertTrue(os.path.isfile(p), f"Missing output file: {p}")
+
+            with open(menu_po, "r", encoding="utf-8") as fh:
+                menu_po_txt = fh.read()
+            self.assertIn('"Language: ar\\n"', menu_po_txt)
+            self.assertIn('msgid "Play"', menu_po_txt)
+            self.assertIn('msgstr "لعب"', menu_po_txt)
+            self.assertIn('msgid "Exit game"', menu_po_txt)
+            self.assertIn('msgstr "خروج من اللعبة"', menu_po_txt)
+            self.assertIn('msgid "Start now"', menu_po_txt)
+            self.assertNotIn("FirstButton", menu_po_txt)
+            self.assertNotIn("Empezar ahora", menu_po_txt)
+            self.assertNotIn("现在开始", menu_po_txt)
+
+            with open(controls_po, "r", encoding="utf-8") as fh:
+                controls_po_txt = fh.read()
+            self.assertIn('msgid "Return"', controls_po_txt)
+            self.assertIn('msgstr "رجوع"', controls_po_txt)
+
+            with open(dch_ov, "r", encoding="utf-8") as fh:
+                dch_txt = fh.read()
+            self.assertIn('"@path": "res://addons/dialogic/Resources/character.gd"', dch_txt)
+            self.assertIn('&"color": Color(1, 1, 1, 1)', dch_txt)
+            self.assertIn('&"display_name": "العمدة"', dch_txt)
+
+            patch_info = parse_pck_header_and_entries(patch_pck)
+            self.assertIsNotNone(patch_info)
+            p_by_res = {e.res_path: e for e in patch_info.entries}
+            self.assertIn("res://data/dialogic_characters/Mayor.dch", p_by_res)
+            self.assertIn("res://arabic_l10n/src/Menu/menu.ar.po", p_by_res)
+            self.assertIn("res://arabic_l10n/src/Menu/controls.ar.po", p_by_res)
+            self.assertEqual(
+                read_pck_entry_bytes(patch_info, p_by_res["res://data/dialogic_characters/Mayor.dch"]).decode("utf-8"),
+                dch_txt,
+            )
+
+            with open(override_cfg, "r", encoding="utf-8") as fh:
+                cfg_txt = fh.read()
+            self.assertIn("locale/translations=PackedStringArray(", cfg_txt)
+            self.assertIn("res://arabic_l10n/src/Menu/menu.ar.po", cfg_txt)
+            self.assertIn("res://arabic_l10n/src/Menu/controls.ar.po", cfg_txt)
+
+            with open(autoload_gd, "r", encoding="utf-8") as fh:
+                gd_txt = fh.read()
+            init_body = gd_txt.split("func _init() -> void:", 1)[1].split("func _load_arabic_fonts()", 1)[0]
+            self.assertIn('TranslationServer.set_locale("ar")', init_body)
+            self.assertIn("_patched_font_refs", gd_txt)
+            self.assertIn("_load_po_translation_fallback", gd_txt)
+            self.assertIn("NOTIFICATION_TRANSLATION_CHANGED", gd_txt)
+
+            _, rb_warnings = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(rb_warnings, [])
+            for p in (menu_po, controls_po, dch_ov, override_cfg, autoload_gd, patch_pck):
+                self.assertFalse(os.path.exists(p), f"Survived rollback: {p}")
+            self.assertEqual(compute_sha256(pck_path), orig_pck_sha)
+
+
+class GodotThemeTscnPropsLegacyPckAndPoTemplateTests(unittest.TestCase):
+    def test_godot_legacy_pack_format_0_detected_as_unsupported_godot(self):
+        from engines.godot.pck_parser import build_godot_pck_blob, parse_pck_header_and_entries
+        from engines.registry import detect_engine_adapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "LegacyGame.exe")
+            blob = build_godot_pck_blob(
+                {"res://menu.scn": b"RSRCdummy"},
+                pack_format_version=0,
+                godot_version=(1, 1, 0),
+                embedded_exe_prefix=b"MZ" + b"\x00" * 126,
+            )
+            with open(exe_path, "wb") as f:
+                f.write(blob)
+
+            pck_info = parse_pck_header_and_entries(exe_path)
+            self.assertIsNotNone(pck_info)
+            self.assertEqual(pck_info.pack_format_version, 0)
+            self.assertEqual(pck_info.godot_major, 1)
+
+            adapter, eng = detect_engine_adapter(tmp)
+            self.assertEqual(adapter.__class__.__name__, "GodotAdapter")
+            self.assertEqual(eng.engine_name, "Godot 1.1")
+            self.assertFalse(eng.supported)
+            self.assertIn("DynamicFont", eng.unsupported_reason)
+
+    def test_godot3_theme_patch_safe_binary_theme_preserved_and_custom_tscn_props(self):
+        from engines.godot.pck_parser import build_godot_pck_blob
+        from engines.godot.scene_parser import extract_tscn_entries, patch_tscn_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "FlappyLike.exe")
+            pck_path = os.path.join(tmp, "FlappyLike.pck")
+            with open(exe_path, "wb") as f:
+                buf = bytearray(256)
+                buf[0:2] = b"MZ"
+                struct.pack_into("<I", buf, 0x3C, 0x80)
+                buf[0x80:0x84] = b"PE\x00\x00"
+                struct.pack_into("<H", buf, 0x84, 0x8664)
+                f.write(buf)
+
+            tscn_src = (
+                '[gd_scene load_steps=2 format=2]\n\n'
+                '[node name="TitleScreen" type="Control"]\n\n'
+                '[node name="StartBtn" parent="." instance=ExtResource( 1 )]\n'
+                'label = "Singleplayer"\n\n'
+                '[node name="OptionsBtn" parent="." instance=ExtResource( 1 )]\n'
+                'label = "Options"\n'
+                'editor_description = "Internal note"\n'
+                'bus = "Sounds"\n\n'
+                '[node name="Row" type="Control" parent="."]\n'
+                'property_label = "Fullscreen"\n'
+            )
+            spans = extract_tscn_entries(tscn_src)
+            vals = [sp.value for sp in spans]
+            self.assertEqual(vals, ["Singleplayer", "Options", "Fullscreen"])
+            patched_tscn = patch_tscn_text(
+                tscn_src,
+                spans,
+                {0: "لعب فردي", 1: "خيارات", 2: "ملء الشاشة"},
+            )
+            self.assertIn('label = "لعب فردي"', patched_tscn)
+            self.assertIn('property_label = "ملء الشاشة"', patched_tscn)
+            self.assertIn('editor_description = "Internal note"', patched_tscn)
+
+            # Binary project.binary pointing to a binary .theme resource
+            proj_bin = (
+                b"ECFG\x02\x00\x00\x00"
+                + struct.pack("<II", 16, 4) + b"application/name"
+                + struct.pack("<II", 4, 10) + b"FlappyLike\x00\x00"
+                + struct.pack("<II", 16, 4) + b"gui/theme/custom"
+                + struct.pack("<II", 4, 29) + b"res://client/flappy.theme\x00\x00\x00"
+            )
+            # Build clean ECFG properly: string lengths match exact UTF-8 byte lengths
+            def _ecfg_str_entry(key: str, val: str) -> bytes:
+                kb = key.encode("utf-8")
+                vb = val.encode("utf-8")
+                pad = (-len(vb)) % 4
+                return struct.pack("<I", len(kb)) + kb + struct.pack("<II", 4, len(vb)) + vb + (b"\x00" * pad)
+
+            proj_bin = b"ECFG" + struct.pack("<I", 2) + _ecfg_str_entry("application/name", "FlappyLike") + _ecfg_str_entry("gui/theme/custom", "res://client/flappy.theme")
+            pck_blob = build_godot_pck_blob(
+                {
+                    "res://project.binary": proj_bin,
+                    "res://client/flappy.theme": b"RSCCbinarythemedata",
+                    "res://title_screen.tscn": tscn_src.encode("utf-8"),
+                },
+                pack_format_version=1,
+                godot_version=(3, 6, 2),
+            )
+            with open(pck_path, "wb") as f:
+                f.write(pck_blob)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace("Singleplayer", "لعب فردي")
+                    .replace("Options", "خيارات")
+                    .replace("Fullscreen", "ملء الشاشة")
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+
+            # Binary .theme must NOT be clobbered by an empty arabic_theme.tres
+            self.assertFalse(os.path.exists(os.path.join(tmp, "arabic_l10n", "arabic_theme.tres")))
+            with open(os.path.join(tmp, "override.cfg"), "r", encoding="utf-8") as f:
+                cfg_txt = f.read()
+            self.assertNotIn("arabic_theme.tres", cfg_txt)
+
+            autoload_path = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
+            self.assertTrue(os.path.isfile(autoload_path))
+            with open(autoload_path, "r", encoding="utf-8") as f:
+                gd_txt = f.read()
+            self.assertIn('theme_res.has_method("get_font_type_list")', gd_txt)
+            self.assertIn('theme_res.has_method("get_type_list")', gd_txt)
+            self.assertIn('"res://client/flappy.theme"', gd_txt)
+
+            out_tscn = os.path.join(tmp, "arabic_l10n", "_pck_overrides", "title_screen.tscn")
+            self.assertTrue(os.path.isfile(out_tscn))
+            with open(out_tscn, "r", encoding="utf-8") as f:
+                out_tscn_txt = f.read()
+            # Godot 3 shaped Arabic for Singleplayer / Options / Fullscreen
+            self.assertNotIn('label = "Singleplayer"', out_tscn_txt)
+            self.assertNotIn('property_label = "Fullscreen"', out_tscn_txt)
+
+    def test_gdscript_filters_play_prefix_http_headers_and_js_snippets(self):
+        from engines.godot.gdscript_parser import (
+            analyze_gdc_constant_contexts,
+            build_gdc_bytecode_blob,
+            extract_gd_script_strings,
+            is_safe_standalone_script_string,
+            parse_gdc_bytecode,
+        )
+
+        gd_src = (
+            'extends Node\n'
+            'func _ready():\n'
+            '    $MusicPlayer.play_track_name("Drozerix - Digital Rendezvous")\n'
+            '    var headers = ["Content-Type: application/json"]\n'
+            '    $Label.text = "Official servers are offline!"\n'
+        )
+        spans = extract_gd_script_strings(gd_src)
+        by_val = {sp.value: sp for sp in spans}
+        self.assertFalse(by_val["Drozerix - Digital Rendezvous"].context_safe)
+        self.assertTrue(by_val["Official servers are offline!"].context_safe)
+        self.assertTrue(by_val["Official servers are offline!"].high_priority)
+        self.assertFalse(is_safe_standalone_script_string("Content-Type: application/json"))
+        self.assertFalse(is_safe_standalone_script_string("(function(){document.createElement('div');})()"))
+        self.assertFalse(is_safe_standalone_script_string("--help - Shows this message"))
+
+        # Bytecode check for $MusicPlayer.play_track_name("Track Name")
+        toks = bytes([
+            87, 0x81, 0, 0, 0,       # $MusicPlayer
+            84, 0x81, 1, 0, 0,       # .play_track_name
+            80, 0x82, 0, 0, 0, 81,   # ("Drozerix - Digital Rendezvous")
+            89, 96
+        ])
+        blob = build_gdc_bytecode_blob(
+            identifiers=["MusicPlayer", "play_track_name"],
+            constants=["Drozerix - Digital Rendezvous"],
+            tokens=toks,
+        )
+        parsed = parse_gdc_bytecode(blob)
+        ctxs = analyze_gdc_constant_contexts(parsed)
+        self.assertEqual(ctxs[0], [(False, False)])
+
+    def test_godot_sibling_po_fallback_uses_msgid_and_selects_only_one(self):
+        from engines.godot.pck_parser import build_godot_pck_blob
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pck_path = os.path.join(tmp, "TabletopLike.pck")
+            po_eo = (
+                'msgid ""\nmsgstr ""\n"Language: eo\\n"\n\n'
+                'msgid "Play Game"\nmsgstr "Ludi Ludon"\n\n'
+                'msgid "Quit"\nmsgstr "Eliri"\n'
+            ).encode("utf-8")
+            po_ta = (
+                'msgid ""\nmsgstr ""\n"Language: ta\\n"\n\n'
+                'msgid "Play Game"\nmsgstr "விளையாடு"\n\n'
+                'msgid "Quit"\nmsgstr "வெளியேறு"\n'
+            ).encode("utf-8")
+            po_de = (
+                'msgid ""\nmsgstr ""\n"Language: de\\n"\n\n'
+                'msgid "Play Game"\nmsgstr "Spiel starten"\n\n'
+                'msgid "Quit"\nmsgstr "Beenden"\n'
+            ).encode("utf-8")
+
+            pck_blob = build_godot_pck_blob(
+                {
+                    "res://Translations/eo.po": po_eo,
+                    "res://Translations/ta.po": po_ta,
+                    "res://Translations/de.po": po_de,
+                },
+                pack_format_version=1,
+                godot_version=(3, 6, 3),
+            )
+            with open(pck_path, "wb") as f:
+                f.write(pck_blob)
+
+            translated_inputs = []
+
+            def fake_ep(batch_text, ep, sl, tl):
+                translated_inputs.append(batch_text)
+                return batch_text.replace("Play Game", "ابدأ اللعبة").replace("Quit", "خروج")
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertEqual(len(rep.selected_files), 1)
+            joined_in = "\n".join(translated_inputs)
+            self.assertIn("Play Game", joined_in)
+            self.assertNotIn("Ludi Ludon", joined_in)
+            self.assertNotIn("Spiel starten", joined_in)
+
+            out_ar_po = os.path.join(tmp, "arabic_l10n", "Translations", "ar.po")
+            self.assertTrue(os.path.isfile(out_ar_po))
+            with open(out_ar_po, "r", encoding="utf-8") as f:
+                ar_txt = f.read()
+            self.assertIn('"Language: ar\\n"', ar_txt)
+            self.assertIn('msgid "Play Game"', ar_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

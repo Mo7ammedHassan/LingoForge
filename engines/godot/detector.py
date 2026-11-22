@@ -268,11 +268,25 @@ class GodotDetector:
 
         if parsed_pcks:
             pck = parsed_pcks[0]
+            version_label = f"{pck.godot_major}.{pck.godot_minor}.{pck.godot_patch}"
+            if pck.godot_major < 3:
+                return EngineInfo(
+                    engine_name=f"Godot {pck.godot_major}.{pck.godot_minor}",
+                    supported=False,
+                    game_dir=abs_dir,
+                    architecture=arch,
+                    scripting_backend=f"GDScript ({version_label})",
+                    exe_path=primary_exe,
+                    data_dir=abs_dir,
+                    unsupported_reason=(
+                        f"تم اكتشاف لعبة بمحرك Godot {version_label} (pack_format={pck.pack_format_version})؛ "
+                        "تدعم الأداة حالياً Godot 3.x و 4.x لأن الإصدارات الأقدم لا تدعم خطوط DynamicFont (TTF/OTF) وقت التشغيل."
+                    ),
+                )
             if pck.godot_major >= 4 or pck.pack_format_version >= 2:
                 is_godot4 = True
             else:
                 is_godot4 = False
-            version_label = f"{pck.godot_major}.{pck.godot_minor}.{pck.godot_patch}"
         elif project_godot:
             try:
                 with open(project_godot, "r", encoding="utf-8-sig", errors="replace") as f:

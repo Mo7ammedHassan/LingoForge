@@ -12,8 +12,8 @@ BBCODE_PARAM_TAGS = (
 )
 
 PLACEHOLDER_RE = re.compile(
-    rf"\{{[A-Za-z0-9_]+(?::[^}}\n]+)?\}}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
-    rf"\{{[A-Za-z0-9_]+(?::[^}}\n]+)?\}}|<[^>]+>|"
+    rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
+    rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}|<[^>]+>|"
     rf"\[(?:/[a-zA-Z][a-zA-Z0-9_]*|[a-zA-Z][a-zA-Z0-9_]*(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)|(?:{BBCODE_PARAM_TAGS}))\]|"
     rf"%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|"
     rf"\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|"

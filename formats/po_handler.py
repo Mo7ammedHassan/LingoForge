@@ -161,7 +161,7 @@ class PoFormatHandler(FormatHandler):
 
     format_names = ("po", "pot")
 
-    def load(self, file_path: str) -> ParsedDocument:
+    def load(self, file_path: str, prefer_msgid: bool = False) -> ParsedDocument:
         raw_text, detected_enc = read_text_file_with_encoding(file_path)
 
         eol = "\r\n" if "\r\n" in raw_text else "\n"
@@ -177,8 +177,10 @@ class PoFormatHandler(FormatHandler):
             if msgid is None or msgid == "" or blk.get("msgstr_start") is None:
                 continue
 
-            # اختيار المصدر الأنسب: msgstr إن كانت غير فارغة وإنجليزية غير معربة، وإلا msgid
-            if (
+            # اختيار المصدر الأنسب: msgid عند القالب غير الإنجليزي، وإلا msgstr إن كانت إنجليزية
+            if prefer_msgid:
+                source_val = msgid
+            elif (
                 msgstr
                 and msgstr.strip()
                 and not ARABIC_ANY_RE.search(msgstr)

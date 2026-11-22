@@ -68,8 +68,8 @@ _BBCODE_SINGLE_RE = (
     r"(?:b|i|u|s|code|center|left|right|fill|indent|url|img|font|table|cell|ul|ol|wave|pulse|tornado|shake|fade|rainbow|lb|rb|p|br|hr))\]"
 )
 _UE_PLURAL_OR_VAR_RE = (
-    r"\{[A-Za-z0-9_]+(?::[^}\n]+)?\}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
-    r"\{[A-Za-z0-9_]+(?::[^}\n]+)?\}"
+    r"\{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}\n]+)?\}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
+    r"\{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}\n]+)?\}"
 )
 ATOMIC_TAG_OR_VAR_RE = re.compile(
     rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t)"

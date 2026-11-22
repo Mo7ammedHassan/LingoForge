@@ -2,15 +2,18 @@
 """محلل ثنائي بلغة Python خالصة لحزم Godot (.pck المستقلة والمدمجة في .exe) وملفات .translation و project.godot."""
 
 from dataclasses import dataclass, field
+import gzip
 import hashlib
 import os
 import re
 import struct
 from typing import Any, Dict, List, Optional, Tuple
+import zlib
 
 
 PCK_MAGIC = b"GDPC"
 RSRC_MAGIC = b"RSRC"
+RSCC_MAGIC = b"RSCC"
 ECFG_MAGIC = b"ECFG"
 
 # Variant IDs داخل صيغة Godot Binary Resource (RSRC)
@@ -48,6 +51,8 @@ _RSRC_VARIANT_DOUBLE = 41
 _RSRC_VARIANT_STRING_NAME = 42
 
 _PACK_DIR_ENCRYPTED_FLAG = 1 << 0
+_PACK_REL_FILEBASE_FLAG = 1 << 1
+_PACK_SPARSE_BUNDLE_FLAG = 1 << 2
 
 # جدول SMAZ القياسي (254 مدخلاً) المطابق لـ thirdparty/misc/smaz.c في محرك Godot
 SMAZ_RCB: Tuple[str, ...] = (
@@ -181,6 +186,7 @@ class PckInfo:
     godot_patch: int
     flags: int = 0
     files_base: int = 0
+    dir_offset: int = 0
     dir_encrypted: bool = False
     entries: List[PckEntry] = field(default_factory=list)
 
@@ -250,14 +256,22 @@ def parse_pck_header_and_entries(file_path: str) -> Optional[PckInfo]:
 
             flags = 0
             files_base = 0
-            if pack_fmt == 1:
+            dir_offset = 0
+            if pack_fmt in (0, 1):
                 if len(f.read(64)) < 64:
                     return None
-            elif pack_fmt >= 2:
+            elif pack_fmt == 2:
                 ext_hdr = f.read(12)
                 if len(ext_hdr) < 12:
                     return None
                 flags, files_base = struct.unpack("<IQ", ext_hdr)
+                if len(f.read(64)) < 64:
+                    return None
+            elif pack_fmt >= 3:
+                ext_hdr = f.read(20)
+                if len(ext_hdr) < 20:
+                    return None
+                flags, files_base, dir_offset = struct.unpack("<IQQ", ext_hdr)
                 if len(f.read(64)) < 64:
                     return None
             else:
@@ -275,10 +289,17 @@ def parse_pck_header_and_entries(file_path: str) -> Optional[PckInfo]:
                 godot_patch=patch,
                 flags=flags,
                 files_base=files_base,
+                dir_offset=dir_offset,
                 dir_encrypted=dir_encrypted,
             )
             if dir_encrypted:
                 return info
+
+            if pack_fmt >= 3:
+                abs_dir_offset = pck_offset + dir_offset
+                if abs_dir_offset < pck_offset + 40 or abs_dir_offset + 4 > file_size:
+                    return info
+                f.seek(abs_dir_offset)
 
             cnt_raw = f.read(4)
             if len(cnt_raw) < 4:
@@ -303,7 +324,7 @@ def parse_pck_header_and_entries(file_path: str) -> Optional[PckInfo]:
                     path_bytes.rstrip(b"\x00").decode("utf-8", errors="replace")
                 )
 
-                if pack_fmt == 1:
+                if pack_fmt in (0, 1):
                     meta_raw = f.read(32)
                     if len(meta_raw) < 32:
                         break
@@ -318,7 +339,12 @@ def parse_pck_header_and_entries(file_path: str) -> Optional[PckInfo]:
                         break
                     rel_off, size, md5, entry_flags = struct.unpack("<QQ16sI", meta_raw)
                     abs_off = pck_offset + files_base + rel_off
-                    if (abs_off + size > pck_end or abs_off + size > file_size) and files_base >= pck_offset:
+                    if (
+                        pack_fmt == 2
+                        and not (flags & _PACK_REL_FILEBASE_FLAG)
+                        and (abs_off + size > pck_end or abs_off + size > file_size)
+                        and files_base >= pck_offset
+                    ):
                         alt_off = files_base + rel_off
                         if alt_off + size <= file_size:
                             abs_off = alt_off
@@ -365,8 +391,57 @@ def build_godot_pck_blob(
     godot_version: Tuple[int, int, int] = (4, 2, 1),
     embedded_exe_prefix: Optional[bytes] = None,
 ) -> bytes:
-    """بناء حزمة Godot .pck قياسية (v1 لـ Godot 3 أو v2 لـ Godot 4) مع خيار الدمج في .exe."""
+    """بناء حزمة Godot .pck قياسية (v1 لـ Godot 3، و v2/v3/v4 لـ Godot 4) مع خيار الدمج في .exe."""
     major, minor, patch = godot_version
+
+    if pack_format_version >= 3:
+        prepared_v3: List[Tuple[bytes, bytes, bytes]] = []
+        for raw_path, content in files.items():
+            rel_norm = normalize_res_path(raw_path)[6:].lstrip("/").encode("utf-8")
+            pad = (-len(rel_norm)) % 4
+            padded_path = rel_norm + (b"\x00" * pad) if pad else rel_norm
+            md5 = hashlib.md5(content).digest()
+            prepared_v3.append((padded_path, content, md5))
+
+        header_size = 104  # 20 (magic..patch) + 20 (flags, files_base, dir_offset) + 64 (reserved)
+        data_pad = (-header_size) % 16
+        files_base = header_size + data_pad
+
+        data_buf = bytearray()
+        dir_buf = bytearray()
+        dir_buf.extend(struct.pack("<I", len(prepared_v3)))
+        blob_offsets_v3: Dict[Tuple[bytes, int], Tuple[int, bytes]] = {}
+        cur_rel_off = 0
+        for padded_path, content, md5 in prepared_v3:
+            dir_buf.extend(struct.pack("<I", len(padded_path)))
+            dir_buf.extend(padded_path)
+            dedup_key = (md5, len(content))
+            cached = blob_offsets_v3.get(dedup_key)
+            if cached is not None and cached[1] == content:
+                entry_rel_off = cached[0]
+            else:
+                entry_rel_off = cur_rel_off
+                blob_offsets_v3[dedup_key] = (entry_rel_off, content)
+                data_buf.extend(content)
+                align_pad = (-len(content)) % 16
+                if align_pad:
+                    data_buf.extend(b"\x00" * align_pad)
+                cur_rel_off += len(content) + align_pad
+            dir_buf.extend(struct.pack("<QQ16sI", entry_rel_off, len(content), md5, 0))
+
+        dir_offset = files_base + len(data_buf)
+        hdr_buf = bytearray()
+        hdr_buf.extend(struct.pack("<4sIIII", PCK_MAGIC, pack_format_version, major, minor, patch))
+        hdr_buf.extend(struct.pack("<IQQ", _PACK_REL_FILEBASE_FLAG, files_base, dir_offset))
+        hdr_buf.extend(b"\x00" * 64)
+
+        pck_blob = bytes(hdr_buf) + (b"\x00" * data_pad) + bytes(data_buf) + bytes(dir_buf)
+        if embedded_exe_prefix is None:
+            return pck_blob
+
+        trailer = struct.pack("<Q4s", len(pck_blob), PCK_MAGIC)
+        return embedded_exe_prefix + pck_blob + trailer
+
     prepared: List[Tuple[bytes, bytes, bytes]] = []
     for raw_path, content in files.items():
         norm = normalize_res_path(raw_path).encode("utf-8")
@@ -379,8 +454,8 @@ def build_godot_pck_blob(
         md5 = hashlib.md5(content).digest()
         prepared.append((padded_path, content, md5))
 
-    header_size = 84 if pack_format_version == 1 else 96
-    entry_fixed_size = 32 if pack_format_version == 1 else 36
+    header_size = 84 if pack_format_version in (0, 1) else 96
+    entry_fixed_size = 32 if pack_format_version in (0, 1) else 36
     dir_size = 4 + sum(4 + len(p) + entry_fixed_size for p, _, _ in prepared)
     data_start = header_size + dir_size
     # محاذاة بداية البيانات لـ 16 بايت
@@ -390,21 +465,30 @@ def build_godot_pck_blob(
     dir_buf = bytearray()
     dir_buf.extend(struct.pack("<I", len(prepared)))
     data_buf = bytearray()
+    blob_offsets: Dict[Tuple[bytes, int], Tuple[int, bytes]] = {}
     cur_rel_off = 0
     for padded_path, content, md5 in prepared:
         dir_buf.extend(struct.pack("<I", len(padded_path)))
         dir_buf.extend(padded_path)
-        if pack_format_version == 1:
-            entry_off = files_base + cur_rel_off
+        dedup_key = (md5, len(content))
+        cached = blob_offsets.get(dedup_key)
+        if cached is not None and cached[1] == content:
+            entry_rel_off = cached[0]
+        else:
+            entry_rel_off = cur_rel_off
+            blob_offsets[dedup_key] = (entry_rel_off, content)
+            data_buf.extend(content)
+            cur_rel_off += len(content)
+
+        if pack_format_version in (0, 1):
+            entry_off = files_base + entry_rel_off
             dir_buf.extend(struct.pack("<QQ16s", entry_off, len(content), md5))
         else:
-            dir_buf.extend(struct.pack("<QQ16sI", cur_rel_off, len(content), md5, 0))
-        data_buf.extend(content)
-        cur_rel_off += len(content)
+            dir_buf.extend(struct.pack("<QQ16sI", entry_rel_off, len(content), md5, 0))
 
     hdr_buf = bytearray()
     hdr_buf.extend(struct.pack("<4sIIII", PCK_MAGIC, pack_format_version, major, minor, patch))
-    if pack_format_version == 1:
+    if pack_format_version in (0, 1):
         hdr_buf.extend(b"\x00" * 64)
     else:
         hdr_buf.extend(struct.pack("<IQ", 0, files_base))
@@ -434,6 +518,7 @@ def parse_project_godot_text(text: str) -> Dict[str, Any]:
         "fallback": "",
         "custom_theme": "",
         "text_driver": "",
+        "autoloads": [],
     }
     section = ""
     for raw_line in text.splitlines():
@@ -446,7 +531,8 @@ def parse_project_godot_text(text: str) -> Dict[str, Any]:
         if "=" not in line:
             continue
         key, val = line.split("=", 1)
-        key = key.strip().lower()
+        raw_key = key.strip()
+        key = raw_key.lower()
         val = val.strip()
 
         if not section and key == "config_version":
@@ -468,6 +554,8 @@ def parse_project_godot_text(text: str) -> Dict[str, Any]:
             result["custom_theme"] = val.strip('"')
         elif section == "internationalization" and key == "rendering/text_driver":
             result["text_driver"] = val.strip('"')
+        elif section == "autoload" and raw_key:
+            result["autoloads"].append(raw_key)
     return result
 
 
@@ -479,6 +567,7 @@ def parse_project_binary(raw_bytes: bytes) -> Dict[str, Any]:
         "fallback": "",
         "custom_theme": "",
         "text_driver": "",
+        "autoloads": [],
     }
     if len(raw_bytes) < 8 or raw_bytes[:4] != ECFG_MAGIC:
         return result
@@ -525,6 +614,10 @@ def parse_project_binary(raw_bytes: bytes) -> Dict[str, Any]:
             result["custom_theme"] = _read_var_str(vdata)
         elif key == "internationalization/rendering/text_driver":
             result["text_driver"] = _read_var_str(vdata)
+        elif key.startswith("autoload/"):
+            autoload_name = key[len("autoload/") :].strip()
+            if autoload_name:
+                result["autoloads"].append(autoload_name)
     return result
 
 
@@ -678,7 +771,9 @@ def _read_rsrc_variant(
     if vtype == _RSRC_VARIANT_PACKED_BYTE_ARRAY:
         count = reader.u32()
         raw = reader.read_bytes(count)
-        reader.align4()
+        pad = (-count) % 4
+        if pad and reader.remaining() >= pad:
+            reader.pos += pad
         return raw
     if vtype == _RSRC_VARIANT_PACKED_INT32_ARRAY:
         count = reader.u32()
@@ -712,8 +807,62 @@ def _get_rsrc_string_name(idx: int, string_table: List[str], reader: _BinaryRead
     return ""
 
 
-def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
-    """استخراج أزواج الترجمة من مورد ثنائي بصيغة Godot RSRC (Translation أو OptimizedTranslation)."""
+def _decompress_rscc_if_needed(raw_bytes: bytes) -> bytes:
+    """فك ضغط موارد Godot المضغوطة ببصمة RSCC (Zlib/Gzip) وإعادة ترويسة RSRC إن غابت."""
+    if len(raw_bytes) < 16 or raw_bytes[:4] != RSCC_MAGIC:
+        return raw_bytes
+
+    _, mode, block_size, read_total = struct.unpack_from("<IIII", raw_bytes, 0)
+    if block_size <= 0 or read_total > 100_000_000 or mode not in (1, 3):
+        return raw_bytes
+
+    candidates = [(read_total // block_size) + 1]
+    alt_bc = max(1, (read_total + block_size - 1) // block_size)
+    if alt_bc not in candidates:
+        candidates.append(alt_bc)
+
+    for bc in candidates:
+        hdr_end = 16 + bc * 4
+        if hdr_end > len(raw_bytes):
+            continue
+        csizes = list(struct.unpack_from(f"<{bc}I", raw_bytes, 16))
+        if hdr_end + sum(csizes) > len(raw_bytes):
+            continue
+        out = bytearray()
+        pos = hdr_end
+        ok = True
+        for cs in csizes:
+            blk = raw_bytes[pos : pos + cs]
+            pos += cs
+            try:
+                if mode == 1:
+                    try:
+                        out.extend(zlib.decompress(blk))
+                    except zlib.error:
+                        out.extend(zlib.decompress(blk, -zlib.MAX_WBITS))
+                else:
+                    try:
+                        out.extend(gzip.decompress(blk))
+                    except OSError:
+                        out.extend(zlib.decompress(blk, 16 + zlib.MAX_WBITS))
+            except Exception:
+                ok = False
+                break
+        if ok and len(out) >= read_total:
+            decompressed = bytes(out[:read_total])
+            return decompressed if decompressed[:4] == RSRC_MAGIC else (RSRC_MAGIC + decompressed)
+
+    return raw_bytes
+
+
+def _pack_rsrc_str(s: str) -> bytes:
+    raw = s.encode("utf-8") + b"\x00"
+    return struct.pack("<I", len(raw)) + raw
+
+
+def extract_translation_rsrc_details(raw_bytes: bytes) -> Optional[Dict[str, Any]]:
+    """استخراج البنية الكاملة وأزواج الترجمة وسجلات الدلو من مورد Godot RSRC/RSCC."""
+    raw_bytes = _decompress_rscc_if_needed(raw_bytes)
     if len(raw_bytes) < 64 or raw_bytes[:4] != RSRC_MAGIC:
         return None
 
@@ -721,13 +870,13 @@ def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[
     reader = _BinaryReader(raw_bytes, big_endian=big_endian)
     reader.pos = 8
     use_real64 = bool(reader.u32())
-    _ver_major = reader.u32()
-    _ver_minor = reader.u32()
+    ver_major = reader.u32()
+    ver_minor = reader.u32()
     ver_format = reader.u32()
     res_type = reader.unicode_string()
     _importmd_ofs = reader.u64()
-    flags = reader.u32()
     if ver_format >= 4:
+        flags = reader.u32()
         _uid = reader.u64()
         if flags & 0x08:  # FORMAT_FLAG_HAS_SCRIPT_CLASS
             reader.unicode_string()
@@ -736,7 +885,6 @@ def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[
         reader.read_bytes(14 * 4)
 
     if res_type not in ("Translation", "OptimizedTranslation", "PHashTranslation"):
-        # قد يكون Resource عام يحتوي خصائص ترجمة
         if "translation" not in res_type.lower():
             return None
 
@@ -787,15 +935,38 @@ def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[
         for k, v in messages.items():
             if isinstance(k, str) and isinstance(v, str) and v.strip():
                 entries.append((k, v))
-        return locale, entries
+        return {
+            "ver_major": ver_major,
+            "ver_minor": ver_minor,
+            "ver_format": ver_format,
+            "res_type": res_type,
+            "locale": locale,
+            "is_optimized": False,
+            "props": props,
+            "entries": entries,
+            "slot_records": [],
+            "msg_pair_indices": [],
+        }
 
     if isinstance(messages, list):
-        # أحياناً تُخزن أزواج key, value متتالية في PackedStringArray
+        msg_pair_indices: List[int] = []
         for idx in range(0, len(messages) - 1, 2):
             k, v = messages[idx], messages[idx + 1]
             if isinstance(k, str) and isinstance(v, str) and v.strip():
                 entries.append((k, v))
-        return locale, entries
+                msg_pair_indices.append(idx)
+        return {
+            "ver_major": ver_major,
+            "ver_minor": ver_minor,
+            "ver_format": ver_format,
+            "res_type": res_type,
+            "locale": locale,
+            "is_optimized": False,
+            "props": props,
+            "entries": entries,
+            "slot_records": [],
+            "msg_pair_indices": msg_pair_indices,
+        }
 
     hash_table = props.get("hash_table")
     bucket_table = props.get("bucket_table")
@@ -805,6 +976,7 @@ def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[
         and isinstance(bucket_table, list)
         and isinstance(strings_blob, (bytes, bytearray))
     ):
+        slot_records: List[Dict[str, Any]] = []
         seen_buckets = set()
         for b_idx in hash_table:
             if not isinstance(b_idx, int) or b_idx < 0 or b_idx in seen_buckets:
@@ -824,10 +996,14 @@ def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[
                 if str_off < 0 or comp_size <= 0 or str_off + comp_size > len(strings_blob):
                     continue
                 chunk = bytes(strings_blob[str_off : str_off + comp_size])
+                decoded_str: Optional[str] = None
+                entry_idx: Optional[int] = None
                 if comp_size == uncomp_size:
                     try:
                         decoded = chunk.decode("utf-8").rstrip("\x00")
                         if decoded:
+                            decoded_str = decoded
+                            entry_idx = len(entries)
                             entries.append((f"msg_{key_hash:08x}", decoded))
                     except UnicodeDecodeError:
                         pass
@@ -837,12 +1013,44 @@ def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[
                         try:
                             decoded = raw_dec.decode("utf-8").rstrip("\x00")
                             if decoded:
+                                decoded_str = decoded
+                                entry_idx = len(entries)
                                 entries.append((f"msg_{key_hash:08x}", decoded))
                         except UnicodeDecodeError:
                             pass
-        return locale, entries
+                slot_records.append(
+                    {
+                        "base": base,
+                        "key_hash": key_hash,
+                        "orig_off": str_off,
+                        "orig_comp_size": comp_size,
+                        "orig_uncomp_size": uncomp_size,
+                        "decoded": decoded_str,
+                        "entry_idx": entry_idx,
+                    }
+                )
+        return {
+            "ver_major": ver_major,
+            "ver_minor": ver_minor,
+            "ver_format": ver_format,
+            "res_type": res_type,
+            "locale": locale,
+            "is_optimized": True,
+            "props": props,
+            "entries": entries,
+            "slot_records": slot_records,
+            "msg_pair_indices": [],
+        }
 
     return None
+
+
+def _parse_rsrc_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
+    """استخراج أزواج الترجمة من مورد ثنائي بصيغة Godot RSRC (Translation أو OptimizedTranslation)."""
+    details = extract_translation_rsrc_details(raw_bytes)
+    if details is None:
+        return None
+    return details["locale"], details["entries"]
 
 
 def _parse_tres_translation(raw_bytes: bytes) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
@@ -874,9 +1082,140 @@ def extract_translation_resource_entries(
     raw_bytes: bytes,
 ) -> Optional[Tuple[str, List[Tuple[str, str]]]]:
     """استخراج السلاسل النصية من مورد ترجمة Godot (.translation الثنائي أو .tres النصي)."""
-    if raw_bytes[:4] == RSRC_MAGIC:
+    if raw_bytes[:4] in (RSRC_MAGIC, RSCC_MAGIC):
         return _parse_rsrc_translation(raw_bytes)
     return _parse_tres_translation(raw_bytes)
+
+
+def patch_godot_translation_rsrc_blob(
+    raw_bytes: bytes,
+    replacements_by_idx: Dict[int, str],
+    target_locale: Optional[str] = None,
+) -> Optional[bytes]:
+    """ترقيع مورد .translation ثنائي مع الحفاظ على جداول التجزئة للمفاتيح الرمزية وإضافة ذيل RSRC."""
+    details = extract_translation_rsrc_details(raw_bytes)
+    if details is None:
+        return None
+
+    ver_major: int = details["ver_major"]
+    ver_minor: int = details["ver_minor"]
+    ver_format: int = 4 if details["ver_format"] >= 4 else 3
+    res_type: str = details["res_type"]
+    out_locale: str = target_locale if target_locale is not None else details["locale"]
+    is_optimized: bool = details["is_optimized"]
+    props: Dict[str, Any] = details["props"]
+    entries: List[Tuple[str, str]] = details["entries"]
+
+    if is_optimized:
+        string_table = ["locale", "hash_table", "bucket_table", "strings"]
+    else:
+        string_table = ["locale", "messages"]
+
+    hdr = bytearray()
+    hdr.extend(RSRC_MAGIC)
+    hdr.extend(struct.pack("<IIIII", 0, 0, ver_major, ver_minor, ver_format))
+    hdr.extend(_pack_rsrc_str(res_type))
+    hdr.extend(struct.pack("<Q", 0))  # importmd_ofs
+    if ver_format >= 4:
+        hdr.extend(struct.pack("<I", 0))  # flags
+        hdr.extend(struct.pack("<Q", 0))  # uid
+        hdr.extend(b"\x00" * (11 * 4))
+    else:
+        hdr.extend(b"\x00" * (14 * 4))
+
+    hdr.extend(struct.pack("<I", len(string_table)))
+    for name in string_table:
+        hdr.extend(_pack_rsrc_str(name))
+    hdr.extend(struct.pack("<I", 0))  # ext_resources
+    hdr.extend(struct.pack("<I", 1))  # int_resources
+    hdr.extend(_pack_rsrc_str("local://1"))
+    ofs_placeholder_pos = len(hdr)
+    hdr.extend(struct.pack("<Q", 0))
+
+    body_offset = len(hdr)
+    struct.pack_into("<Q", hdr, ofs_placeholder_pos, body_offset)
+
+    body = bytearray()
+    body.extend(_pack_rsrc_str(res_type))
+
+    if is_optimized:
+        hash_table: List[int] = list(props["hash_table"])
+        bucket_table: List[int] = list(props["bucket_table"])
+        orig_strings: bytes = bytes(props["strings"])
+        new_strings = bytearray()
+
+        for rec in details["slot_records"]:
+            base = rec["base"]
+            eidx = rec["entry_idx"]
+            if eidx is not None and eidx in replacements_by_idx:
+                raw_utf8 = replacements_by_idx[eidx].encode("utf-8") + b"\x00"
+                str_off = len(new_strings)
+                new_strings.extend(raw_utf8)
+                bucket_table[base + 1] = str_off
+                bucket_table[base + 2] = len(raw_utf8)
+                bucket_table[base + 3] = len(raw_utf8)
+            else:
+                orig_off = rec["orig_off"]
+                orig_cs = rec["orig_comp_size"]
+                str_off = len(new_strings)
+                new_strings.extend(orig_strings[orig_off : orig_off + orig_cs])
+                bucket_table[base + 1] = str_off
+
+        body.extend(struct.pack("<I", 4))
+        body.extend(struct.pack("<II", 0, _RSRC_VARIANT_STRING))
+        body.extend(_pack_rsrc_str(out_locale))
+
+        body.extend(struct.pack("<II", 1, _RSRC_VARIANT_PACKED_INT32_ARRAY))
+        body.extend(struct.pack("<I", len(hash_table)))
+        for h in hash_table:
+            body.extend(struct.pack("<I", h & 0xFFFFFFFF))
+
+        body.extend(struct.pack("<II", 2, _RSRC_VARIANT_PACKED_INT32_ARRAY))
+        body.extend(struct.pack("<I", len(bucket_table)))
+        for b in bucket_table:
+            body.extend(struct.pack("<I", b & 0xFFFFFFFF))
+
+        body.extend(struct.pack("<II", 3, _RSRC_VARIANT_PACKED_BYTE_ARRAY))
+        body.extend(struct.pack("<I", len(new_strings)))
+        body.extend(new_strings)
+        pad = (-len(new_strings)) % 4
+        body.extend(b"\x00" * pad)
+    else:
+        orig_messages = props.get("messages")
+        body.extend(struct.pack("<I", 2))
+        body.extend(struct.pack("<II", 0, _RSRC_VARIANT_STRING))
+        body.extend(_pack_rsrc_str(out_locale))
+
+        if isinstance(orig_messages, list):
+            new_list = list(orig_messages)
+            msg_pair_indices: List[int] = details["msg_pair_indices"]
+            for eidx, new_val in replacements_by_idx.items():
+                if 0 <= eidx < len(msg_pair_indices):
+                    pair_idx = msg_pair_indices[eidx]
+                    if pair_idx + 1 < len(new_list):
+                        new_list[pair_idx + 1] = new_val
+            body.extend(struct.pack("<II", 1, _RSRC_VARIANT_PACKED_STRING_ARRAY))
+            body.extend(struct.pack("<I", len(new_list)))
+            for s in new_list:
+                body.extend(_pack_rsrc_str(str(s)))
+        else:
+            new_dict = dict(orig_messages) if isinstance(orig_messages, dict) else {}
+            for eidx, new_val in replacements_by_idx.items():
+                if 0 <= eidx < len(entries):
+                    new_dict[entries[eidx][0]] = new_val
+            body.extend(struct.pack("<II", 1, _RSRC_VARIANT_DICTIONARY))
+            body.extend(struct.pack("<I", len(new_dict)))
+            for k, v in new_dict.items():
+                body.extend(struct.pack("<I", _RSRC_VARIANT_STRING))
+                body.extend(_pack_rsrc_str(str(k)))
+                body.extend(struct.pack("<I", _RSRC_VARIANT_STRING))
+                body.extend(_pack_rsrc_str(str(v)))
+
+    body.extend(RSRC_MAGIC)
+    patched = bytes(hdr) + bytes(body)
+    if _parse_rsrc_translation(patched) is None:
+        return None
+    return patched
 
 
 def build_godot_translation_rsrc_blob(
@@ -887,32 +1226,34 @@ def build_godot_translation_rsrc_blob(
     compress_smaz: bool = False,
 ) -> bytes:
     """بناء ملف .translation ثنائي بصيغة Godot RSRC لأغراض الاختبار والتحقق."""
-    major, minor, patch = godot_version
-
-    def _pack_str(s: str) -> bytes:
-        raw = s.encode("utf-8") + b"\x00"
-        return struct.pack("<I", len(raw)) + raw
+    major, minor, _patch = godot_version
+    ver_format = 3 if major <= 3 else 4
 
     string_table = ["locale", "messages"] if not optimized else ["locale", "hash_table", "bucket_table", "strings"]
-    res_type = "OptimizedTranslation" if optimized else "Translation"
+    if optimized:
+        res_type = "PHashTranslation" if major <= 3 else "OptimizedTranslation"
+    else:
+        res_type = "Translation"
 
     hdr = bytearray()
     hdr.extend(RSRC_MAGIC)
-    hdr.extend(struct.pack("<IIIII", 0, 0, major, minor, 4))  # little endian, real32, ver_format=4
-    hdr.extend(_pack_str(res_type))
+    hdr.extend(struct.pack("<IIIII", 0, 0, major, minor, ver_format))  # little endian, real32
+    hdr.extend(_pack_rsrc_str(res_type))
     hdr.extend(struct.pack("<Q", 0))  # importmd_ofs
-    hdr.extend(struct.pack("<I", 0))  # flags
-    hdr.extend(struct.pack("<Q", 0))  # uid
-    hdr.extend(b"\x00" * (11 * 4))
+    if ver_format >= 4:
+        hdr.extend(struct.pack("<I", 0))  # flags
+        hdr.extend(struct.pack("<Q", 0))  # uid
+        hdr.extend(b"\x00" * (11 * 4))
+    else:
+        hdr.extend(b"\x00" * (14 * 4))
 
     hdr.extend(struct.pack("<I", len(string_table)))
     for name in string_table:
-        hdr.extend(_pack_str(name))
+        hdr.extend(_pack_rsrc_str(name))
     hdr.extend(struct.pack("<I", 0))  # ext_resources
     hdr.extend(struct.pack("<I", 1))  # int_resources
 
-    int_table_pos = len(hdr)
-    hdr.extend(_pack_str("local://1"))
+    hdr.extend(_pack_rsrc_str("local://1"))
     ofs_placeholder_pos = len(hdr)
     hdr.extend(struct.pack("<Q", 0))  # offset placeholder
 
@@ -920,47 +1261,58 @@ def build_godot_translation_rsrc_blob(
     struct.pack_into("<Q", hdr, ofs_placeholder_pos, body_offset)
 
     body = bytearray()
-    body.extend(_pack_str(res_type))
+    body.extend(_pack_rsrc_str(res_type))
     if not optimized:
         body.extend(struct.pack("<I", 2))  # 2 properties: locale, messages
         body.extend(struct.pack("<I", 0))  # string_table[0] = "locale"
         body.extend(struct.pack("<I", _RSRC_VARIANT_STRING))
-        body.extend(_pack_str(locale))
+        body.extend(_pack_rsrc_str(locale))
 
         body.extend(struct.pack("<I", 1))  # string_table[1] = "messages"
         body.extend(struct.pack("<I", _RSRC_VARIANT_DICTIONARY))
         body.extend(struct.pack("<I", len(messages)))
         for k, v in messages.items():
             body.extend(struct.pack("<I", _RSRC_VARIANT_STRING))
-            body.extend(_pack_str(k))
+            body.extend(_pack_rsrc_str(k))
             body.extend(struct.pack("<I", _RSRC_VARIANT_STRING))
-            body.extend(_pack_str(v))
+            body.extend(_pack_rsrc_str(v))
     else:
         strings_blob = bytearray()
         bucket_table: List[int] = [len(messages), 0]
-        for idx, (k, v) in enumerate(messages.items()):
+        for _idx, (k, v) in enumerate(messages.items()):
             raw_v = v.encode("utf-8")
-            stored_v = smaz_compress(raw_v) if compress_smaz else raw_v
+            raw_nul = raw_v + b"\x00"
+            if compress_smaz:
+                comp_v = smaz_compress(raw_v)
+                if len(comp_v) < len(raw_v):
+                    stored_v = comp_v
+                    uncomp_len = len(raw_v)
+                else:
+                    stored_v = raw_nul
+                    uncomp_len = len(raw_nul)
+            else:
+                stored_v = raw_nul
+                uncomp_len = len(raw_nul)
             str_off = len(strings_blob)
             strings_blob.extend(stored_v)
             key_hash = int.from_bytes(hashlib.md5(k.encode("utf-8")).digest()[:4], "little")
-            bucket_table.extend([key_hash, str_off, len(stored_v), len(raw_v)])
+            bucket_table.extend([key_hash, str_off, len(stored_v), uncomp_len])
         hash_table = [0] if messages else [-1]
 
         body.extend(struct.pack("<I", 4))
         # 0: locale
         body.extend(struct.pack("<II", 0, _RSRC_VARIANT_STRING))
-        body.extend(_pack_str(locale))
+        body.extend(_pack_rsrc_str(locale))
         # 1: hash_table
         body.extend(struct.pack("<II", 1, _RSRC_VARIANT_PACKED_INT32_ARRAY))
         body.extend(struct.pack("<I", len(hash_table)))
         for h in hash_table:
-            body.extend(struct.pack("<i", h))
+            body.extend(struct.pack("<I", h & 0xFFFFFFFF))
         # 2: bucket_table
         body.extend(struct.pack("<II", 2, _RSRC_VARIANT_PACKED_INT32_ARRAY))
         body.extend(struct.pack("<I", len(bucket_table)))
         for b in bucket_table:
-            body.extend(struct.pack("<i", b))
+            body.extend(struct.pack("<I", b & 0xFFFFFFFF))
         # 3: strings
         body.extend(struct.pack("<II", 3, _RSRC_VARIANT_PACKED_BYTE_ARRAY))
         body.extend(struct.pack("<I", len(strings_blob)))
@@ -968,4 +1320,5 @@ def build_godot_translation_rsrc_blob(
         pad = (-len(strings_blob)) % 4
         body.extend(b"\x00" * pad)
 
+    body.extend(RSRC_MAGIC)
     return bytes(hdr) + bytes(body)

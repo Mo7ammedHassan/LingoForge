@@ -21,7 +21,10 @@ def _ensure_registry() -> Dict[str, FormatHandler]:
                 UnityCodeStringsFormatHandler,
             )
             from formats.csv_handler import CsvFormatHandler
-            from formats.godot_pck_handler import GodotPckFormatHandler
+            from formats.godot_pck_handler import (
+                GodotDialogueFormatHandler,
+                GodotPckFormatHandler,
+            )
             from formats.ini_handler import IniFormatHandler, TxtFormatHandler
             from formats.json_handler import JsonFormatHandler
             from formats.locres_handler import LocresFormatHandler
@@ -41,6 +44,7 @@ def _ensure_registry() -> Dict[str, FormatHandler]:
                 UnityAssetsFormatHandler(),
                 UnityCodeStringsFormatHandler(),
                 GodotPckFormatHandler(),
+                GodotDialogueFormatHandler(),
                 LocresFormatHandler(),
                 UnrealPakFormatHandler(),
             )
