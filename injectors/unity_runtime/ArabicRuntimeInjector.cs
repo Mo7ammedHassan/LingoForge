@@ -364,12 +364,16 @@ namespace ArabicTranslatorRuntime
         private static readonly OverrideTranslationStore _store = new OverrideTranslationStore();
         private static Type _i2LocManagerType;
         private static bool _i2Searched;
+        private static Type _i2SourceAssetType;
+        private static bool _i2SourceAssetSearched;
         private static Type _uguiTextType;
         private static bool _uguiSearched;
         private static Type _textMeshType;
         private static bool _textMeshSearched;
         private static Type _guiTextType;
         private static bool _guiTextSearched;
+        private static Type _nguiLabelType;
+        private static bool _nguiLabelSearched;
         private static Font _uguiArabicOsFont;
         private static MethodInfo _requestCharsMethod;
         private static bool _requestCharsSearched;
@@ -384,6 +388,12 @@ namespace ArabicTranslatorRuntime
         private static Type _languageSdfType;
         private static string _lastCachedLanguage;
         private static TMP_FontAsset _arabicFont;
+        private static MethodInfo _forceMeshUpdateMethod;
+        private static int _forceMeshUpdateArity = -1;
+        private static bool _forceMeshUpdateSearched;
+        private static ConstructorInfo _tmpCharCtor;
+        private static int _tmpCharCtorArity = -1;
+        private static bool _tmpCharCtorSearched;
 #else
         private static Font _fallbackOsFont;
 #endif
@@ -627,6 +637,7 @@ namespace ArabicTranslatorRuntime
                 MonoImGuiInterceptor.EnsureInstalled(_store, GetUguiArabicOsFont, Log);
             }
 #endif
+            MonoTextSetterInterceptor.EnsureInstalled(_store, GetUguiArabicOsFont, Log);
             if (_store.HasOverrides)
             {
                 ApplyI2LocalizationOverrides();
@@ -648,6 +659,7 @@ namespace ArabicTranslatorRuntime
                 MonoImGuiInterceptor.EnsureInstalled(_store, GetUguiArabicOsFont, Log);
             }
 #endif
+            MonoTextSetterInterceptor.EnsureInstalled(_store, GetUguiArabicOsFont, Log);
             if (_overrideTickCounter >= 15)
             {
                 _overrideTickCounter = 0;
@@ -870,6 +882,272 @@ namespace ArabicTranslatorRuntime
             return null;
         }
 
+        private static TMP_FontAsset CreateDynamicTmpFontAsset(
+            Font osFont,
+            int samplingPointSize,
+            int atlasPadding,
+            GlyphRenderMode renderMode,
+            int atlasWidth,
+            int atlasHeight,
+            AtlasPopulationMode populationMode,
+            bool multiAtlas
+        )
+        {
+            if (osFont == null)
+            {
+                return null;
+            }
+            MethodInfo m8 = null;
+            MethodInfo m7 = null;
+            MethodInfo m1 = null;
+            MethodInfo[] methods = typeof(TMP_FontAsset).GetMethods(BindingFlags.Public | BindingFlags.Static);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo m = methods[i];
+                if (!string.Equals(m.Name, "CreateFontAsset", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length == 8 && ps[0].ParameterType == typeof(Font))
+                {
+                    m8 = m;
+                }
+                else if (ps.Length == 7 && ps[0].ParameterType == typeof(Font))
+                {
+                    m7 = m;
+                }
+                else if (ps.Length == 1 && ps[0].ParameterType == typeof(Font))
+                {
+                    m1 = m;
+                }
+            }
+            if (m8 != null)
+            {
+                return m8.Invoke(null, new object[] { osFont, samplingPointSize, atlasPadding, renderMode, atlasWidth, atlasHeight, populationMode, multiAtlas }) as TMP_FontAsset;
+            }
+            if (m7 != null)
+            {
+                return m7.Invoke(null, new object[] { osFont, samplingPointSize, atlasPadding, renderMode, atlasWidth, atlasHeight, populationMode }) as TMP_FontAsset;
+            }
+            if (m1 != null)
+            {
+                return m1.Invoke(null, new object[] { osFont }) as TMP_FontAsset;
+            }
+            return null;
+        }
+
+        private static bool TryAddTmpCharacters(TMP_FontAsset fontAsset, uint[] unicodes)
+        {
+            if (fontAsset == null || unicodes == null)
+            {
+                return false;
+            }
+            MethodInfo m3 = null;
+            MethodInfo m2 = null;
+            MethodInfo m1 = null;
+            MethodInfo[] methods = typeof(TMP_FontAsset).GetMethods(BindingFlags.Public | BindingFlags.Instance);
+            for (int i = 0; i < methods.Length; i++)
+            {
+                MethodInfo m = methods[i];
+                if (!string.Equals(m.Name, "TryAddCharacters", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length < 1 || ps[0].ParameterType != typeof(uint[]))
+                {
+                    continue;
+                }
+                if (ps.Length == 3 && ps[1].ParameterType.IsByRef && ps[2].ParameterType == typeof(bool))
+                {
+                    m3 = m;
+                }
+                else if (ps.Length == 2 && ps[1].ParameterType.IsByRef)
+                {
+                    m2 = m;
+                }
+                else if (ps.Length == 1)
+                {
+                    m1 = m;
+                }
+            }
+            object res = null;
+            if (m3 != null)
+            {
+                res = m3.Invoke(fontAsset, new object[] { unicodes, null, false });
+            }
+            else if (m2 != null)
+            {
+                res = m2.Invoke(fontAsset, new object[] { unicodes, null });
+            }
+            else if (m1 != null)
+            {
+                res = m1.Invoke(fontAsset, new object[] { unicodes });
+            }
+            return (res is bool) && (bool)res;
+        }
+
+        private static void SetPropertyOrField(object target, string propName, string fieldName, object value, bool warnIfMissing)
+        {
+            if (target == null)
+            {
+                return;
+            }
+            Type t = target.GetType();
+            if (!string.IsNullOrEmpty(propName))
+            {
+                PropertyInfo pi = t.GetProperty(propName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (pi != null)
+                {
+                    MethodInfo setter = pi.GetSetMethod(true);
+                    if (setter != null)
+                    {
+                        try
+                        {
+                            setter.Invoke(target, new object[] { value });
+                            return;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(fieldName))
+            {
+                FieldInfo fi = t.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (fi != null)
+                {
+                    fi.SetValue(target, value);
+                    return;
+                }
+            }
+            if (warnIfMissing)
+            {
+                Log("WARNING: Member not found: " + (propName ?? fieldName));
+            }
+        }
+
+        private static TMP_Character CreateTmpCharacter(uint unicode, TMP_FontAsset fontAsset, Glyph glyph)
+        {
+            if (!_tmpCharCtorSearched)
+            {
+                _tmpCharCtorSearched = true;
+                Type ct = typeof(TMP_Character);
+                ConstructorInfo c3 = ct.GetConstructor(new Type[] { typeof(uint), typeof(TMP_FontAsset), typeof(Glyph) });
+                if (c3 != null)
+                {
+                    _tmpCharCtor = c3;
+                    _tmpCharCtorArity = 3;
+                }
+                else
+                {
+                    ConstructorInfo c2 = ct.GetConstructor(new Type[] { typeof(uint), typeof(Glyph) });
+                    if (c2 != null)
+                    {
+                        _tmpCharCtor = c2;
+                        _tmpCharCtorArity = 2;
+                    }
+                    else
+                    {
+                        ConstructorInfo c0 = ct.GetConstructor(Type.EmptyTypes);
+                        if (c0 != null)
+                        {
+                            _tmpCharCtor = c0;
+                            _tmpCharCtorArity = 0;
+                        }
+                    }
+                }
+            }
+            if (_tmpCharCtor != null)
+            {
+                if (_tmpCharCtorArity == 3)
+                {
+                    return _tmpCharCtor.Invoke(new object[] { unicode, fontAsset, glyph }) as TMP_Character;
+                }
+                if (_tmpCharCtorArity == 2)
+                {
+                    return _tmpCharCtor.Invoke(new object[] { unicode, glyph }) as TMP_Character;
+                }
+                TMP_Character ch = _tmpCharCtor.Invoke(null) as TMP_Character;
+                if (ch != null)
+                {
+                    SetPropertyOrField(ch, "unicode", "m_Unicode", unicode, false);
+                    SetPropertyOrField(ch, "glyph", "m_Glyph", glyph, false);
+                    if (glyph != null)
+                    {
+                        object gIdx = RuntimeOverrideReflection.GetMemberValue(glyph, "index");
+                        if (gIdx != null)
+                        {
+                            SetPropertyOrField(ch, "glyphIndex", "m_GlyphIndex", gIdx, false);
+                        }
+                    }
+                }
+                return ch;
+            }
+            return null;
+        }
+
+        private static void ForceTmpMeshUpdate(TMP_Text txt, bool ignoreActiveState, bool forceTextReparsing)
+        {
+            if (txt == null)
+            {
+                return;
+            }
+            if (!_forceMeshUpdateSearched)
+            {
+                _forceMeshUpdateSearched = true;
+                Type t = typeof(TMP_Text);
+                MethodInfo m2 = t.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool), typeof(bool) }, null);
+                if (m2 != null)
+                {
+                    _forceMeshUpdateMethod = m2;
+                    _forceMeshUpdateArity = 2;
+                }
+                else
+                {
+                    MethodInfo m1 = t.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(bool) }, null);
+                    if (m1 != null)
+                    {
+                        _forceMeshUpdateMethod = m1;
+                        _forceMeshUpdateArity = 1;
+                    }
+                    else
+                    {
+                        MethodInfo m0 = t.GetMethod("ForceMeshUpdate", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                        if (m0 != null)
+                        {
+                            _forceMeshUpdateMethod = m0;
+                            _forceMeshUpdateArity = 0;
+                        }
+                    }
+                }
+            }
+            if (_forceMeshUpdateMethod == null)
+            {
+                return;
+            }
+            try
+            {
+                if (_forceMeshUpdateArity == 2)
+                {
+                    _forceMeshUpdateMethod.Invoke(txt, new object[] { ignoreActiveState, forceTextReparsing });
+                }
+                else if (_forceMeshUpdateArity == 1)
+                {
+                    _forceMeshUpdateMethod.Invoke(txt, new object[] { ignoreActiveState });
+                }
+                else if (_forceMeshUpdateArity == 0)
+                {
+                    _forceMeshUpdateMethod.Invoke(txt, null);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static TMP_FontAsset BuildArabicFontAsset()
         {
             List<uint> codepoints = GetTargetCodepoints();
@@ -883,12 +1161,11 @@ namespace ArabicTranslatorRuntime
                 Font osFont = Font.CreateDynamicFontFromOSFont(osNames, 48);
                 if (osFont != null)
                 {
-                    TMP_FontAsset dyn = TMP_FontAsset.CreateFontAsset(osFont, 48, 5, GlyphRenderMode.SDFAA, 2048, 2048, AtlasPopulationMode.Dynamic, false);
+                    TMP_FontAsset dyn = CreateDynamicTmpFontAsset(osFont, 48, 5, GlyphRenderMode.SDFAA, 2048, 2048, AtlasPopulationMode.Dynamic, false);
                     if (dyn != null)
                     {
                         dyn.name = "ArabicFallbackSDF";
-                        uint[] missing;
-                        dyn.TryAddCharacters(codepoints.ToArray(), out missing, false);
+                        TryAddTmpCharacters(dyn, codepoints.ToArray());
                         if (dyn.characterLookupTable != null &&
                             dyn.characterLookupTable.ContainsKey(0xFE8E) &&
                             dyn.characterLookupTable.ContainsKey(0x0627))
@@ -963,7 +1240,7 @@ namespace ArabicTranslatorRuntime
             TMP_FontAsset fa = ScriptableObject.CreateInstance<TMP_FontAsset>();
             fa.name = "ArabicFallbackSDF";
             SetField(fa, "m_Version", "1.1.0");
-            fa.faceInfo = FontEngine.GetFaceInfo();
+            SetPropertyOrField(fa, "faceInfo", "m_FaceInfo", FontEngine.GetFaceInfo(), true);
             fa.atlasPopulationMode = AtlasPopulationMode.Static;
             Font dummyFont = new Font("Arial");
             dummyFont.hideFlags = HideFlags.DontSave;
@@ -987,8 +1264,10 @@ namespace ArabicTranslatorRuntime
                 tex.Apply(false, false);
             }
 
-            fa.atlasTextures = new Texture2D[] { tex };
-            fa.isMultiAtlasTexturesEnabled = false;
+            SetPropertyOrField(fa, "atlasTextures", "m_AtlasTextures", new Texture2D[] { tex }, true);
+            SetPropertyOrField(fa, "atlasTexture", "m_AtlasTexture", tex, false);
+            SetPropertyOrField(fa, "atlas", "atlas", tex, false);
+            SetPropertyOrField(fa, "isMultiAtlasTexturesEnabled", "m_IsMultiAtlasTexturesEnabled", false, false);
 
             List<GlyphRect> freeRects = new List<GlyphRect> { new GlyphRect(0, 0, atlasW - 1, atlasH - 1) };
             List<GlyphRect> usedRects = new List<GlyphRect>();
@@ -1045,8 +1324,11 @@ namespace ArabicTranslatorRuntime
                     packedCount++;
                 }
 
-                TMP_Character ch = new TMP_Character(cp, fa, glyph);
-                charTable.Add(ch);
+                TMP_Character ch = CreateTmpCharacter(cp, fa, glyph);
+                if (ch != null)
+                {
+                    charTable.Add(ch);
+                }
             }
 
             tex.Apply(false, false);
@@ -1227,7 +1509,7 @@ namespace ArabicTranslatorRuntime
                     {
                         if (texts[i] != null && texts[i].gameObject != null && texts[i].gameObject.activeInHierarchy)
                         {
-                            texts[i].ForceMeshUpdate(true, true);
+                            ForceTmpMeshUpdate(texts[i], true, true);
                             texts[i].SetAllDirty();
                         }
                     }
@@ -1288,7 +1570,40 @@ namespace ArabicTranslatorRuntime
 
         private static void ApplyI2LocalizationOverrides()
         {
-            RuntimeOverrideReflection.ApplyI2LocalizationOverrides(_store, ref _i2LocManagerType, ref _i2Searched, Log);
+            List<object> extraSources = null;
+            try
+            {
+                if (!_i2SourceAssetSearched)
+                {
+                    _i2SourceAssetType = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("I2.Loc.LanguageSourceAsset");
+                    if (_i2SourceAssetType != null)
+                    {
+                        _i2SourceAssetSearched = true;
+                    }
+                }
+                if (_i2SourceAssetType != null)
+                {
+                    UnityEngine.Object[] assets = FindAllMonoObjects(_i2SourceAssetType);
+                    if (assets != null && assets.Length > 0)
+                    {
+                        extraSources = new List<object>(assets.Length);
+                        for (int i = 0; i < assets.Length; i++)
+                        {
+                            if (assets[i] == null) continue;
+                            object mSrc = RuntimeOverrideReflection.GetMemberValue(assets[i], "mSource") ??
+                                          RuntimeOverrideReflection.GetMemberValue(assets[i], "SourceData");
+                            if (mSrc != null)
+                            {
+                                extraSources.Add(mSrc);
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            RuntimeOverrideReflection.ApplyI2LocalizationOverrides(_store, ref _i2LocManagerType, ref _i2Searched, extraSources, Log);
         }
 
         private static Type GetCachedType(string fullName, string assemblyQualifiedFallback, ref Type cached, ref bool searched)
@@ -1310,6 +1625,11 @@ namespace ArabicTranslatorRuntime
             return cached;
         }
 
+        internal static Type GetUguiTextTypeInternal()
+        {
+            return GetUguiTextType();
+        }
+
         private static Type GetUguiTextType()
         {
             return GetCachedType("UnityEngine.UI.Text", "UnityEngine.UI.Text, UnityEngine.UI", ref _uguiTextType, ref _uguiSearched);
@@ -1324,6 +1644,28 @@ namespace ArabicTranslatorRuntime
         {
             return GetCachedType("UnityEngine.GUIText", "UnityEngine.GUIText, UnityEngine", ref _guiTextType, ref _guiTextSearched);
         }
+
+        internal static Type GetNguiLabelTypeInternal()
+        {
+            return GetNguiLabelType();
+        }
+
+        private static Type GetNguiLabelType()
+        {
+            return GetCachedType("UILabel", "UILabel, Assembly-CSharp", ref _nguiLabelType, ref _nguiLabelSearched);
+        }
+
+#if USE_TMP
+        internal static bool EnsureTmpComponentArabicFallback(TMP_Text txt, PropertyInfo tmpFontProp)
+        {
+            if (txt == null || _arabicFont == null || GetLanguageSDFType() != null || tmpFontProp == null || !tmpFontProp.CanRead)
+            {
+                return false;
+            }
+            TMP_FontAsset compFont = tmpFontProp.GetValue(txt, null) as TMP_FontAsset;
+            return EnsureFontAssetHasArabicFallback(compFont);
+        }
+#endif
 
         internal static bool FontSupportsArabic(Font f)
         {
@@ -1546,15 +1888,31 @@ namespace ArabicTranslatorRuntime
                     {
                         tmpActive++;
                         string translated;
+                        string activeText = curText;
+                        bool isAr = false;
                         if (TryTranslateRuntimeText(curText, out translated))
                         {
-                            txt.text = translated;
+                            activeText = translated;
+                            isAr = OverrideTranslationStore.ContainsArabicPresentationForms(translated);
+                            string wrappedTmp;
+                            if (isAr && TryWrapTmpText(txt, activeText, out wrappedTmp))
+                            {
+                                activeText = wrappedTmp;
+                            }
+                            txt.text = activeText;
                             updated = true;
                             tmpAr++;
                         }
                         else if (OverrideTranslationStore.ContainsArabicPresentationForms(curText))
                         {
+                            isAr = true;
                             tmpAr++;
+                            string wrappedTmp;
+                            if (TryWrapTmpText(txt, curText, out wrappedTmp))
+                            {
+                                txt.text = wrappedTmp;
+                                updated = true;
+                            }
                         }
                         else
                         {
@@ -1563,7 +1921,7 @@ namespace ArabicTranslatorRuntime
                     }
                     if (updated)
                     {
-                        txt.ForceMeshUpdate(true, true);
+                        ForceTmpMeshUpdate(txt, true, true);
                         txt.SetAllDirty();
                     }
                 }
@@ -1577,9 +1935,11 @@ namespace ArabicTranslatorRuntime
             int uguiActive = 0, uguiAr = 0, uguiUnmatched = 0, uguiSwitched = 0;
             int tmActive = 0, tmAr = 0, tmUnmatched = 0, tmSwitched = 0;
             int gtActive = 0, gtAr = 0, gtUnmatched = 0, gtSwitched = 0;
+            int nguiActive = 0, nguiAr = 0, nguiUnmatched = 0, nguiSwitched = 0;
             ApplyOsFontTextOverrides(GetUguiTextType(), "UGUI", out uguiActive, out uguiAr, out uguiUnmatched, out uguiSwitched);
             ApplyOsFontTextOverrides(GetTextMeshType(), "TextMesh", out tmActive, out tmAr, out tmUnmatched, out tmSwitched);
             ApplyOsFontTextOverrides(GetGuiTextType(), "GUIText", out gtActive, out gtAr, out gtUnmatched, out gtSwitched);
+            ApplyNguiLabelOverrides(out nguiActive, out nguiAr, out nguiUnmatched, out nguiSwitched);
 
 #if HAS_IMGUI
             if (_store.HasOverrides)
@@ -1588,7 +1948,7 @@ namespace ArabicTranslatorRuntime
             }
 #endif
 
-            if (tmpActive + uguiActive + tmActive + gtActive > 0)
+            if (tmpActive + uguiActive + tmActive + gtActive + nguiActive > 0)
             {
                 string summary = "[Diag] TMP(active=" + tmpActive + ", ar=" + tmpAr + ", unmatched=" + tmpUnmatched +
                                  ") UGUI(active=" + uguiActive + ", ar=" + uguiAr + ", unmatched=" + uguiUnmatched + ", fontSwitched=" + uguiSwitched +
@@ -1596,6 +1956,10 @@ namespace ArabicTranslatorRuntime
                 if (gtActive > 0)
                 {
                     summary += " GUIText(active=" + gtActive + ", ar=" + gtAr + ", unmatched=" + gtUnmatched + ", fontSwitched=" + gtSwitched + ")";
+                }
+                if (nguiActive > 0)
+                {
+                    summary += " NGUI(active=" + nguiActive + ", ar=" + nguiAr + ", unmatched=" + nguiUnmatched + ", fontSwitched=" + nguiSwitched + ")";
                 }
                 if (!string.Equals(summary, _lastDiagSummary, StringComparison.Ordinal))
                 {
@@ -1646,11 +2010,15 @@ namespace ArabicTranslatorRuntime
                     }
                     activeCount++;
                     string translated;
+                    string effectiveText = curText;
+                    bool textChanged = false;
                     bool hasArabic = false;
                     if (TryTranslateRuntimeText(curText, out translated))
                     {
+                        effectiveText = translated;
                         textProp.SetValue(comp, translated, null);
                         hasArabic = true;
+                        textChanged = true;
                     }
                     else if (OverrideTranslationStore.ContainsArabicPresentationForms(curText))
                     {
@@ -1681,6 +2049,14 @@ namespace ArabicTranslatorRuntime
                                 }
                             }
                         }
+                        if (string.Equals(label, "UGUI", StringComparison.Ordinal))
+                        {
+                            string wrappedUgui;
+                            if (TryWrapUguiText(comp, effectiveText, out wrappedUgui) && !string.Equals(wrappedUgui, textChanged ? effectiveText : curText, StringComparison.Ordinal))
+                            {
+                                textProp.SetValue(comp, wrappedUgui, null);
+                            }
+                        }
                     }
                 }
             }
@@ -1688,6 +2064,623 @@ namespace ArabicTranslatorRuntime
             {
                 Log("WARNING in " + label + " override loop: " + ex.Message);
             }
+        }
+
+        private static void ApplyNguiLabelOverrides(
+            out int activeCount,
+            out int arabicCount,
+            out int unmatchedCount,
+            out int fontSwitchedCount
+        )
+        {
+            activeCount = 0;
+            arabicCount = 0;
+            unmatchedCount = 0;
+            fontSwitchedCount = 0;
+            Type labelType = GetNguiLabelType();
+            if (labelType == null)
+            {
+                return;
+            }
+            try
+            {
+                PropertyInfo textProp = labelType.GetProperty("text", BindingFlags.Public | BindingFlags.Instance);
+                FieldInfo textField = (textProp == null) ? labelType.GetField("mText", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance) : null;
+                if (textProp == null && textField == null)
+                {
+                    return;
+                }
+                PropertyInfo bitmapFontProp = labelType.GetProperty("bitmapFont", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo ttfProp = labelType.GetProperty("trueTypeFont", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo ambiguousFontProp = labelType.GetProperty("ambiguousFont", BindingFlags.Public | BindingFlags.Instance);
+                PropertyInfo fontSizeProp = labelType.GetProperty("fontSize", BindingFlags.Public | BindingFlags.Instance);
+                MethodInfo markChangedMethod = labelType.GetMethod("MarkAsChanged", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+
+                UnityEngine.Object[] items = FindAllMonoObjects(labelType);
+                for (int i = 0; i < items.Length; i++)
+                {
+                    Component comp = items[i] as Component;
+                    if (comp == null || comp.gameObject == null || !comp.gameObject.activeInHierarchy)
+                    {
+                        continue;
+                    }
+                    string curText = (textProp != null) ? (textProp.GetValue(comp, null) as string) : (textField.GetValue(comp) as string);
+                    if (string.IsNullOrEmpty(curText))
+                    {
+                        continue;
+                    }
+                    activeCount++;
+                    string translated;
+                    string effectiveText = curText;
+                    bool hasArabic = false;
+                    bool changed = false;
+                    if (TryTranslateRuntimeText(curText, out translated))
+                    {
+                        effectiveText = translated;
+                        if (textProp != null && textProp.CanWrite)
+                        {
+                            textProp.SetValue(comp, translated, null);
+                        }
+                        else if (textField != null)
+                        {
+                            textField.SetValue(comp, translated);
+                        }
+                        hasArabic = OverrideTranslationStore.ContainsArabicPresentationForms(translated);
+                        changed = true;
+                    }
+                    else if (OverrideTranslationStore.ContainsArabicPresentationForms(curText))
+                    {
+                        hasArabic = true;
+                    }
+                    else
+                    {
+                        unmatchedCount++;
+                    }
+
+                    if (hasArabic)
+                    {
+                        arabicCount++;
+                        Font arFont = GetUguiArabicOsFont();
+                        if (arFont != null)
+                        {
+                            bool fontSwitched;
+                            if (ApplyNguiFontToLabel(comp, arFont, bitmapFontProp, ttfProp, ambiguousFontProp, fontSizeProp, out fontSwitched))
+                            {
+                                changed = true;
+                            }
+                            if (fontSwitched)
+                            {
+                                fontSwitchedCount++;
+                            }
+                        }
+                        string wrappedNgui;
+                        if (TryWrapNguiLabelText(comp, effectiveText, out wrappedNgui))
+                        {
+                            if (textProp != null && textProp.CanWrite)
+                            {
+                                textProp.SetValue(comp, wrappedNgui, null);
+                            }
+                            else if (textField != null)
+                            {
+                                textField.SetValue(comp, wrappedNgui);
+                            }
+                            changed = true;
+                        }
+                    }
+
+                    if (changed && markChangedMethod != null)
+                    {
+                        markChangedMethod.Invoke(comp, null);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log("WARNING in NGUI UILabel override loop: " + ex.Message);
+            }
+        }
+
+        [ThreadStatic]
+        private static bool _inWrapMeasure;
+
+        private static bool _monoReflectInit;
+        private static MethodInfo _unityObjGetInstanceIdMethod;
+        private static FieldInfo _vec2XField;
+        private static PropertyInfo _vec2XProp;
+
+        private static void EnsureMonoReflectInit()
+        {
+            if (_monoReflectInit)
+            {
+                return;
+            }
+            _monoReflectInit = true;
+            _unityObjGetInstanceIdMethod = typeof(UnityEngine.Object).GetMethod("GetInstanceID", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+        }
+
+        private static long GetUnityObjectCacheKey(object obj)
+        {
+            EnsureMonoReflectInit();
+            if (_unityObjGetInstanceIdMethod != null && obj != null)
+            {
+                try
+                {
+                    object idObj = _unityObjGetInstanceIdMethod.Invoke(obj, null);
+                    if (idObj is int)
+                    {
+                        return (int)idObj;
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return (obj != null) ? obj.GetHashCode() : 0L;
+        }
+
+        private static float ReadVector2X(object vecObj)
+        {
+            if (vecObj == null)
+            {
+                return 0f;
+            }
+            if (_vec2XField == null && _vec2XProp == null)
+            {
+                Type vt = vecObj.GetType();
+                _vec2XField = vt.GetField("x", BindingFlags.Public | BindingFlags.Instance);
+                if (_vec2XField == null)
+                {
+                    _vec2XProp = vt.GetProperty("x", BindingFlags.Public | BindingFlags.Instance);
+                }
+            }
+            if (_vec2XField != null)
+            {
+                object v = _vec2XField.GetValue(vecObj);
+                return (v is float) ? (float)v : 0f;
+            }
+            if (_vec2XProp != null && _vec2XProp.CanRead)
+            {
+                object v = _vec2XProp.GetValue(vecObj, null);
+                return (v is float) ? (float)v : 0f;
+            }
+            return 0f;
+        }
+
+        private static bool _nguiWrapInit;
+        private static PropertyInfo _nguiOverflowProp;
+        private static PropertyInfo _nguiMaxLineProp;
+        private static PropertyInfo _nguiMultiLineProp;
+        private static MethodInfo _nguiUpdateTextMethod;
+        private static FieldInfo _nguiRegionWidthField;
+        private static MethodInfo _nguiCalcPrintedSizeMethod;
+
+        internal static bool TryWrapNguiLabelText(object comp, string text, out string wrapped)
+        {
+            wrapped = text;
+            if (_inWrapMeasure || comp == null || string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(text))
+            {
+                return false;
+            }
+            UnityEngine.Object uObj = comp as UnityEngine.Object;
+            if (uObj == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (!_nguiWrapInit)
+                {
+                    _nguiWrapInit = true;
+                    Type lblType = GetNguiLabelType();
+                    if (lblType != null)
+                    {
+                        _nguiOverflowProp = lblType.GetProperty("overflowMethod", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiMaxLineProp = lblType.GetProperty("maxLineCount", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiMultiLineProp = lblType.GetProperty("multiLine", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiUpdateTextMethod = lblType.GetMethod("UpdateNGUIText", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                    }
+                    Type nguiTextType = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("NGUIText");
+                    if (nguiTextType != null)
+                    {
+                        _nguiRegionWidthField = nguiTextType.GetField("regionWidth", BindingFlags.Public | BindingFlags.Static);
+                        _nguiCalcPrintedSizeMethod = nguiTextType.GetMethod("CalculatePrintedSize", BindingFlags.Public | BindingFlags.Static, null, new Type[] { typeof(string) }, null);
+                    }
+                }
+
+                if (_nguiUpdateTextMethod == null || _nguiRegionWidthField == null || _nguiCalcPrintedSizeMethod == null)
+                {
+                    return false;
+                }
+                if (_nguiOverflowProp != null && _nguiOverflowProp.CanRead)
+                {
+                    object ovObj = _nguiOverflowProp.GetValue(comp, null);
+                    if (ovObj != null && Convert.ToInt32(ovObj) == 2)
+                    {
+                        return false;
+                    }
+                }
+                if (_nguiMaxLineProp != null && _nguiMaxLineProp.CanRead)
+                {
+                    object mlObj = _nguiMaxLineProp.GetValue(comp, null);
+                    if (mlObj is int && (int)mlObj == 1)
+                    {
+                        return false;
+                    }
+                }
+                if (_nguiMultiLineProp != null && _nguiMultiLineProp.CanRead)
+                {
+                    object multiObj = _nguiMultiLineProp.GetValue(comp, null);
+                    if (multiObj is bool && !((bool)multiObj))
+                    {
+                        return false;
+                    }
+                }
+
+                _inWrapMeasure = true;
+                try
+                {
+                    _nguiUpdateTextMethod.Invoke(comp, null);
+                    object rwObj = _nguiRegionWidthField.GetValue(null);
+                    if (!(rwObj is int))
+                    {
+                        return false;
+                    }
+                    int regionW = (int)rwObj;
+                    if (regionW <= 4 || regionW >= 100000)
+                    {
+                        return false;
+                    }
+
+                    float maxWidth = (float)(regionW - 2);
+                    long cacheKey = GetUnityObjectCacheKey(uObj);
+                    _nguiRegionWidthField.SetValue(null, 1000000);
+                    try
+                    {
+                        Func<string, float> measure = delegate(string cand)
+                        {
+                            object szObj = _nguiCalcPrintedSizeMethod.Invoke(null, new object[] { cand });
+                            return ReadVector2X(szObj);
+                        };
+                        return RtlLineWrapper.WrapCached(cacheKey, text, maxWidth, measure, out wrapped);
+                    }
+                    finally
+                    {
+                        _nguiRegionWidthField.SetValue(null, regionW);
+                    }
+                }
+                finally
+                {
+                    _inWrapMeasure = false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+#if USE_TMP
+        private static bool _tmpWrapInit;
+        private static PropertyInfo _tmpWrapModeProp;
+        private static PropertyInfo _tmpEnableWrapProp;
+        private static PropertyInfo _tmpRtProp;
+        private static PropertyInfo _tmpMarginProp;
+        private static MethodInfo _tmpGetPrefMethod;
+
+        internal static bool TryWrapTmpText(TMP_Text txt, string text, out string wrapped)
+        {
+            wrapped = text;
+            if (_inWrapMeasure || txt == null || string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(text))
+            {
+                return false;
+            }
+            try
+            {
+                if (!_tmpWrapInit)
+                {
+                    _tmpWrapInit = true;
+                    Type tType = typeof(TMP_Text);
+                    _tmpWrapModeProp = tType.GetProperty("textWrappingMode", BindingFlags.Public | BindingFlags.Instance);
+                    _tmpEnableWrapProp = tType.GetProperty("enableWordWrapping", BindingFlags.Public | BindingFlags.Instance);
+                    _tmpRtProp = tType.GetProperty("rectTransform", BindingFlags.Public | BindingFlags.Instance);
+                    _tmpMarginProp = tType.GetProperty("margin", BindingFlags.Public | BindingFlags.Instance);
+                    _tmpGetPrefMethod = tType.GetMethod("GetPreferredValues", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                }
+
+                if (_tmpRtProp == null || _tmpGetPrefMethod == null)
+                {
+                    return false;
+                }
+
+                if (_tmpWrapModeProp != null && _tmpWrapModeProp.CanRead)
+                {
+                    object modeObj = _tmpWrapModeProp.GetValue(txt, null);
+                    int mode = (modeObj != null) ? Convert.ToInt32(modeObj) : 0;
+                    if (mode != 1 && mode != 2)
+                    {
+                        return false;
+                    }
+                }
+                else if (_tmpEnableWrapProp != null && _tmpEnableWrapProp.CanRead)
+                {
+                    object ewObj = _tmpEnableWrapProp.GetValue(txt, null);
+                    if (ewObj is bool && !((bool)ewObj))
+                    {
+                        return false;
+                    }
+                }
+
+                object rtObj = _tmpRtProp.GetValue(txt, null);
+                UnityEngine.Object rtUnity = rtObj as UnityEngine.Object;
+                if (rtObj == null || rtUnity == null)
+                {
+                    return false;
+                }
+                object rectObj = RuntimeOverrideReflection.GetMemberValue(rtObj, "rect");
+                object wObj = RuntimeOverrideReflection.GetMemberValue(rectObj, "width");
+                if (!(wObj is float))
+                {
+                    return false;
+                }
+                float marginX = 0f;
+                float marginZ = 0f;
+                if (_tmpMarginProp != null && _tmpMarginProp.CanRead)
+                {
+                    object marginObj = _tmpMarginProp.GetValue(txt, null);
+                    if (marginObj != null)
+                    {
+                        object mx = RuntimeOverrideReflection.GetMemberValue(marginObj, "x");
+                        object mz = RuntimeOverrideReflection.GetMemberValue(marginObj, "z");
+                        if (mx is float) marginX = (float)mx;
+                        if (mz is float) marginZ = (float)mz;
+                    }
+                }
+                float resolvedW;
+                if (!RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(txt, (float)wObj, out resolvedW))
+                {
+                    return false;
+                }
+                float availW = resolvedW - marginX - marginZ - 2f;
+                if (availW <= 4f || availW >= 100000f)
+                {
+                    return false;
+                }
+
+                _inWrapMeasure = true;
+                try
+                {
+                    Func<string, float> measure = delegate(string cand)
+                    {
+                        object szObj = _tmpGetPrefMethod.Invoke(txt, new object[] { cand });
+                        return ReadVector2X(szObj);
+                    };
+                    return RtlLineWrapper.WrapCached(GetUnityObjectCacheKey(txt), text, availW, measure, out wrapped);
+                }
+                finally
+                {
+                    _inWrapMeasure = false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+#endif
+
+        private static bool _uguiWrapInit;
+        private static PropertyInfo _uguiHorizOvProp;
+        private static PropertyInfo _uguiRtProp;
+        private static PropertyInfo _uguiGenLayoutProp;
+        private static MethodInfo _uguiGetGenSettingsMethod;
+        private static PropertyInfo _uguiPpuProp;
+        private static MethodInfo _tgGetPrefWidthMethod;
+        private static FieldInfo _tgsHorizOvField;
+        private static object _tgsOverflowEnum;
+        private static object _uguiZeroVec2;
+
+        internal static bool TryWrapUguiText(object comp, string text, out string wrapped)
+        {
+            wrapped = text;
+            if (_inWrapMeasure || comp == null || string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(text))
+            {
+                return false;
+            }
+            Component uComp = comp as Component;
+            if (uComp == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                if (!_uguiWrapInit)
+                {
+                    _uguiWrapInit = true;
+                    Type vec2Type = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("UnityEngine.Vector2");
+                    Type tgType = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("UnityEngine.TextGenerator");
+                    Type tgsType = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("UnityEngine.TextGenerationSettings");
+                    Type tType = GetUguiTextType();
+                    if (tType != null && vec2Type != null)
+                    {
+                        _uguiHorizOvProp = tType.GetProperty("horizontalOverflow", BindingFlags.Public | BindingFlags.Instance);
+                        _uguiRtProp = tType.GetProperty("rectTransform", BindingFlags.Public | BindingFlags.Instance);
+                        _uguiGenLayoutProp = tType.GetProperty("cachedTextGeneratorForLayout", BindingFlags.Public | BindingFlags.Instance);
+                        _uguiGetGenSettingsMethod = tType.GetMethod("GetGenerationSettings", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { vec2Type }, null);
+                        _uguiPpuProp = tType.GetProperty("pixelsPerUnit", BindingFlags.Public | BindingFlags.Instance);
+                        _uguiZeroVec2 = Activator.CreateInstance(vec2Type);
+                    }
+                    if (tgType != null && tgsType != null)
+                    {
+                        _tgGetPrefWidthMethod = tgType.GetMethod("GetPreferredWidth", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), tgsType }, null);
+                        _tgsHorizOvField = tgsType.GetField("horizontalOverflow", BindingFlags.Public | BindingFlags.Instance);
+                        if (_tgsHorizOvField != null)
+                        {
+                            _tgsOverflowEnum = Enum.ToObject(_tgsHorizOvField.FieldType, 1);
+                        }
+                    }
+                }
+
+                if (_uguiHorizOvProp == null || _uguiRtProp == null || _uguiGenLayoutProp == null ||
+                    _uguiGetGenSettingsMethod == null || _tgGetPrefWidthMethod == null ||
+                    _tgsHorizOvField == null || _tgsOverflowEnum == null || _uguiZeroVec2 == null)
+                {
+                    return false;
+                }
+
+                object hoObj = _uguiHorizOvProp.GetValue(comp, null);
+                if (hoObj == null || Convert.ToInt32(hoObj) != 0)
+                {
+                    return false;
+                }
+
+                object rtObj = _uguiRtProp.GetValue(comp, null);
+                object rectObj = RuntimeOverrideReflection.GetMemberValue(rtObj, "rect");
+                object wObj = RuntimeOverrideReflection.GetMemberValue(rectObj, "width");
+                if (!(wObj is float))
+                {
+                    return false;
+                }
+                float resolvedW;
+                if (!RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(uComp, (float)wObj, out resolvedW))
+                {
+                    return false;
+                }
+                float availW = resolvedW - 2f;
+                if (availW <= 4f || availW >= 100000f)
+                {
+                    return false;
+                }
+
+                object gen = _uguiGenLayoutProp.GetValue(comp, null);
+                if (gen == null)
+                {
+                    return false;
+                }
+
+                float ppu = 1f;
+                if (_uguiPpuProp != null && _uguiPpuProp.CanRead)
+                {
+                    object ppuObj = _uguiPpuProp.GetValue(comp, null);
+                    if (ppuObj is float && (float)ppuObj > 0.01f)
+                    {
+                        ppu = (float)ppuObj;
+                    }
+                }
+
+                object settings = _uguiGetGenSettingsMethod.Invoke(comp, new object[] { _uguiZeroVec2 });
+                if (settings == null)
+                {
+                    return false;
+                }
+                _tgsHorizOvField.SetValue(settings, _tgsOverflowEnum);
+
+                long cacheKey = GetUnityObjectCacheKey(uComp);
+                _inWrapMeasure = true;
+                try
+                {
+                    Func<string, float> measure = delegate(string cand)
+                    {
+                        object pwObj = _tgGetPrefWidthMethod.Invoke(gen, new object[] { cand, settings });
+                        return (pwObj is float) ? ((float)pwObj / ppu) : 0f;
+                    };
+                    return RtlLineWrapper.WrapCached(cacheKey, text, availW, measure, out wrapped);
+                }
+                finally
+                {
+                    _inWrapMeasure = false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static bool ApplyNguiFontToLabel(
+            object comp,
+            Font arFont,
+            PropertyInfo bitmapFontProp,
+            PropertyInfo ttfProp,
+            PropertyInfo ambiguousFontProp,
+            PropertyInfo fontSizeProp,
+            out bool fontSwitched
+        )
+        {
+            fontSwitched = false;
+            if (comp == null || arFont == null)
+            {
+                return false;
+            }
+            bool changed = false;
+            int savedBmpDefaultSize = 0;
+            if (bitmapFontProp != null && bitmapFontProp.CanRead && bitmapFontProp.CanWrite)
+            {
+                object curBmp = bitmapFontProp.GetValue(comp, null);
+                UnityEngine.Object bmpUnityObj = curBmp as UnityEngine.Object;
+                bool hasRealBmp = (curBmp != null) && (bmpUnityObj == null ? !(curBmp is UnityEngine.Object) : (bmpUnityObj != null));
+                if (hasRealBmp)
+                {
+                    if (fontSizeProp != null && fontSizeProp.CanRead && fontSizeProp.CanWrite)
+                    {
+                        object curSzObj = fontSizeProp.GetValue(comp, null);
+                        if (curSzObj is int && (int)curSzObj <= 0)
+                        {
+                            PropertyInfo defSzProp = curBmp.GetType().GetProperty("defaultSize", BindingFlags.Public | BindingFlags.Instance);
+                            if (defSzProp != null && defSzProp.CanRead)
+                            {
+                                object defSzObj = defSzProp.GetValue(curBmp, null);
+                                if (defSzObj is int && (int)defSzObj > 0)
+                                {
+                                    savedBmpDefaultSize = (int)defSzObj;
+                                }
+                            }
+                        }
+                    }
+                    bitmapFontProp.SetValue(comp, null, null);
+                    changed = true;
+                }
+            }
+            if (ttfProp != null && ttfProp.CanRead && ttfProp.CanWrite)
+            {
+                Font curTtf = ttfProp.GetValue(comp, null) as Font;
+                if (!object.ReferenceEquals(curTtf, arFont) && (curTtf == null || !FontSupportsArabic(curTtf)))
+                {
+                    ttfProp.SetValue(comp, arFont, null);
+                    fontSwitched = true;
+                    changed = true;
+                }
+            }
+            else if (ambiguousFontProp != null && ambiguousFontProp.CanRead && ambiguousFontProp.CanWrite)
+            {
+                object curAmb = ambiguousFontProp.GetValue(comp, null);
+                Font curAmbFont = curAmb as Font;
+                if (!object.ReferenceEquals(curAmbFont, arFont) && (curAmbFont == null || !FontSupportsArabic(curAmbFont)))
+                {
+                    ambiguousFontProp.SetValue(comp, arFont, null);
+                    fontSwitched = true;
+                    changed = true;
+                }
+            }
+            if (savedBmpDefaultSize > 0 && fontSizeProp != null && fontSizeProp.CanWrite)
+            {
+                fontSizeProp.SetValue(comp, savedBmpDefaultSize, null);
+                changed = true;
+            }
+            return changed;
         }
     }
 #if HAS_IMGUI
@@ -2137,6 +3130,530 @@ namespace ArabicTranslatorRuntime
         }
     }
 #endif
+
+    internal sealed class ManagedMethodDetour
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll")]
+        private static extern bool FlushInstructionCache(IntPtr hProcess, IntPtr lpBaseAddress, UIntPtr dwSize);
+
+        public MethodInfo TargetMethod;
+        public IntPtr TargetPtr;
+        public byte[] OrigBytes;
+        public byte[] PatchBytes;
+        public int ActiveDepth;
+        public readonly object SyncRoot = new object();
+
+        public static ManagedMethodDetour Install(MethodInfo target, MethodInfo hook, Action<string> log)
+        {
+            if (target == null || hook == null || target.IsAbstract)
+            {
+                return null;
+            }
+            try
+            {
+                RuntimeHelpers.PrepareMethod(target.MethodHandle);
+                RuntimeHelpers.PrepareMethod(hook.MethodHandle);
+                IntPtr targetPtr = target.MethodHandle.GetFunctionPointer();
+                IntPtr hookPtr = hook.MethodHandle.GetFunctionPointer();
+                if (targetPtr == IntPtr.Zero || hookPtr == IntPtr.Zero || targetPtr == hookPtr)
+                {
+                    return null;
+                }
+
+                int patchLen = (IntPtr.Size == 4) ? 5 : 12;
+                byte[] origBytes = new byte[patchLen];
+                Marshal.Copy(targetPtr, origBytes, 0, patchLen);
+
+                byte[] patchBytes = new byte[patchLen];
+                if (IntPtr.Size == 4)
+                {
+                    int rel = unchecked((int)(hookPtr.ToInt32() - (targetPtr.ToInt32() + 5)));
+                    patchBytes[0] = 0xE9;
+                    byte[] relBytes = BitConverter.GetBytes(rel);
+                    Array.Copy(relBytes, 0, patchBytes, 1, 4);
+                }
+                else
+                {
+                    patchBytes[0] = 0x48;
+                    patchBytes[1] = 0xB8;
+                    byte[] addrBytes = BitConverter.GetBytes(hookPtr.ToInt64());
+                    Array.Copy(addrBytes, 0, patchBytes, 2, 8);
+                    patchBytes[10] = 0xFF;
+                    patchBytes[11] = 0xE0;
+                }
+
+                if (!WriteCodeBytes(targetPtr, patchBytes))
+                {
+                    return null;
+                }
+
+                ManagedMethodDetour detour = new ManagedMethodDetour();
+                detour.TargetMethod = target;
+                detour.TargetPtr = targetPtr;
+                detour.OrigBytes = origBytes;
+                detour.PatchBytes = patchBytes;
+                return detour;
+            }
+            catch (Exception ex)
+            {
+                if (log != null)
+                {
+                    string typeName = (target.DeclaringType != null) ? target.DeclaringType.Name : "?";
+                    log("WARNING: Failed to detour " + typeName + "." + target.Name + ": " + ex.Message);
+                }
+                return null;
+            }
+        }
+
+        private static bool WriteCodeBytes(IntPtr addr, byte[] bytes)
+        {
+            uint oldProt;
+            UIntPtr size = new UIntPtr((uint)bytes.Length);
+            if (!VirtualProtect(addr, size, 0x40u, out oldProt))
+            {
+                return false;
+            }
+            Marshal.Copy(bytes, 0, addr, bytes.Length);
+            uint dummy;
+            VirtualProtect(addr, size, oldProt, out dummy);
+            FlushInstructionCache(GetCurrentProcess(), addr, size);
+            return true;
+        }
+
+        public void BeginOriginalCall()
+        {
+            if (ActiveDepth == 0)
+            {
+                WriteCodeBytes(TargetPtr, OrigBytes);
+            }
+            ActiveDepth++;
+        }
+
+        public void EndOriginalCall()
+        {
+            if (ActiveDepth > 0)
+            {
+                ActiveDepth--;
+                if (ActiveDepth == 0)
+                {
+                    WriteCodeBytes(TargetPtr, PatchBytes);
+                }
+            }
+        }
+    }
+
+    internal static class MonoTextSetterInterceptor
+    {
+        private static OverrideTranslationStore _store;
+        private static Func<Font> _osFontProvider;
+
+#if USE_TMP
+        private static bool _attemptedTmp;
+        private static PropertyInfo _tmpFontProp;
+        private static ManagedMethodDetour _detourTmpSetText;
+        private static ManagedMethodDetour _detourTmpSetTextBool;
+        private static ManagedMethodDetour _detourTmpSetText1;
+        private delegate void TmpSetTextBoolDelegate(TMP_Text self, string sourceText, bool syncTextInputBox);
+        private delegate void TmpSetText1Delegate(TMP_Text self, string sourceText);
+        private static TmpSetTextBoolDelegate _origTmpSetTextBool;
+        private static TmpSetText1Delegate _origTmpSetText1;
+#endif
+
+        private static bool _attemptedUgui;
+        private static PropertyInfo _uguiFontProp;
+        private static ManagedMethodDetour _detourUguiSetText;
+
+        private static bool _attemptedNgui;
+        private static PropertyInfo _nguiBmpProp;
+        private static PropertyInfo _nguiTtfProp;
+        private static PropertyInfo _nguiAmbProp;
+        private static PropertyInfo _nguiSizeProp;
+        private static MethodInfo _nguiMarkChanged;
+        private static ManagedMethodDetour _detourNguiSetText;
+
+        public static void EnsureInstalled(OverrideTranslationStore store, Func<Font> osFontProvider, Action<string> log)
+        {
+            _store = store;
+            _osFontProvider = osFontProvider;
+            if (store == null)
+            {
+                return;
+            }
+
+            List<string> newHooks = new List<string>();
+
+#if USE_TMP
+            if (!_attemptedTmp)
+            {
+                _attemptedTmp = true;
+                try
+                {
+                    Type tmpType = typeof(TMP_Text);
+                    _tmpFontProp = tmpType.GetProperty("font", BindingFlags.Public | BindingFlags.Instance);
+
+                    MethodInfo mSetText = tmpType.GetMethod("set_text", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                    MethodInfo hSetText = typeof(MonoTextSetterInterceptor).GetMethod("Hook_TmpSetText", BindingFlags.NonPublic | BindingFlags.Static);
+                    if (mSetText != null && hSetText != null)
+                    {
+                        _detourTmpSetText = ManagedMethodDetour.Install(mSetText, hSetText, log);
+                        if (_detourTmpSetText != null)
+                        {
+                            newHooks.Add("TMP_Text.set_text");
+                        }
+                    }
+
+                    MethodInfo mSetTextBool = tmpType.GetMethod("SetText", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), typeof(bool) }, null);
+                    MethodInfo hSetTextBool = typeof(MonoTextSetterInterceptor).GetMethod("Hook_TmpSetTextBool", BindingFlags.NonPublic | BindingFlags.Static);
+                    if (mSetTextBool != null && hSetTextBool != null)
+                    {
+                        _origTmpSetTextBool = Delegate.CreateDelegate(typeof(TmpSetTextBoolDelegate), mSetTextBool, false) as TmpSetTextBoolDelegate;
+                        _detourTmpSetTextBool = ManagedMethodDetour.Install(mSetTextBool, hSetTextBool, log);
+                        if (_detourTmpSetTextBool != null)
+                        {
+                            newHooks.Add("TMP_Text.SetText(string,bool)");
+                        }
+                    }
+
+                    MethodInfo mSetText1 = tmpType.GetMethod("SetText", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                    MethodInfo hSetText1 = typeof(MonoTextSetterInterceptor).GetMethod("Hook_TmpSetText1", BindingFlags.NonPublic | BindingFlags.Static);
+                    if (mSetText1 != null && hSetText1 != null)
+                    {
+                        _origTmpSetText1 = Delegate.CreateDelegate(typeof(TmpSetText1Delegate), mSetText1, false) as TmpSetText1Delegate;
+                        _detourTmpSetText1 = ManagedMethodDetour.Install(mSetText1, hSetText1, log);
+                        if (_detourTmpSetText1 != null)
+                        {
+                            newHooks.Add("TMP_Text.SetText(string)");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (log != null) log("WARNING: TMP text-setter hook skipped: " + ex.Message);
+                }
+            }
+#endif
+
+            if (!_attemptedUgui)
+            {
+                Type uguiType = ArabicFontInjector.GetUguiTextTypeInternal();
+                if (uguiType != null)
+                {
+                    _attemptedUgui = true;
+                    try
+                    {
+                        _uguiFontProp = uguiType.GetProperty("font", BindingFlags.Public | BindingFlags.Instance);
+                        MethodInfo mUgui = uguiType.GetMethod("set_text", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                        MethodInfo hUgui = typeof(MonoTextSetterInterceptor).GetMethod("Hook_UguiSetText", BindingFlags.NonPublic | BindingFlags.Static);
+                        if (mUgui != null && hUgui != null)
+                        {
+                            _detourUguiSetText = ManagedMethodDetour.Install(mUgui, hUgui, log);
+                            if (_detourUguiSetText != null)
+                            {
+                                newHooks.Add("UI.Text.set_text");
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (log != null) log("WARNING: UGUI text-setter hook skipped: " + ex.Message);
+                    }
+                }
+            }
+
+            if (!_attemptedNgui)
+            {
+                Type nguiType = ArabicFontInjector.GetNguiLabelTypeInternal();
+                if (nguiType != null)
+                {
+                    _attemptedNgui = true;
+                    try
+                    {
+                        _nguiBmpProp = nguiType.GetProperty("bitmapFont", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiTtfProp = nguiType.GetProperty("trueTypeFont", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiAmbProp = nguiType.GetProperty("ambiguousFont", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiSizeProp = nguiType.GetProperty("fontSize", BindingFlags.Public | BindingFlags.Instance);
+                        _nguiMarkChanged = nguiType.GetMethod("MarkAsChanged", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+
+                        MethodInfo mNgui = nguiType.GetMethod("set_text", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                        MethodInfo hNgui = typeof(MonoTextSetterInterceptor).GetMethod("Hook_NguiSetText", BindingFlags.NonPublic | BindingFlags.Static);
+                        if (mNgui != null && hNgui != null)
+                        {
+                            _detourNguiSetText = ManagedMethodDetour.Install(mNgui, hNgui, log);
+                            if (_detourNguiSetText != null)
+                            {
+                                newHooks.Add("UILabel.set_text");
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (log != null) log("WARNING: NGUI text-setter hook skipped: " + ex.Message);
+                    }
+                }
+            }
+
+            if (newHooks.Count > 0 && log != null)
+            {
+                log("Managed text-setter interceptor initialized (hooks=" + newHooks.Count + ": " + string.Join(", ", newHooks.ToArray()) + ").");
+            }
+        }
+
+        private static string TranslateSetterValue(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return value;
+            }
+            if (OverrideTranslationStore.ContainsArabicPresentationForms(value))
+            {
+                return value;
+            }
+            if (_store == null || !_store.HasOverrides)
+            {
+                return value;
+            }
+            try
+            {
+                string translated;
+                if (_store.TryTranslateRuntimeText(value, out translated) && !string.IsNullOrEmpty(translated))
+                {
+                    return translated;
+                }
+            }
+            catch
+            {
+            }
+            return value;
+        }
+
+#if USE_TMP
+        private static string PrepareTmpTextValue(TMP_Text self, string value)
+        {
+            string finalValue = TranslateSetterValue(value);
+            try
+            {
+                if (self != null && OverrideTranslationStore.ContainsArabicPresentationForms(finalValue))
+                {
+                    ArabicFontInjector.EnsureTmpComponentArabicFallback(self, _tmpFontProp);
+                    string wrapped;
+                    if (ArabicFontInjector.TryWrapTmpText(self, finalValue, out wrapped))
+                    {
+                        finalValue = wrapped;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return finalValue;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void Hook_TmpSetText(TMP_Text self, string value)
+        {
+            string finalValue = PrepareTmpTextValue(self, value);
+            ManagedMethodDetour d = _detourTmpSetText;
+            if (d == null)
+            {
+                return;
+            }
+            lock (d.SyncRoot)
+            {
+                d.BeginOriginalCall();
+                try
+                {
+                    self.text = finalValue;
+                }
+                finally
+                {
+                    d.EndOriginalCall();
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void Hook_TmpSetTextBool(TMP_Text self, string sourceText, bool syncTextInputBox)
+        {
+            string finalValue = PrepareTmpTextValue(self, sourceText);
+            ManagedMethodDetour d = _detourTmpSetTextBool;
+            if (d == null)
+            {
+                return;
+            }
+            lock (d.SyncRoot)
+            {
+                d.BeginOriginalCall();
+                try
+                {
+                    if (_origTmpSetTextBool != null)
+                    {
+                        _origTmpSetTextBool(self, finalValue, syncTextInputBox);
+                    }
+                    else
+                    {
+                        d.TargetMethod.Invoke(self, new object[] { finalValue, syncTextInputBox });
+                    }
+                }
+                finally
+                {
+                    d.EndOriginalCall();
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void Hook_TmpSetText1(TMP_Text self, string sourceText)
+        {
+            string finalValue = PrepareTmpTextValue(self, sourceText);
+            ManagedMethodDetour d = _detourTmpSetText1;
+            if (d == null)
+            {
+                return;
+            }
+            lock (d.SyncRoot)
+            {
+                d.BeginOriginalCall();
+                try
+                {
+                    if (_origTmpSetText1 != null)
+                    {
+                        _origTmpSetText1(self, finalValue);
+                    }
+                    else
+                    {
+                        d.TargetMethod.Invoke(self, new object[] { finalValue });
+                    }
+                }
+                finally
+                {
+                    d.EndOriginalCall();
+                }
+            }
+        }
+#endif
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void Hook_UguiSetText(object self, string value)
+        {
+            string finalValue = TranslateSetterValue(value);
+            try
+            {
+                if (self != null && OverrideTranslationStore.ContainsArabicPresentationForms(finalValue))
+                {
+                    if (_uguiFontProp != null && _osFontProvider != null)
+                    {
+                        Font arFont = _osFontProvider();
+                        if (arFont != null)
+                        {
+                            Font curFont = _uguiFontProp.GetValue(self, null) as Font;
+                            if (!object.ReferenceEquals(curFont, arFont) && (curFont == null || !ArabicFontInjector.FontSupportsArabic(curFont)))
+                            {
+                                _uguiFontProp.SetValue(self, arFont, null);
+                            }
+                        }
+                    }
+                    string wrapped;
+                    if (ArabicFontInjector.TryWrapUguiText(self, finalValue, out wrapped))
+                    {
+                        finalValue = wrapped;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            ManagedMethodDetour d = _detourUguiSetText;
+            if (d == null)
+            {
+                return;
+            }
+            lock (d.SyncRoot)
+            {
+                d.BeginOriginalCall();
+                try
+                {
+                    d.TargetMethod.Invoke(self, new object[] { finalValue });
+                }
+                finally
+                {
+                    d.EndOriginalCall();
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void Hook_NguiSetText(object self, string value)
+        {
+            string finalValue = TranslateSetterValue(value);
+            bool fontChanged = false;
+            try
+            {
+                if (self != null && OverrideTranslationStore.ContainsArabicPresentationForms(finalValue))
+                {
+                    if (_osFontProvider != null)
+                    {
+                        Font arFont = _osFontProvider();
+                        if (arFont != null)
+                        {
+                            bool fontSwitched;
+                            fontChanged = ArabicFontInjector.ApplyNguiFontToLabel(
+                                self,
+                                arFont,
+                                _nguiBmpProp,
+                                _nguiTtfProp,
+                                _nguiAmbProp,
+                                _nguiSizeProp,
+                                out fontSwitched
+                            );
+                        }
+                    }
+                    string wrapped;
+                    if (ArabicFontInjector.TryWrapNguiLabelText(self, finalValue, out wrapped))
+                    {
+                        finalValue = wrapped;
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            ManagedMethodDetour d = _detourNguiSetText;
+            if (d == null)
+            {
+                return;
+            }
+            lock (d.SyncRoot)
+            {
+                d.BeginOriginalCall();
+                try
+                {
+                    d.TargetMethod.Invoke(self, new object[] { finalValue });
+                }
+                finally
+                {
+                    d.EndOriginalCall();
+                }
+            }
+            if (fontChanged && _nguiMarkChanged != null && self != null)
+            {
+                try
+                {
+                    _nguiMarkChanged.Invoke(self, null);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
 #endif
 
     internal sealed class OverrideTranslationStore
@@ -2341,6 +3858,7 @@ namespace ArabicTranslatorRuntime
 
                 ByKey = byKey ?? new Dictionary<string, string>(StringComparer.Ordinal);
                 BySource = bySource ?? new Dictionary<string, string>(StringComparer.Ordinal);
+                AugmentBySourceAliases(BySource);
                 Templates = BuildOverrideTemplates(BySource);
                 HasOverrides = (ByKey.Count > 0 || BySource.Count > 0);
 
@@ -2442,12 +3960,24 @@ namespace ArabicTranslatorRuntime
             }
         }
 
-        public bool TryTranslateRuntimeText(string current, out string translated)
+        private bool TryLookupDirectOrTemplate(string current, out string translated)
         {
             translated = null;
-            if (!HasOverrides || string.IsNullOrEmpty(current) || ContainsArabicPresentationForms(current))
+            if (string.IsNullOrEmpty(current))
             {
                 return false;
+            }
+            string trimmed = current.Trim();
+            string leadWs = "";
+            string trailWs = "";
+            if (trimmed.Length > 0 && trimmed.Length != current.Length)
+            {
+                int startIdx = current.IndexOf(trimmed, StringComparison.Ordinal);
+                if (startIdx >= 0)
+                {
+                    leadWs = current.Substring(0, startIdx);
+                    trailWs = current.Substring(startIdx + trimmed.Length);
+                }
             }
 
             if (BySource != null)
@@ -2456,16 +3986,9 @@ namespace ArabicTranslatorRuntime
                 {
                     return true;
                 }
-                string trimmed = current.Trim();
                 if (trimmed.Length > 0 && trimmed.Length != current.Length && BySource.TryGetValue(trimmed, out translated))
                 {
-                    int startIdx = current.IndexOf(trimmed, StringComparison.Ordinal);
-                    if (startIdx >= 0)
-                    {
-                        string lead = current.Substring(0, startIdx);
-                        string trail = current.Substring(startIdx + trimmed.Length);
-                        translated = lead + translated + trail;
-                    }
+                    translated = leadWs + translated + trailWs;
                     return true;
                 }
                 if (current.IndexOf('\r') >= 0)
@@ -2478,10 +4001,10 @@ namespace ArabicTranslatorRuntime
                     string normTrimmed = normalized.Trim();
                     if (normTrimmed.Length > 0 && normTrimmed.Length != normalized.Length && BySource.TryGetValue(normTrimmed, out translated))
                     {
-                        int startIdx = normalized.IndexOf(normTrimmed, StringComparison.Ordinal);
-                        if (startIdx >= 0)
+                        int nIdx = normalized.IndexOf(normTrimmed, StringComparison.Ordinal);
+                        if (nIdx >= 0)
                         {
-                            translated = normalized.Substring(0, startIdx) + translated + normalized.Substring(startIdx + normTrimmed.Length);
+                            translated = normalized.Substring(0, nIdx) + translated + normalized.Substring(nIdx + normTrimmed.Length);
                         }
                         return true;
                     }
@@ -2492,24 +4015,440 @@ namespace ArabicTranslatorRuntime
             {
                 for (int i = 0; i < Templates.Count; i++)
                 {
-                    if (Templates[i].TryApply(current, out translated))
+                    if (Templates[i].TryApply(current, BySource, out translated))
+                    {
+                        return true;
+                    }
+                }
+                if (trimmed.Length > 0 && trimmed.Length != current.Length)
+                {
+                    for (int i = 0; i < Templates.Count; i++)
+                    {
+                        string tTrans;
+                        if (Templates[i].TryApply(trimmed, BySource, out tTrans))
+                        {
+                            translated = leadWs + tTrans + trailWs;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ContainsXmlLikeTag(string text)
+        {
+            for (int i = 0; i < text.Length - 2; i++)
+            {
+                if (text[i] != '<')
+                {
+                    continue;
+                }
+                char next = text[i + 1];
+                if (next != '/' && !((next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z')))
+                {
+                    continue;
+                }
+                int close = text.IndexOf('>', i + 2);
+                if (close > i + 1)
+                {
+                    int anotherOpen = text.IndexOf('<', i + 1);
+                    if (anotherOpen < 0 || anotherOpen > close)
                     {
                         return true;
                     }
                 }
             }
+            return false;
+        }
 
-            if (BySource != null)
+        private static bool IsSixHexAfterHash(string text, int hashIdx)
+        {
+            if (hashIdx + 6 >= text.Length)
             {
-                string wrappedOut;
-                if (TryTranslateWrappedText(current, out wrappedOut))
+                return false;
+            }
+            for (int k = 1; k <= 6; k++)
+            {
+                if (!IsHexDigitChar(text[hashIdx + k]))
                 {
-                    translated = wrappedOut;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsBackspaceAnchorChar(char ch)
+        {
+            return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                   ch == '.' || ch == ',' || ch == '!' || ch == '?' || ch == ';' || ch == ':';
+        }
+
+        private static bool EndsWithPlaceholderToken(StringBuilder sb)
+        {
+            int len = sb.Length;
+            if (len < 3 || sb[len - 1] != '}')
+            {
+                return false;
+            }
+            int i = len - 2;
+            int digits = 0;
+            while (i >= 0 && sb[i] >= '0' && sb[i] <= '9')
+            {
+                digits++;
+                i--;
+            }
+            return digits >= 1 && i >= 0 && sb[i] == '{';
+        }
+
+        internal static bool TryResolveTypingScriptKey(string text, out string resolved)
+        {
+            resolved = null;
+            if (string.IsNullOrEmpty(text) || text.IndexOf('\n') >= 0 || text.IndexOf('\r') >= 0)
+            {
+                return false;
+            }
+            if (text.IndexOf('<') < 0 && text.IndexOf('#') < 0)
+            {
+                return false;
+            }
+            if (ContainsXmlLikeTag(text))
+            {
+                return false;
+            }
+
+            bool hasTrailingTilde = (text.Length >= 3 && text[text.Length - 1] == '~' && text[0] != '~');
+            int pauseHits = 0;
+            for (int i = 0; i < text.Length - 1; i++)
+            {
+                if (text[i] == '#' && text[i + 1] >= '0' && text[i + 1] <= '9' && !IsSixHexAfterHash(text, i))
+                {
+                    pauseHits++;
+                }
+            }
+            bool hasPauses = (pauseHits >= 2) || (pauseHits >= 1 && (hasTrailingTilde || text.IndexOf("<<", StringComparison.Ordinal) >= 0));
+
+            bool hasBackspace = false;
+            if (hasTrailingTilde || pauseHits >= 2)
+            {
+                for (int i = 0; i < text.Length; i++)
+                {
+                    if (text[i] != '<')
+                    {
+                        continue;
+                    }
+                    if (i + 1 < text.Length && text[i + 1] == '3' && (i == 0 || char.IsWhiteSpace(text[i - 1])))
+                    {
+                        continue;
+                    }
+                    if (i > 0 && char.IsWhiteSpace(text[i - 1]) && i + 1 < text.Length && char.IsWhiteSpace(text[i + 1]))
+                    {
+                        continue;
+                    }
+                    hasBackspace = true;
+                    break;
+                }
+            }
+            else if (text.IndexOf(">>", StringComparison.Ordinal) < 0)
+            {
+                for (int i = 1; i < text.Length - 1; i++)
+                {
+                    if (text[i] == '<' && text[i + 1] == '<' && IsBackspaceAnchorChar(text[i - 1]))
+                    {
+                        hasBackspace = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasBackspace && !hasPauses)
+            {
+                return false;
+            }
+
+            int limit = hasTrailingTilde ? (text.Length - 1) : text.Length;
+            StringBuilder outSb = new StringBuilder(limit);
+            int pos = 0;
+            while (pos < limit)
+            {
+                char ch = text[pos];
+                if (hasPauses && ch == '#' && pos + 1 < limit && text[pos + 1] >= '0' && text[pos + 1] <= '9' && !IsSixHexAfterHash(text, pos))
+                {
+                    pos += 2;
+                    continue;
+                }
+                if (hasBackspace && ch == '<')
+                {
+                    if (pos + 1 < limit && text[pos + 1] == '3' && (pos == 0 || char.IsWhiteSpace(text[pos - 1])))
+                    {
+                        outSb.Append(ch);
+                        pos++;
+                        continue;
+                    }
+                    if (outSb.Length > 0)
+                    {
+                        if (EndsWithPlaceholderToken(outSb))
+                        {
+                            return false;
+                        }
+                        outSb.Length--;
+                    }
+                    pos++;
+                    continue;
+                }
+                outSb.Append(ch);
+                pos++;
+            }
+
+            resolved = outSb.ToString();
+            if (string.IsNullOrEmpty(resolved.Trim()) || string.Equals(resolved, text, StringComparison.Ordinal))
+            {
+                resolved = null;
+                return false;
+            }
+            return true;
+        }
+
+        internal static void AugmentBySourceAliases(Dictionary<string, string> bySource)
+        {
+            if (bySource == null || bySource.Count == 0)
+            {
+                return;
+            }
+            List<string> keys = new List<string>(bySource.Keys);
+            for (int i = 0; i < keys.Count; i++)
+            {
+                string key = keys[i];
+                if (string.IsNullOrEmpty(key))
+                {
+                    continue;
+                }
+                string val = bySource[key];
+                string cleanVal = (val != null) ? val.Trim('~') : null;
+                if (string.IsNullOrEmpty(cleanVal))
+                {
+                    continue;
+                }
+
+                if (key.Length >= 3 && key[key.Length - 1] == '~' && key[0] != '~')
+                {
+                    string cleanKey = key.TrimEnd('~');
+                    if (cleanKey.Length >= 2 && !bySource.ContainsKey(cleanKey))
+                    {
+                        bySource[cleanKey] = cleanVal;
+                    }
+                }
+
+                string resolvedKey;
+                if (TryResolveTypingScriptKey(key, out resolvedKey) && !bySource.ContainsKey(resolvedKey))
+                {
+                    bySource[resolvedKey] = cleanVal;
+                }
+            }
+        }
+
+        public bool TryTranslateRuntimeText(string current, out string translated)
+        {
+            translated = null;
+            if (!HasOverrides || string.IsNullOrEmpty(current))
+            {
+                return false;
+            }
+            if (ContainsArabicPresentationForms(current))
+            {
+                if (current.IndexOf('\n') < 0)
+                {
+                    return false;
+                }
+                return TryTranslateMultilineComposite(current, out translated);
+            }
+
+            if (TryTranslateCore(current, 0, out translated))
+            {
+                return true;
+            }
+
+            RecordUnmatchedText(current);
+            return false;
+        }
+
+        private bool TryTranslateCore(string text, int depth, out string translated)
+        {
+            translated = null;
+            if (string.IsNullOrEmpty(text) || ContainsArabicPresentationForms(text))
+            {
+                return false;
+            }
+
+            if (TryLookupDirectOrTemplate(text, out translated))
+            {
+                return true;
+            }
+
+            if (depth >= 2)
+            {
+                return false;
+            }
+
+            if (text.Length >= 3 && text[text.Length - 1] == '|')
+            {
+                string cursorInner = text.Substring(0, text.Length - 1);
+                string cursorInnerTrans;
+                if (TryTranslateCore(cursorInner, depth + 1, out cursorInnerTrans))
+                {
+                    translated = cursorInnerTrans + "|";
                     return true;
                 }
             }
 
-            RecordUnmatchedText(current);
+            string openTag, tagInner, closeTag;
+            if (TryExtractOuterTagPair(text, out openTag, out tagInner, out closeTag))
+            {
+                string tagInnerTrans;
+                if (TryTranslateCore(tagInner, depth + 1, out tagInnerTrans))
+                {
+                    translated = openTag + tagInnerTrans + closeTag;
+                    return true;
+                }
+            }
+
+            if (TryTranslateRichTextSegments(text, depth + 1, out translated))
+            {
+                return true;
+            }
+
+            if (TryTranslateNumberedPrefix(text, depth + 1, out translated))
+            {
+                return true;
+            }
+
+            if (TryTranslateSpeakerPrefix(text, depth + 1, out translated))
+            {
+                return true;
+            }
+
+            if (TryTranslateDecorativeWrapped(text, out translated))
+            {
+                return true;
+            }
+
+            if (TryTranslateTokenPrefixSuffix(text, out translated))
+            {
+                return true;
+            }
+
+            if (depth == 0 && text.IndexOf('\n') >= 0 && TryTranslateMultilineComposite(text, out translated))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsHexDigitChar(char ch)
+        {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        }
+
+        internal static bool TryExtractOuterTagPair(
+            string current,
+            out string openTag,
+            out string inner,
+            out string closeTag
+        )
+        {
+            openTag = null;
+            inner = null;
+            closeTag = null;
+            if (string.IsNullOrEmpty(current))
+            {
+                return false;
+            }
+
+            // 1. XML-like rich-text outer tag: <tag...>INNER</tag>
+            if (current.Length >= 7 && current[0] == '<' && current[current.Length - 1] == '>')
+            {
+                int closeOpen = current.IndexOf('>', 1);
+                if (closeOpen > 1 && closeOpen < current.Length - 4)
+                {
+                    int nameEnd = 1;
+                    while (nameEnd < closeOpen)
+                    {
+                        char c = current[nameEnd];
+                        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')
+                        {
+                            nameEnd++;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    if (nameEnd > 1 && (nameEnd == closeOpen || current[nameEnd] == '=' || current[nameEnd] == ' '))
+                    {
+                        string tagName = current.Substring(1, nameEnd - 1);
+                        string expectedClose = "</" + tagName + ">";
+                        if (current.EndsWith(expectedClose, StringComparison.OrdinalIgnoreCase))
+                        {
+                            int innerLen = current.Length - (closeOpen + 1) - expectedClose.Length;
+                            if (innerLen > 0)
+                            {
+                                string candidateInner = current.Substring(closeOpen + 1, innerLen);
+                                if (candidateInner.IndexOf(expectedClose, StringComparison.OrdinalIgnoreCase) < 0)
+                                {
+                                    openTag = current.Substring(0, closeOpen + 1);
+                                    inner = candidateInner;
+                                    closeTag = current.Substring(current.Length - expectedClose.Length);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. NGUI color outer tag: [RRGGBB]INNER[-] or [RRGGBBAA]INNER[-]
+            if (current.Length >= 12 && current[0] == '[' && current.EndsWith("[-]", StringComparison.Ordinal))
+            {
+                int hexClose = -1;
+                if (current[7] == ']')
+                {
+                    hexClose = 7;
+                }
+                else if (current.Length >= 14 && current[9] == ']')
+                {
+                    hexClose = 9;
+                }
+                if (hexClose > 1)
+                {
+                    bool allHex = true;
+                    for (int k = 1; k < hexClose; k++)
+                    {
+                        if (!IsHexDigitChar(current[k]))
+                        {
+                            allHex = false;
+                            break;
+                        }
+                    }
+                    if (allHex)
+                    {
+                        int innerLen = current.Length - (hexClose + 1) - 3;
+                        if (innerLen > 0)
+                        {
+                            string candidateInner = current.Substring(hexClose + 1, innerLen);
+                            if (candidateInner.IndexOf("[-]", StringComparison.Ordinal) < 0)
+                            {
+                                openTag = current.Substring(0, hexClose + 1);
+                                inner = candidateInner;
+                                closeTag = "[-]";
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+
             return false;
         }
 
@@ -2545,13 +4484,303 @@ namespace ArabicTranslatorRuntime
             }
         }
 
-        private bool TryTranslateWrappedText(string current, out string translated)
+        private bool TryTranslateRichTextSegments(string text, int nextDepth, out string translated)
         {
             translated = null;
-            if (string.IsNullOrEmpty(current) || BySource == null)
+            bool hasXml = (text.IndexOf('<') >= 0 && text.IndexOf("</", StringComparison.Ordinal) >= 0);
+            bool hasNgui = (text.IndexOf('[') >= 0 && text.IndexOf("[-]", StringComparison.Ordinal) >= 0);
+            if (!hasXml && !hasNgui)
             {
                 return false;
             }
+
+            StringBuilder sb = new StringBuilder(text.Length + 32);
+            bool anyChanged = false;
+            int pos = 0;
+            int len = text.Length;
+
+            while (pos < len)
+            {
+                char ch = text[pos];
+                if (hasNgui && ch == '[' && pos + 10 < len)
+                {
+                    int hexClose = -1;
+                    if (pos + 7 < len && text[pos + 7] == ']')
+                    {
+                        hexClose = pos + 7;
+                    }
+                    else if (pos + 9 < len && text[pos + 9] == ']')
+                    {
+                        hexClose = pos + 9;
+                    }
+                    if (hexClose > pos + 1)
+                    {
+                        bool allHex = true;
+                        for (int k = pos + 1; k < hexClose; k++)
+                        {
+                            if (!IsHexDigitChar(text[k]))
+                            {
+                                allHex = false;
+                                break;
+                            }
+                        }
+                        if (allHex)
+                        {
+                            int closeEnd = text.IndexOf("[-]", hexClose + 1, StringComparison.Ordinal);
+                            if (closeEnd >= hexClose + 1)
+                            {
+                                string seg = text.Substring(hexClose + 1, closeEnd - (hexClose + 1));
+                                string segTrans;
+                                if (seg.Length > 0 && !ContainsArabicPresentationForms(seg) && TryTranslateCore(seg, nextDepth, out segTrans))
+                                {
+                                    sb.Append(text, pos, hexClose + 1 - pos);
+                                    sb.Append(segTrans);
+                                    sb.Append("[-]");
+                                    anyChanged = true;
+                                }
+                                else
+                                {
+                                    sb.Append(text, pos, closeEnd + 3 - pos);
+                                }
+                                pos = closeEnd + 3;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if (hasXml && ch == '<' && pos + 5 < len && text[pos + 1] != '/')
+                {
+                    int closeOpen = text.IndexOf('>', pos + 1);
+                    if (closeOpen > pos + 1 && text[closeOpen - 1] != '/')
+                    {
+                        int nameEnd = pos + 1;
+                        while (nameEnd < closeOpen)
+                        {
+                            char nc = text[nameEnd];
+                            if ((nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || (nc >= '0' && nc <= '9') || nc == '_' || nc == '.' || nc == '-')
+                            {
+                                nameEnd++;
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+                        if (nameEnd > pos + 1 && (nameEnd == closeOpen || text[nameEnd] == '=' || text[nameEnd] == ' '))
+                        {
+                            string tagName = text.Substring(pos + 1, nameEnd - (pos + 1));
+                            string expectedClose = "</" + tagName + ">";
+                            int closePos = text.IndexOf(expectedClose, closeOpen + 1, StringComparison.OrdinalIgnoreCase);
+                            if (closePos >= closeOpen + 1)
+                            {
+                                string seg = text.Substring(closeOpen + 1, closePos - (closeOpen + 1));
+                                string segTrans;
+                                if (seg.Length > 0 && !ContainsArabicPresentationForms(seg) && TryTranslateCore(seg, nextDepth, out segTrans))
+                                {
+                                    sb.Append(text, pos, closeOpen + 1 - pos);
+                                    sb.Append(segTrans);
+                                    sb.Append(text, closePos, expectedClose.Length);
+                                    anyChanged = true;
+                                }
+                                else
+                                {
+                                    sb.Append(text, pos, closePos + expectedClose.Length - pos);
+                                }
+                                pos = closePos + expectedClose.Length;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                sb.Append(ch);
+                pos++;
+            }
+
+            if (anyChanged)
+            {
+                translated = sb.ToString();
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryTranslateNumberedPrefix(string text, int nextDepth, out string translated)
+        {
+            translated = null;
+            if (text.Length < 5 || text[0] < '0' || text[0] > '9')
+            {
+                return false;
+            }
+            int idx = 1;
+            if (idx < text.Length && text[idx] >= '0' && text[idx] <= '9')
+            {
+                idx++;
+            }
+            if (idx >= text.Length || (text[idx] != '.' && text[idx] != ')'))
+            {
+                return false;
+            }
+            idx++;
+            int spaceStart = idx;
+            while (idx < text.Length && text[idx] == ' ')
+            {
+                idx++;
+            }
+            if (idx == spaceStart || text.Length - idx < 2)
+            {
+                return false;
+            }
+            string prefix = text.Substring(0, idx);
+            string body = text.Substring(idx);
+            string bodyTrans;
+            if (TryTranslateCore(body, nextDepth, out bodyTrans))
+            {
+                translated = prefix + bodyTrans;
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryTranslateSpeakerPrefix(string text, int nextDepth, out string translated)
+        {
+            translated = null;
+            int colonIdx = text.IndexOf(": ", StringComparison.Ordinal);
+            if (colonIdx < 1 || colonIdx > 28 || text.Length - (colonIdx + 2) < 2)
+            {
+                return false;
+            }
+            for (int i = 0; i < colonIdx; i++)
+            {
+                char c = text[i];
+                if (char.IsWhiteSpace(c) || c == '<' || c == '>' || c == '[' || c == ']')
+                {
+                    return false;
+                }
+            }
+            string body = text.Substring(colonIdx + 2);
+            string bodyTrans;
+            if (TryTranslateCore(body, nextDepth, out bodyTrans))
+            {
+                translated = text.Substring(0, colonIdx + 2) + bodyTrans;
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryTranslateTokenPrefixSuffix(string text, out string translated)
+        {
+            translated = null;
+            if (BySource == null)
+            {
+                return false;
+            }
+            int spIdx = text.IndexOf(' ');
+            if (spIdx < 1 || spIdx > 28)
+            {
+                return false;
+            }
+            for (int i = 0; i < spIdx; i++)
+            {
+                char c = text[i];
+                if (c == '<' || c == '>' || c == '[' || c == ']' || c == '\r' || c == '\n')
+                {
+                    return false;
+                }
+            }
+            string rest = text.Substring(spIdx + 1);
+            string suffixTrans;
+            if (rest.Length >= 3 && BySource.TryGetValue(" " + rest, out suffixTrans))
+            {
+                if (!string.IsNullOrEmpty(suffixTrans))
+                {
+                    translated = text.Substring(0, spIdx) + " " + suffixTrans.Trim();
+                    return true;
+                }
+            }
+            if (rest.Length >= 8 && rest.IndexOf(' ') > 0 && BySource.TryGetValue(rest, out suffixTrans))
+            {
+                if (!string.IsNullOrEmpty(suffixTrans))
+                {
+                    translated = text.Substring(0, spIdx) + " " + suffixTrans.Trim();
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool TryTranslateMultilineComposite(string text, out string translated)
+        {
+            translated = null;
+            if (string.IsNullOrEmpty(text) || text.IndexOf('\n') < 0)
+            {
+                return false;
+            }
+
+            StringBuilder sb = new StringBuilder(text.Length + 32);
+            bool anyChanged = false;
+            int start = 0;
+            int len = text.Length;
+            while (start <= len)
+            {
+                int nl = (start < len) ? text.IndexOf('\n', start) : -1;
+                string line;
+                string sep;
+                if (nl < 0)
+                {
+                    line = (start < len) ? text.Substring(start) : "";
+                    sep = "";
+                    start = len + 1;
+                }
+                else
+                {
+                    bool hasCr = (nl > start && text[nl - 1] == '\r');
+                    int lineLen = hasCr ? (nl - 1 - start) : (nl - start);
+                    line = text.Substring(start, lineLen);
+                    sep = hasCr ? "\r\n" : "\n";
+                    start = nl + 1;
+                }
+
+                if (line.Length > 0 && !ContainsArabicPresentationForms(line))
+                {
+                    string lineTrans;
+                    if (TryTranslateCore(line, 1, out lineTrans))
+                    {
+                        sb.Append(lineTrans);
+                        anyChanged = true;
+                    }
+                    else
+                    {
+                        sb.Append(line);
+                    }
+                }
+                else
+                {
+                    sb.Append(line);
+                }
+                if (sep.Length > 0)
+                {
+                    sb.Append(sep);
+                }
+            }
+
+            if (anyChanged)
+            {
+                translated = sb.ToString();
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryTranslateDecorativeWrapped(string current, out string translated)
+        {
+            translated = null;
+            if (string.IsNullOrEmpty(current) || (BySource == null && Templates == null))
+            {
+                return false;
+            }
+
             int start = 0;
             int end = current.Length - 1;
             while (start <= end && IsDecorativeWrapperChar(current[start]))
@@ -2569,7 +4798,7 @@ namespace ArabicTranslatorRuntime
             }
             string inner = current.Substring(start, innerLen);
             string innerTrans;
-            if (BySource.TryGetValue(inner, out innerTrans))
+            if (TryLookupDirectOrTemplate(inner, out innerTrans))
             {
                 string lead = current.Substring(0, start);
                 string trail = current.Substring(end + 1);
@@ -2580,8 +4809,1129 @@ namespace ArabicTranslatorRuntime
         }
     }
 
+    internal static class RtlLineWrapper
+    {
+        private enum TokenKind
+        {
+            Neutral = 0,
+            Rtl = 1,
+            Ltr = 2
+        }
+
+        private struct RtlToken
+        {
+            public string Text;
+            public TokenKind Kind;
+
+            public RtlToken(string text, TokenKind kind)
+            {
+                Text = text;
+                Kind = kind;
+            }
+        }
+
+        private struct InlineTag
+        {
+            public string Open;
+            public string Close;
+            public int Kind; // 0 = XML/TMP, 1 = NGUI color
+            public string Name;
+
+            public InlineTag(string open, string close, int kind, string name)
+            {
+                Open = open;
+                Close = close;
+                Kind = kind;
+                Name = name;
+            }
+        }
+
+        private sealed class WrapCacheEntry
+        {
+            public string Unwrapped;
+            public string Wrapped;
+            public int WidthBucket;
+        }
+
+        private static readonly object _cacheLock = new object();
+        private static readonly Dictionary<long, WrapCacheEntry> _cache = new Dictionary<long, WrapCacheEntry>();
+
+        public static bool WrapCached(
+            long cacheKey,
+            string curText,
+            float maxWidth,
+            Func<string, float> measureWidth,
+            out string wrapped
+        )
+        {
+            wrapped = curText;
+            if (string.IsNullOrEmpty(curText) || maxWidth <= 4f || measureWidth == null)
+            {
+                return false;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(curText))
+            {
+                return false;
+            }
+
+            int widthBucket = (int)Math.Round(maxWidth / 2f);
+            string sourceText = curText;
+            lock (_cacheLock)
+            {
+                WrapCacheEntry entry;
+                if (_cache.TryGetValue(cacheKey, out entry))
+                {
+                    if (string.Equals(curText, entry.Wrapped, StringComparison.Ordinal))
+                    {
+                        if (entry.WidthBucket == widthBucket)
+                        {
+                            return false;
+                        }
+                        sourceText = entry.Unwrapped;
+                    }
+                }
+            }
+
+            string result = WrapText(sourceText, maxWidth, measureWidth);
+            lock (_cacheLock)
+            {
+                if (_cache.Count >= 512)
+                {
+                    _cache.Clear();
+                }
+                WrapCacheEntry newEntry = new WrapCacheEntry();
+                newEntry.Unwrapped = sourceText;
+                newEntry.Wrapped = result;
+                newEntry.WidthBucket = widthBucket;
+                _cache[cacheKey] = newEntry;
+            }
+
+            if (!string.Equals(result, curText, StringComparison.Ordinal))
+            {
+                wrapped = result;
+                return true;
+            }
+            return false;
+        }
+
+        public static string WrapText(string text, float maxWidth, Func<string, float> measureWidth)
+        {
+            if (string.IsNullOrEmpty(text) || maxWidth <= 4f || measureWidth == null)
+            {
+                return text;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(text))
+            {
+                return text;
+            }
+
+            if (text.IndexOf('\n') < 0 && text.IndexOf('\r') < 0)
+            {
+                return WrapParagraph(text, maxWidth, measureWidth);
+            }
+
+            StringBuilder sb = new StringBuilder(text.Length + 32);
+            int start = 0;
+            int len = text.Length;
+            while (start <= len)
+            {
+                int nl = (start < len) ? text.IndexOf('\n', start) : -1;
+                string para;
+                string sep;
+                if (nl < 0)
+                {
+                    para = (start < len) ? text.Substring(start) : string.Empty;
+                    sep = string.Empty;
+                    start = len + 1;
+                }
+                else
+                {
+                    bool hasCr = (nl > start && text[nl - 1] == '\r');
+                    int pLen = hasCr ? (nl - 1 - start) : (nl - start);
+                    para = text.Substring(start, pLen);
+                    sep = hasCr ? "\r\n" : "\n";
+                    start = nl + 1;
+                }
+
+                if (para.Length > 0 && OverrideTranslationStore.ContainsArabicPresentationForms(para))
+                {
+                    sb.Append(WrapParagraph(para, maxWidth, measureWidth));
+                }
+                else
+                {
+                    sb.Append(para);
+                }
+                if (sep.Length > 0)
+                {
+                    sb.Append(sep);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string WrapParagraph(string para, float maxWidth, Func<string, float> measureWidth)
+        {
+            if (string.IsNullOrEmpty(para) || !OverrideTranslationStore.ContainsArabicPresentationForms(para))
+            {
+                return para;
+            }
+            if (measureWidth(para) <= maxWidth)
+            {
+                return para;
+            }
+
+            string leadingLtrPrefix;
+            string body;
+            PeelLeadingLtrPrefix(para, out leadingLtrPrefix, out body);
+
+            string bodyOpenTag;
+            string bodyInner;
+            string bodyCloseTag;
+            if (!OverrideTranslationStore.TryExtractOuterTagPair(body, out bodyOpenTag, out bodyInner, out bodyCloseTag))
+            {
+                bodyOpenTag = string.Empty;
+                bodyInner = body;
+                bodyCloseTag = string.Empty;
+            }
+
+            List<RtlToken> visualTokens = TokenizeRtlLine(bodyInner);
+            if (visualTokens.Count <= 1)
+            {
+                return para;
+            }
+
+            List<RtlToken> logicalTokens = FlipRunOrder(visualTokens);
+            List<string> lines = new List<string>();
+            List<RtlToken> curLine = new List<RtlToken>();
+            bool isFirstLine = true;
+
+            for (int i = 0; i < logicalTokens.Count; i++)
+            {
+                RtlToken tok = logicalTokens[i];
+                if (curLine.Count == 0)
+                {
+                    curLine.Add(tok);
+                    if (isFirstLine && !string.IsNullOrEmpty(leadingLtrPrefix))
+                    {
+                        string withPrefix = BuildVisualLine(leadingLtrPrefix, bodyOpenTag, curLine, bodyCloseTag);
+                        if (measureWidth(withPrefix) > maxWidth)
+                        {
+                            string withoutPrefix = bodyOpenTag + tok.Text + bodyCloseTag;
+                            if (measureWidth(withoutPrefix) <= maxWidth)
+                            {
+                                lines.Add(leadingLtrPrefix.TrimEnd());
+                                isFirstLine = false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                curLine.Add(tok);
+                string prefix = isFirstLine ? leadingLtrPrefix : string.Empty;
+                string cand = BuildVisualLine(prefix, bodyOpenTag, curLine, bodyCloseTag);
+                if (measureWidth(cand) <= maxWidth)
+                {
+                    continue;
+                }
+
+                curLine.RemoveAt(curLine.Count - 1);
+                lines.Add(BuildVisualLine(prefix, bodyOpenTag, curLine, bodyCloseTag));
+                isFirstLine = false;
+
+                curLine.Clear();
+                curLine.Add(tok);
+            }
+
+            if (curLine.Count > 0)
+            {
+                string prefix = isFirstLine ? leadingLtrPrefix : string.Empty;
+                lines.Add(BuildVisualLine(prefix, bodyOpenTag, curLine, bodyCloseTag));
+            }
+
+            return string.Join("\n", lines.ToArray());
+        }
+
+        private static string BuildVisualLine(
+            string prefix,
+            string bodyOpenTag,
+            List<RtlToken> logicalLineTokens,
+            string bodyCloseTag
+        )
+        {
+            List<RtlToken> visual = FlipRunOrder(logicalLineTokens);
+            StringBuilder sb = new StringBuilder();
+            if (!string.IsNullOrEmpty(prefix))
+            {
+                sb.Append(prefix);
+            }
+            if (!string.IsNullOrEmpty(bodyOpenTag))
+            {
+                sb.Append(bodyOpenTag);
+            }
+            for (int i = 0; i < visual.Count; i++)
+            {
+                if (i > 0)
+                {
+                    sb.Append(' ');
+                }
+                sb.Append(visual[i].Text);
+            }
+            if (!string.IsNullOrEmpty(bodyCloseTag))
+            {
+                sb.Append(bodyCloseTag);
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsHexDigit(char ch)
+        {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+        }
+
+        private static int TryParseNguiHexTagEnd(string text, int startIdx)
+        {
+            if (startIdx < 0 || startIdx >= text.Length || text[startIdx] != '[')
+            {
+                return -1;
+            }
+            int hexClose = -1;
+            if (startIdx + 7 < text.Length && text[startIdx + 7] == ']')
+            {
+                hexClose = startIdx + 7;
+            }
+            else if (startIdx + 9 < text.Length && text[startIdx + 9] == ']')
+            {
+                hexClose = startIdx + 9;
+            }
+            if (hexClose <= startIdx + 1)
+            {
+                return -1;
+            }
+            for (int k = startIdx + 1; k < hexClose; k++)
+            {
+                if (!IsHexDigit(text[k]))
+                {
+                    return -1;
+                }
+            }
+            return hexClose;
+        }
+
+        private static void PeelLeadingLtrPrefix(string para, out string prefix, out string body)
+        {
+            prefix = string.Empty;
+            body = para;
+            if (string.IsNullOrEmpty(para))
+            {
+                return;
+            }
+
+            // 1. NGUI tag prefix + space: [RRGGBB]actor:[-] ...
+            int nguiEnd = TryParseNguiHexTagEnd(para, 0);
+            if (nguiEnd > 0)
+            {
+                int closeIdx = para.IndexOf("[-] ", nguiEnd + 1, StringComparison.Ordinal);
+                if (closeIdx > nguiEnd)
+                {
+                    string inner = para.Substring(nguiEnd + 1, closeIdx - (nguiEnd + 1));
+                    int splitPos = closeIdx + 4;
+                    if (inner.IndexOf("[-]", StringComparison.Ordinal) < 0 &&
+                        !OverrideTranslationStore.ContainsArabicPresentationForms(inner) &&
+                        splitPos < para.Length)
+                    {
+                        string rest = para.Substring(splitPos);
+                        if (OverrideTranslationStore.ContainsArabicPresentationForms(rest))
+                        {
+                            prefix = para.Substring(0, splitPos);
+                            body = rest;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // 2. XML/TMP tag prefix + space: <tag...>actor:</tag> ...
+            if (para.Length >= 8 && para[0] == '<' && para[1] != '/')
+            {
+                int closeOpen = para.IndexOf('>', 1);
+                if (closeOpen > 1 && closeOpen + 4 < para.Length)
+                {
+                    int nameEnd = 1;
+                    while (nameEnd < closeOpen)
+                    {
+                        char c = para[nameEnd];
+                        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-')
+                        {
+                            nameEnd++;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    if (nameEnd > 1 && (nameEnd == closeOpen || para[nameEnd] == '=' || para[nameEnd] == ' '))
+                    {
+                        string tagName = para.Substring(1, nameEnd - 1);
+                        string closeTok = "</" + tagName + "> ";
+                        int closeIdx = para.IndexOf(closeTok, closeOpen + 1, StringComparison.OrdinalIgnoreCase);
+                        if (closeIdx > closeOpen)
+                        {
+                            string inner = para.Substring(closeOpen + 1, closeIdx - (closeOpen + 1));
+                            int splitPos = closeIdx + closeTok.Length;
+                            if (!OverrideTranslationStore.ContainsArabicPresentationForms(inner) && splitPos < para.Length)
+                            {
+                                string rest = para.Substring(splitPos);
+                                if (OverrideTranslationStore.ContainsArabicPresentationForms(rest))
+                                {
+                                    prefix = para.Substring(0, splitPos);
+                                    body = rest;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Numbered prefix: 1. / 2)
+            if (para.Length >= 4 && para[0] >= '0' && para[0] <= '9')
+            {
+                int idx = 1;
+                if (idx < para.Length && para[idx] >= '0' && para[idx] <= '9')
+                {
+                    idx++;
+                }
+                if (idx < para.Length && (para[idx] == '.' || para[idx] == ')'))
+                {
+                    idx++;
+                    int spStart = idx;
+                    while (idx < para.Length && para[idx] == ' ')
+                    {
+                        idx++;
+                    }
+                    if (idx > spStart && idx < para.Length)
+                    {
+                        string rest = para.Substring(idx);
+                        if (OverrideTranslationStore.ContainsArabicPresentationForms(rest))
+                        {
+                            prefix = para.Substring(0, idx);
+                            body = rest;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // 4. Plain speaker prefix: Speaker: ...
+            int colonIdx = para.IndexOf(": ", StringComparison.Ordinal);
+            if (colonIdx >= 1 && colonIdx <= 28)
+            {
+                bool validSpeaker = true;
+                for (int i = 0; i < colonIdx; i++)
+                {
+                    char c = para[i];
+                    if (char.IsWhiteSpace(c) || c == '<' || c == '>' || c == '[' || c == ']')
+                    {
+                        validSpeaker = false;
+                        break;
+                    }
+                }
+                if (validSpeaker)
+                {
+                    int splitPos = colonIdx + 2;
+                    while (splitPos < para.Length && para[splitPos] == ' ')
+                    {
+                        splitPos++;
+                    }
+                    if (splitPos < para.Length)
+                    {
+                        string spk = para.Substring(0, colonIdx);
+                        string rest = para.Substring(splitPos);
+                        if (!OverrideTranslationStore.ContainsArabicPresentationForms(spk) &&
+                            OverrideTranslationStore.ContainsArabicPresentationForms(rest))
+                        {
+                            prefix = para.Substring(0, splitPos);
+                            body = rest;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static List<RtlToken> TokenizeRtlLine(string line)
+        {
+            List<RtlToken> result = new List<RtlToken>();
+            if (string.IsNullOrEmpty(line))
+            {
+                return result;
+            }
+
+            List<InlineTag> openTags = new List<InlineTag>();
+            StringBuilder tok = new StringBuilder();
+            bool tokHasVisible = false;
+            int pos = 0;
+            int len = line.Length;
+
+            while (pos < len)
+            {
+                char ch = line[pos];
+
+                if (ch == ' ' || ch == '\t')
+                {
+                    if (tokHasVisible)
+                    {
+                        for (int k = openTags.Count - 1; k >= 0; k--)
+                        {
+                            tok.Append(openTags[k].Close);
+                        }
+                        string tokStr = tok.ToString();
+                        result.Add(new RtlToken(tokStr, ClassifyToken(tokStr)));
+                    }
+                    tok.Length = 0;
+                    tokHasVisible = false;
+                    pos++;
+                    continue;
+                }
+
+                // NGUI [-] close tag
+                if (ch == '[' && pos + 2 < len && line[pos + 1] == '-' && line[pos + 2] == ']')
+                {
+                    for (int k = openTags.Count - 1; k >= 0; k--)
+                    {
+                        if (openTags[k].Kind == 1)
+                        {
+                            openTags.RemoveAt(k);
+                            break;
+                        }
+                    }
+                    if (tokHasVisible)
+                    {
+                        tok.Append("[-]");
+                    }
+                    pos += 3;
+                    continue;
+                }
+
+                // NGUI [RRGGBB] or [RRGGBBAA] open tag
+                if (ch == '[')
+                {
+                    int hexEnd = TryParseNguiHexTagEnd(line, pos);
+                    if (hexEnd > pos)
+                    {
+                        if (tok.Length == 0 && openTags.Count > 0)
+                        {
+                            for (int k = 0; k < openTags.Count; k++)
+                            {
+                                tok.Append(openTags[k].Open);
+                            }
+                        }
+                        string nguiOpen = line.Substring(pos, hexEnd - pos + 1);
+                        openTags.Add(new InlineTag(nguiOpen, "[-]", 1, string.Empty));
+                        tok.Append(nguiOpen);
+                        pos = hexEnd + 1;
+                        continue;
+                    }
+                }
+
+                // XML/TMP tag
+                if (ch == '<' && pos + 2 < len)
+                {
+                    char next = line[pos + 1];
+                    bool looksTag = (next == '/') || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z');
+                    if (looksTag)
+                    {
+                        int closeIdx = line.IndexOf('>', pos + 2);
+                        if (closeIdx > pos + 1)
+                        {
+                            int anotherOpen = line.IndexOf('<', pos + 1);
+                            if (anotherOpen < 0 || anotherOpen > closeIdx)
+                            {
+                                string tagFull = line.Substring(pos, closeIdx - pos + 1);
+                                if (next == '/')
+                                {
+                                    string closeName = line.Substring(pos + 2, closeIdx - (pos + 2)).Trim();
+                                    for (int k = openTags.Count - 1; k >= 0; k--)
+                                    {
+                                        if (openTags[k].Kind == 0 && string.Equals(openTags[k].Name, closeName, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            openTags.RemoveAt(k);
+                                            break;
+                                        }
+                                    }
+                                    if (tokHasVisible)
+                                    {
+                                        tok.Append(tagFull);
+                                    }
+                                    pos = closeIdx + 1;
+                                    continue;
+                                }
+                                else
+                                {
+                                    int nameEnd = pos + 1;
+                                    while (nameEnd < closeIdx)
+                                    {
+                                        char nc = line[nameEnd];
+                                        if ((nc >= 'a' && nc <= 'z') || (nc >= 'A' && nc <= 'Z') || (nc >= '0' && nc <= '9') || nc == '_' || nc == '.' || nc == '-')
+                                        {
+                                            nameEnd++;
+                                        }
+                                        else
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    string tagName = line.Substring(pos + 1, nameEnd - (pos + 1));
+                                    bool isSelfClosing = (line[closeIdx - 1] == '/') ||
+                                                         string.Equals(tagName, "br", StringComparison.OrdinalIgnoreCase) ||
+                                                         string.Equals(tagName, "sprite", StringComparison.OrdinalIgnoreCase);
+                                    if (tok.Length == 0 && openTags.Count > 0)
+                                    {
+                                        for (int k = 0; k < openTags.Count; k++)
+                                        {
+                                            tok.Append(openTags[k].Open);
+                                        }
+                                    }
+                                    if (isSelfClosing)
+                                    {
+                                        tok.Append(tagFull);
+                                        tokHasVisible = true;
+                                    }
+                                    else
+                                    {
+                                        openTags.Add(new InlineTag(tagFull, "</" + tagName + ">", 0, tagName));
+                                        tok.Append(tagFull);
+                                    }
+                                    pos = closeIdx + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (tok.Length == 0 && openTags.Count > 0)
+                {
+                    for (int k = 0; k < openTags.Count; k++)
+                    {
+                        tok.Append(openTags[k].Open);
+                    }
+                }
+                tok.Append(ch);
+                tokHasVisible = true;
+                pos++;
+            }
+
+            if (tokHasVisible)
+            {
+                for (int k = openTags.Count - 1; k >= 0; k--)
+                {
+                    tok.Append(openTags[k].Close);
+                }
+                string lastStr = tok.ToString();
+                result.Add(new RtlToken(lastStr, ClassifyToken(lastStr)));
+            }
+
+            return result;
+        }
+
+        private static TokenKind ClassifyToken(string token)
+        {
+            if (string.IsNullOrEmpty(token))
+            {
+                return TokenKind.Neutral;
+            }
+            bool hasLtr = false;
+            int pos = 0;
+            int len = token.Length;
+            while (pos < len)
+            {
+                char ch = token[pos];
+                if (ch == '[' && pos + 2 < len && token[pos + 1] == '-' && token[pos + 2] == ']')
+                {
+                    pos += 3;
+                    continue;
+                }
+                if (ch == '[')
+                {
+                    int hexEnd = TryParseNguiHexTagEnd(token, pos);
+                    if (hexEnd > pos)
+                    {
+                        pos = hexEnd + 1;
+                        continue;
+                    }
+                }
+                if (ch == '<' && pos + 2 < len)
+                {
+                    char next = token[pos + 1];
+                    if (next == '/' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z'))
+                    {
+                        int closeIdx = token.IndexOf('>', pos + 2);
+                        if (closeIdx > pos + 1)
+                        {
+                            int anotherOpen = token.IndexOf('<', pos + 1);
+                            if (anotherOpen < 0 || anotherOpen > closeIdx)
+                            {
+                                pos = closeIdx + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if ((ch >= '\uFE70' && ch <= '\uFEFF') || (ch >= '\u0600' && ch <= '\u06FF'))
+                {
+                    return TokenKind.Rtl;
+                }
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))
+                {
+                    hasLtr = true;
+                }
+                pos++;
+            }
+            return hasLtr ? TokenKind.Ltr : TokenKind.Neutral;
+        }
+
+        private static bool NextLtrBeforeRtl(List<RtlToken> tokens, int startIdx)
+        {
+            for (int i = startIdx; i < tokens.Count; i++)
+            {
+                if (tokens[i].Kind == TokenKind.Ltr)
+                {
+                    return true;
+                }
+                if (tokens[i].Kind == TokenKind.Rtl)
+                {
+                    return false;
+                }
+            }
+            return false;
+        }
+
+        private static List<RtlToken> FlipRunOrder(List<RtlToken> tokens)
+        {
+            List<List<RtlToken>> runs = new List<List<RtlToken>>();
+            int i = 0;
+            while (i < tokens.Count)
+            {
+                if (tokens[i].Kind == TokenKind.Ltr)
+                {
+                    List<RtlToken> run = new List<RtlToken>();
+                    run.Add(tokens[i]);
+                    while (i + 1 < tokens.Count)
+                    {
+                        if (tokens[i + 1].Kind == TokenKind.Ltr)
+                        {
+                            run.Add(tokens[++i]);
+                        }
+                        else if (tokens[i + 1].Kind == TokenKind.Neutral && NextLtrBeforeRtl(tokens, i + 2))
+                        {
+                            run.Add(tokens[++i]);
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+                    runs.Add(run);
+                    i++;
+                }
+                else
+                {
+                    List<RtlToken> single = new List<RtlToken>(1);
+                    single.Add(tokens[i]);
+                    runs.Add(single);
+                    i++;
+                }
+            }
+
+            List<RtlToken> flipped = new List<RtlToken>(tokens.Count);
+            for (int r = runs.Count - 1; r >= 0; r--)
+            {
+                List<RtlToken> run = runs[r];
+                for (int j = 0; j < run.Count; j++)
+                {
+                    flipped.Add(run[j]);
+                }
+            }
+            return flipped;
+        }
+    }
+
     internal static class RuntimeOverrideReflection
     {
+        private static bool _layoutReflectInit;
+        private static Type _csfType;
+        private static Type _leType;
+        private static Type _lgType;
+        private static Type _canvasType;
+        private static Type _scrollRectType;
+        private static Type _maskType;
+        private static Type _rectMask2DType;
+        private static MethodInfo _compGetComponentMethod;
+        private static MethodInfo _compGetComponentsMethod;
+
+        private static void EnsureLayoutReflectInit(object sampleTransform)
+        {
+            if (!_layoutReflectInit)
+            {
+                _layoutReflectInit = true;
+                _csfType = FindTypeInLoadedAssemblies("UnityEngine.UI.ContentSizeFitter");
+                _leType = FindTypeInLoadedAssemblies("UnityEngine.UI.LayoutElement");
+                _lgType = FindTypeInLoadedAssemblies("UnityEngine.UI.LayoutGroup");
+                _canvasType = FindTypeInLoadedAssemblies("UnityEngine.Canvas");
+                _scrollRectType = FindTypeInLoadedAssemblies("UnityEngine.UI.ScrollRect");
+                _maskType = FindTypeInLoadedAssemblies("UnityEngine.UI.Mask");
+                _rectMask2DType = FindTypeInLoadedAssemblies("UnityEngine.UI.RectMask2D");
+                Type compType = FindTypeInLoadedAssemblies("UnityEngine.Component");
+                if (compType != null)
+                {
+                    _compGetComponentMethod = compType.GetMethod("GetComponent", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                    _compGetComponentsMethod = compType.GetMethod("GetComponents", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                }
+            }
+            if ((_compGetComponentMethod == null || _compGetComponentsMethod == null) && sampleTransform != null)
+            {
+                Type st = sampleTransform.GetType();
+                if (_compGetComponentMethod == null)
+                {
+                    _compGetComponentMethod = st.GetMethod("GetComponent", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                }
+                if (_compGetComponentsMethod == null)
+                {
+                    _compGetComponentsMethod = st.GetMethod("GetComponents", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                }
+            }
+        }
+
+        private static bool IsUnityAlive(object obj)
+        {
+            if (obj == null)
+            {
+                return false;
+            }
+            try
+            {
+                return !obj.Equals(null);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool IsUnityBehaviourEnabled(object behObj)
+        {
+            if (!IsUnityAlive(behObj))
+            {
+                return false;
+            }
+            try
+            {
+                object en = GetMemberValue(behObj, "enabled");
+                if (en is bool)
+                {
+                    return (bool)en;
+                }
+            }
+            catch
+            {
+            }
+            return true;
+        }
+
+        private static object InvokeGetComponent(object node, Type targetType)
+        {
+            if (!IsUnityAlive(node) || targetType == null)
+            {
+                return null;
+            }
+            try
+            {
+                MethodInfo m = _compGetComponentMethod;
+                if (m == null || (m.DeclaringType != null && !m.DeclaringType.IsInstanceOfType(node)))
+                {
+                    m = node.GetType().GetMethod("GetComponent", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                }
+                if (m == null)
+                {
+                    return null;
+                }
+                object res = m.Invoke(node, new object[] { targetType });
+                return IsUnityAlive(res) ? res : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static object[] InvokeGetComponents(object node, Type targetType)
+        {
+            if (!IsUnityAlive(node) || targetType == null)
+            {
+                return null;
+            }
+            try
+            {
+                MethodInfo m = _compGetComponentsMethod;
+                if (m == null || (m.DeclaringType != null && !m.DeclaringType.IsInstanceOfType(node)))
+                {
+                    m = node.GetType().GetMethod("GetComponents", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                }
+                if (m != null)
+                {
+                    Array arr = m.Invoke(node, new object[] { targetType }) as Array;
+                    if (arr != null)
+                    {
+                        object[] list = new object[arr.Length];
+                        for (int i = 0; i < arr.Length; i++)
+                        {
+                            list[i] = arr.GetValue(i);
+                        }
+                        return list;
+                    }
+                }
+                object single = InvokeGetComponent(node, targetType);
+                if (single != null)
+                {
+                    return new object[] { single };
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+
+        private static bool TryReadMaxWidthMember(object obj, out float maxW)
+        {
+            maxW = -1f;
+            if (!IsUnityAlive(obj))
+            {
+                return false;
+            }
+            string[] names = new string[] { "maxWidth", "MaxWidth", "m_MaxWidth" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                object val = GetMemberValue(obj, names[i]);
+                if (val is float)
+                {
+                    float fv = (float)val;
+                    if (fv > 4f && fv < 100000f)
+                    {
+                        maxW = fv;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool IsHorizontallyStretched(object transformObj)
+        {
+            if (!IsUnityAlive(transformObj))
+            {
+                return false;
+            }
+            try
+            {
+                object amin = GetMemberValue(transformObj, "anchorMin");
+                object amax = GetMemberValue(transformObj, "anchorMax");
+                if (amin == null || amax == null)
+                {
+                    return false;
+                }
+                object minXObj = GetMemberValue(amin, "x");
+                object maxXObj = GetMemberValue(amax, "x");
+                if (minXObj is float && maxXObj is float)
+                {
+                    return (((float)maxXObj) - ((float)minXObj)) >= 0.5f;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static bool TryResolveAutoSizeWrapWidth(object comp, float rectWidth, out float targetWidth)
+        {
+            targetWidth = rectWidth;
+            if (!IsUnityAlive(comp))
+            {
+                return true;
+            }
+            try
+            {
+                object cur = GetMemberValue(comp, "transform");
+                if (!IsUnityAlive(cur))
+                {
+                    cur = comp;
+                }
+                EnsureLayoutReflectInit(cur);
+                if (_csfType == null && _leType == null)
+                {
+                    return true;
+                }
+
+                bool foundPreferredHorizFitter = false;
+                float explicitMaxWidth = -1f;
+                float layoutElementPrefWidth = -1f;
+                float accumulatedPadding = 0f;
+
+                for (int depth = 0; depth < 6 && IsUnityAlive(cur); depth++)
+                {
+                    if (depth > 0)
+                    {
+                        if (InvokeGetComponent(cur, _canvasType) != null ||
+                            InvokeGetComponent(cur, _scrollRectType) != null ||
+                            InvokeGetComponent(cur, _maskType) != null ||
+                            InvokeGetComponent(cur, _rectMask2DType) != null)
+                        {
+                            break;
+                        }
+                    }
+
+                    object[] les = InvokeGetComponents(cur, _leType);
+                    bool nodeIgnoresLayout = false;
+                    if (les != null)
+                    {
+                        for (int i = 0; i < les.Length; i++)
+                        {
+                            object le = les[i];
+                            if (!IsUnityBehaviourEnabled(le))
+                            {
+                                continue;
+                            }
+                            object ignObj = GetMemberValue(le, "ignoreLayout");
+                            if (ignObj is bool && (bool)ignObj)
+                            {
+                                nodeIgnoresLayout = true;
+                            }
+                        }
+                    }
+
+                    bool canReadParentLayout = !(nodeIgnoresLayout && !IsHorizontallyStretched(cur));
+                    if (depth > 0 && _lgType != null && canReadParentLayout)
+                    {
+                        object lg = InvokeGetComponent(cur, _lgType);
+                        if (IsUnityBehaviourEnabled(lg))
+                        {
+                            object padObj = GetMemberValue(lg, "padding");
+                            if (padObj != null)
+                            {
+                                object leftObj = GetMemberValue(padObj, "left");
+                                object rightObj = GetMemberValue(padObj, "right");
+                                int leftPad = (leftObj is int) ? Math.Max(0, (int)leftObj) : 0;
+                                int rightPad = (rightObj is int) ? Math.Max(0, (int)rightObj) : 0;
+                                accumulatedPadding += (float)(leftPad + rightPad);
+                            }
+                        }
+                    }
+
+                    if (les != null)
+                    {
+                        for (int i = 0; i < les.Length; i++)
+                        {
+                            object le = les[i];
+                            if (!IsUnityBehaviourEnabled(le))
+                            {
+                                continue;
+                            }
+                            object ignObj = GetMemberValue(le, "ignoreLayout");
+                            if (ignObj is bool && (bool)ignObj)
+                            {
+                                continue;
+                            }
+
+                            float mw;
+                            if (TryReadMaxWidthMember(le, out mw))
+                            {
+                                float eff = mw - accumulatedPadding;
+                                if (eff > 4f && (explicitMaxWidth <= 0f || eff < explicitMaxWidth))
+                                {
+                                    explicitMaxWidth = eff;
+                                }
+                            }
+
+                            object pwObj = GetMemberValue(le, "preferredWidth");
+                            if (pwObj is float)
+                            {
+                                float pw = (float)pwObj;
+                                if (pw > 4f && pw < 100000f)
+                                {
+                                    float eff = pw - accumulatedPadding;
+                                    if (eff > 4f && (layoutElementPrefWidth <= 0f || eff < layoutElementPrefWidth))
+                                    {
+                                        layoutElementPrefWidth = eff;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (_csfType != null)
+                    {
+                        object csf = InvokeGetComponent(cur, _csfType);
+                        if (IsUnityBehaviourEnabled(csf))
+                        {
+                            object fitVal = GetMemberValue(csf, "horizontalFit");
+                            if (fitVal != null && Convert.ToInt32(fitVal) == 2)
+                            {
+                                foundPreferredHorizFitter = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!canReadParentLayout)
+                    {
+                        break;
+                    }
+
+                    cur = GetMemberValue(cur, "parent");
+                }
+
+                if (foundPreferredHorizFitter)
+                {
+                    float cap = -1f;
+                    if (explicitMaxWidth > 4f && layoutElementPrefWidth > 4f)
+                    {
+                        cap = Math.Min(explicitMaxWidth, layoutElementPrefWidth);
+                    }
+                    else if (explicitMaxWidth > 4f)
+                    {
+                        cap = explicitMaxWidth;
+                    }
+                    else if (layoutElementPrefWidth > 4f)
+                    {
+                        cap = layoutElementPrefWidth;
+                    }
+                    if (cap > 4f)
+                    {
+                        targetWidth = cap;
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (explicitMaxWidth > 4f && (rectWidth <= 4f || rectWidth < explicitMaxWidth))
+                {
+                    targetWidth = explicitMaxWidth;
+                }
+                else
+                {
+                    targetWidth = rectWidth;
+                }
+                return true;
+            }
+            catch
+            {
+                targetWidth = rectWidth;
+                return true;
+            }
+        }
+
         public static Type FindTypeInLoadedAssemblies(string fullName)
         {
             if (string.IsNullOrEmpty(fullName))
@@ -2747,6 +6097,33 @@ namespace ArabicTranslatorRuntime
             Action<string> log
         )
         {
+            ApplyI2LocalizationOverrides(store, ref cachedI2Type, ref searched, null, log);
+        }
+
+        private static void AddUniqueSource(List<object> target, object src)
+        {
+            if (target == null || src == null)
+            {
+                return;
+            }
+            for (int i = 0; i < target.Count; i++)
+            {
+                if (object.ReferenceEquals(target[i], src))
+                {
+                    return;
+                }
+            }
+            target.Add(src);
+        }
+
+        public static void ApplyI2LocalizationOverrides(
+            OverrideTranslationStore store,
+            ref Type cachedI2Type,
+            ref bool searched,
+            IList extraSources,
+            Action<string> log
+        )
+        {
             if (store == null || !store.HasOverrides)
             {
                 return;
@@ -2761,49 +6138,67 @@ namespace ArabicTranslatorRuntime
                         searched = true;
                     }
                 }
-                if (cachedI2Type == null)
+                if (cachedI2Type == null && (extraSources == null || extraSources.Count == 0))
                 {
                     return;
                 }
 
-                object sources = GetStaticMemberValue(cachedI2Type, "Sources");
-                int sourcesCount = GetCollectionCount(sources);
-                if (sources == null || sourcesCount == 0)
+                List<object> allSources = new List<object>();
+                if (cachedI2Type != null)
                 {
-                    MethodInfo initMethod = cachedI2Type.GetMethod(
-                        "InitializeIfNeeded",
-                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
-                        null,
-                        Type.EmptyTypes,
-                        null
-                    );
-                    if (initMethod != null)
+                    object sources = GetStaticMemberValue(cachedI2Type, "Sources");
+                    int sourcesCount = GetCollectionCount(sources);
+                    if (sources == null || sourcesCount == 0)
                     {
-                        try
+                        MethodInfo initMethod = cachedI2Type.GetMethod(
+                            "InitializeIfNeeded",
+                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                            null,
+                            Type.EmptyTypes,
+                            null
+                        );
+                        if (initMethod != null)
                         {
-                            initMethod.Invoke(null, null);
-                            sources = GetStaticMemberValue(cachedI2Type, "Sources");
-                            sourcesCount = GetCollectionCount(sources);
-                        }
-                        catch (Exception ex)
-                        {
-                            if (log != null)
+                            try
                             {
-                                string detail = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
-                                log("WARNING in I2.InitializeIfNeeded: " + detail);
+                                initMethod.Invoke(null, null);
+                                sources = GetStaticMemberValue(cachedI2Type, "Sources");
+                                sourcesCount = GetCollectionCount(sources);
+                            }
+                            catch (Exception ex)
+                            {
+                                if (log != null)
+                                {
+                                    string detail = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                                    log("WARNING in I2.InitializeIfNeeded: " + detail);
+                                }
                             }
                         }
                     }
-                    if (sources == null || sourcesCount == 0)
+                    if (sources != null && sourcesCount > 0)
                     {
-                        return;
+                        for (int s = 0; s < sourcesCount; s++)
+                        {
+                            AddUniqueSource(allSources, GetCollectionItem(sources, s));
+                        }
                     }
+                }
+                if (extraSources != null)
+                {
+                    for (int s = 0; s < extraSources.Count; s++)
+                    {
+                        AddUniqueSource(allSources, extraSources[s]);
+                    }
+                }
+                if (allSources.Count == 0)
+                {
+                    return;
                 }
 
                 int totalUpdated = 0;
-                for (int s = 0; s < sourcesCount; s++)
+                for (int s = 0; s < allSources.Count; s++)
                 {
-                    object src = GetCollectionItem(sources, s);
+                    object src = allSources[s];
                     if (src == null) continue;
 
                     object terms = GetMemberValue(src, "mTerms") ?? GetMemberValue(src, "m_Terms");
@@ -2941,34 +6336,37 @@ namespace ArabicTranslatorRuntime
 
                 if (totalUpdated > 0)
                 {
-                    try
+                    if (cachedI2Type != null)
                     {
-                        FieldInfo r2lField = cachedI2Type.GetField(
-                            "IsRight2Left",
-                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static
-                        );
-                        if (r2lField != null && r2lField.FieldType == typeof(bool))
+                        try
                         {
-                            r2lField.SetValue(null, false);
+                            FieldInfo r2lField = cachedI2Type.GetField(
+                                "IsRight2Left",
+                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static
+                            );
+                            if (r2lField != null && r2lField.FieldType == typeof(bool))
+                            {
+                                r2lField.SetValue(null, false);
+                            }
+                            MethodInfo locAll = cachedI2Type.GetMethod(
+                                "LocalizeAll",
+                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                                null,
+                                new Type[] { typeof(bool) },
+                                null
+                            );
+                            if (locAll != null)
+                            {
+                                locAll.Invoke(null, new object[] { true });
+                            }
                         }
-                        MethodInfo locAll = cachedI2Type.GetMethod(
-                            "LocalizeAll",
-                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
-                            null,
-                            new Type[] { typeof(bool) },
-                            null
-                        );
-                        if (locAll != null)
+                        catch (Exception ex)
                         {
-                            locAll.Invoke(null, new object[] { true });
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        if (log != null)
-                        {
-                            string detail = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
-                            log("WARNING in I2.LocalizeAll: " + detail);
+                            if (log != null)
+                            {
+                                string detail = ex.InnerException != null ? ex.InnerException.Message : ex.Message;
+                                log("WARNING in I2.LocalizeAll: " + detail);
+                            }
                         }
                     }
                     if (log != null)
@@ -3156,11 +6554,8 @@ namespace ArabicTranslatorRuntime
             {
                 EnsureOverridesLoaded();
                 bool justAttachedFont = Il2CppNativeApi.EnsureNativeTmpFallbackFont(Log);
-                if (_store.HasOverrides)
-                {
-                    Il2CppNativeApi.ApplyNativeIl2CppOverrides(_store, Log, justAttachedFont);
-                }
-                else if (justAttachedFont)
+                Il2CppNativeApi.ApplyNativeIl2CppOverrides(_store, Log, justAttachedFont);
+                if (justAttachedFont)
                 {
                     Il2CppNativeApi.ForceAllNativeTmpMeshUpdates(Log);
                 }
@@ -3259,13 +6654,13 @@ namespace ArabicTranslatorRuntime
                     }
                     ApplyActiveUiTextOverridesViaReflection();
                 }
-                else if (_store.HasOverrides && Il2CppNativeApi.IsAttached)
+                else if (Il2CppNativeApi.IsAttached)
                 {
                     if (isMainThread)
                     {
                         Il2CppNativeApi.ApplyNativeIl2CppOverrides(_store, Log);
                     }
-                    else
+                    else if (_store.HasOverrides)
                     {
                         Il2CppNativeApi.ApplyNativeI2LocalizationOverrides(_store, Log);
                     }
@@ -3609,16 +7004,15 @@ namespace ArabicTranslatorRuntime
 
                     string curText = textProp.GetValue(comp, null) as string;
                     string translated;
+                    string effectiveText = curText;
+                    bool textUpdated = false;
                     bool hasArabic = false;
-                    if (_store.TryTranslateRuntimeText(curText, out translated))
+                    if (_store.HasOverrides && _store.TryTranslateRuntimeText(curText, out translated))
                     {
+                        effectiveText = translated;
                         textProp.SetValue(comp, translated, null);
                         hasArabic = true;
-                        if (isTmp)
-                        {
-                            if (forceMesh != null) forceMesh.Invoke(comp, new object[] { true, true });
-                            if (setAllDirty != null) setAllDirty.Invoke(comp, null);
-                        }
+                        textUpdated = true;
                     }
                     else if (OverrideTranslationStore.ContainsArabicPresentationForms(curText))
                     {
@@ -3637,10 +7031,214 @@ namespace ArabicTranslatorRuntime
                             }
                         }
                     }
+
+                    if (hasArabic)
+                    {
+                        string wrapped;
+                        if (TryWrapInteropUiText(comp, compType, isTmp, effectiveText, out wrapped))
+                        {
+                            textProp.SetValue(comp, wrapped, null);
+                            textUpdated = true;
+                        }
+                    }
+
+                    if (textUpdated && isTmp)
+                    {
+                        if (forceMesh != null) forceMesh.Invoke(comp, new object[] { true, true });
+                        if (setAllDirty != null) setAllDirty.Invoke(comp, null);
+                    }
                 }
             }
             catch
             {
+            }
+        }
+
+        private static bool HasInteropPreferredSizeFitter(object comp)
+        {
+            if (comp == null)
+            {
+                return false;
+            }
+            try
+            {
+                Type csfType = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("UnityEngine.UI.ContentSizeFitter");
+                if (csfType == null)
+                {
+                    return false;
+                }
+                MethodInfo getComp = comp.GetType().GetMethod("GetComponent", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(Type) }, null);
+                if (getComp == null)
+                {
+                    return false;
+                }
+                object csf = getComp.Invoke(comp, new object[] { csfType });
+                if (csf == null)
+                {
+                    return false;
+                }
+                object fitVal = RuntimeOverrideReflection.GetMemberValue(csf, "horizontalFit");
+                return fitVal != null && Convert.ToInt32(fitVal) == 2;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryWrapInteropUiText(object comp, Type compType, bool isTmp, string text, out string wrapped)
+        {
+            wrapped = text;
+            if (comp == null || compType == null || string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(text) || HasInteropPreferredSizeFitter(comp))
+            {
+                return false;
+            }
+            try
+            {
+                long cacheKey = comp.GetHashCode();
+                MethodInfo getInstId = compType.GetMethod("GetInstanceID", BindingFlags.Public | BindingFlags.Instance, null, Type.EmptyTypes, null);
+                if (getInstId != null)
+                {
+                    object idObj = getInstId.Invoke(comp, null);
+                    if (idObj is int)
+                    {
+                        cacheKey = (int)idObj;
+                    }
+                }
+
+                if (isTmp)
+                {
+                    object wrapMode = RuntimeOverrideReflection.GetMemberValue(comp, "textWrappingMode");
+                    if (wrapMode != null)
+                    {
+                        int mode = Convert.ToInt32(wrapMode);
+                        if (mode != 1 && mode != 2)
+                        {
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        object ewObj = RuntimeOverrideReflection.GetMemberValue(comp, "enableWordWrapping");
+                        if (ewObj is bool && !((bool)ewObj))
+                        {
+                            return false;
+                        }
+                    }
+
+                    object rt = RuntimeOverrideReflection.GetMemberValue(comp, "rectTransform");
+                    object rect = RuntimeOverrideReflection.GetMemberValue(rt, "rect");
+                    object wObj = RuntimeOverrideReflection.GetMemberValue(rect, "width");
+                    if (!(wObj is float))
+                    {
+                        return false;
+                    }
+                    float resolvedW;
+                    if (!RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(comp, (float)wObj, out resolvedW))
+                    {
+                        return false;
+                    }
+                    float availW = resolvedW - 2f;
+                    object margin = RuntimeOverrideReflection.GetMemberValue(comp, "margin");
+                    if (margin != null)
+                    {
+                        object mx = RuntimeOverrideReflection.GetMemberValue(margin, "x");
+                        object mz = RuntimeOverrideReflection.GetMemberValue(margin, "z");
+                        if (mx is float) availW -= (float)mx;
+                        if (mz is float) availW -= (float)mz;
+                    }
+                    if (availW <= 4f || availW >= 100000f)
+                    {
+                        return false;
+                    }
+
+                    MethodInfo getPref = compType.GetMethod("GetPreferredValues", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string) }, null);
+                    if (getPref == null)
+                    {
+                        return false;
+                    }
+                    Func<string, float> measure = delegate(string cand)
+                    {
+                        object v2 = getPref.Invoke(comp, new object[] { cand });
+                        object xObj = RuntimeOverrideReflection.GetMemberValue(v2, "x");
+                        return (xObj is float) ? (float)xObj : 0f;
+                    };
+                    return RtlLineWrapper.WrapCached(cacheKey, text, availW, measure, out wrapped);
+                }
+                else
+                {
+                    object hoObj = RuntimeOverrideReflection.GetMemberValue(comp, "horizontalOverflow");
+                    if (hoObj == null || Convert.ToInt32(hoObj) != 0)
+                    {
+                        return false;
+                    }
+                    object rt = RuntimeOverrideReflection.GetMemberValue(comp, "rectTransform");
+                    object rect = RuntimeOverrideReflection.GetMemberValue(rt, "rect");
+                    object wObj = RuntimeOverrideReflection.GetMemberValue(rect, "width");
+                    if (!(wObj is float))
+                    {
+                        return false;
+                    }
+                    float resolvedW;
+                    if (!RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(comp, (float)wObj, out resolvedW))
+                    {
+                        return false;
+                    }
+                    float availW = resolvedW - 2f;
+                    if (availW <= 4f || availW >= 100000f)
+                    {
+                        return false;
+                    }
+
+                    object gen = RuntimeOverrideReflection.GetMemberValue(comp, "cachedTextGeneratorForLayout");
+                    if (gen == null)
+                    {
+                        return false;
+                    }
+                    float ppu = 1f;
+                    object ppuObj = RuntimeOverrideReflection.GetMemberValue(comp, "pixelsPerUnit");
+                    if (ppuObj is float && (float)ppuObj > 0.01f)
+                    {
+                        ppu = (float)ppuObj;
+                    }
+
+                    Type vec2Type = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("UnityEngine.Vector2");
+                    Type tgsType = RuntimeOverrideReflection.FindTypeInLoadedAssemblies("UnityEngine.TextGenerationSettings");
+                    if (vec2Type == null || tgsType == null)
+                    {
+                        return false;
+                    }
+                    MethodInfo getGenSettings = compType.GetMethod("GetGenerationSettings", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { vec2Type }, null);
+                    MethodInfo getPrefWidth = gen.GetType().GetMethod("GetPreferredWidth", BindingFlags.Public | BindingFlags.Instance, null, new Type[] { typeof(string), tgsType }, null);
+                    FieldInfo hOvField = tgsType.GetField("horizontalOverflow", BindingFlags.Public | BindingFlags.Instance);
+                    if (getGenSettings == null || getPrefWidth == null || hOvField == null)
+                    {
+                        return false;
+                    }
+
+                    object zeroVec = Activator.CreateInstance(vec2Type);
+                    object settings = getGenSettings.Invoke(comp, new object[] { zeroVec });
+                    if (settings == null)
+                    {
+                        return false;
+                    }
+                    hOvField.SetValue(settings, Enum.ToObject(hOvField.FieldType, 1));
+
+                    Func<string, float> measure = delegate(string cand)
+                    {
+                        object pwObj = getPrefWidth.Invoke(gen, new object[] { cand, settings });
+                        return (pwObj is float) ? ((float)pwObj / ppu) : 0f;
+                    };
+                    return RtlLineWrapper.WrapCached(cacheKey, text, availW, measure, out wrapped);
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
     }
@@ -3763,6 +7361,9 @@ namespace ArabicTranslatorRuntime
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate IntPtr Il2CppObjectNewDelegate(IntPtr klass);
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr Il2CppObjectUnboxDelegate(IntPtr obj);
+
         private static bool _bound;
         public static bool IsAttached;
         private static IntPtr _domain;
@@ -3814,6 +7415,7 @@ namespace ArabicTranslatorRuntime
         private static Il2CppStringLengthDelegate _stringLength;
         private static Il2CppObjectGetClassDelegate _objectGetClass;
         private static Il2CppObjectNewDelegate _objectNew;
+        private static Il2CppObjectUnboxDelegate _objectUnbox;
 
         private static Delegate BindExport(IntPtr module, string exportName, Type delegateType)
         {
@@ -3862,6 +7464,7 @@ namespace ArabicTranslatorRuntime
                 _stringLength = BindExport(gameAsm, "il2cpp_string_length", typeof(Il2CppStringLengthDelegate)) as Il2CppStringLengthDelegate;
                 _objectGetClass = BindExport(gameAsm, "il2cpp_object_get_class", typeof(Il2CppObjectGetClassDelegate)) as Il2CppObjectGetClassDelegate;
                 _objectNew = BindExport(gameAsm, "il2cpp_object_new", typeof(Il2CppObjectNewDelegate)) as Il2CppObjectNewDelegate;
+                _objectUnbox = BindExport(gameAsm, "il2cpp_object_unbox", typeof(Il2CppObjectUnboxDelegate)) as Il2CppObjectUnboxDelegate;
                 _bound = true;
             }
 
@@ -4819,7 +8422,7 @@ namespace ArabicTranslatorRuntime
 
         public static void ApplyNativeIl2CppOverrides(OverrideTranslationStore store, Action<string> log, bool forceRefreshTmpMesh)
         {
-            if (!IsAttached || store == null || !store.HasOverrides || _domain == IntPtr.Zero || _threadAttach == null)
+            if (!IsAttached || _domain == IntPtr.Zero || _threadAttach == null)
             {
                 return;
             }
@@ -4934,7 +8537,14 @@ namespace ArabicTranslatorRuntime
 
                     string curText = ReadIl2CppString(curStrPtr);
                     string translated;
-                    if (!store.TryTranslateRuntimeText(curText, out translated))
+                    string effectiveText = curText;
+                    bool textUpdated = false;
+                    if (store != null && store.HasOverrides && store.TryTranslateRuntimeText(curText, out translated))
+                    {
+                        effectiveText = translated;
+                        textUpdated = true;
+                    }
+                    else if (!OverrideTranslationStore.ContainsArabicPresentationForms(curText))
                     {
                         if (forceRefreshAll && forceMeshMethod != IntPtr.Zero)
                         {
@@ -4944,7 +8554,27 @@ namespace ArabicTranslatorRuntime
                         continue;
                     }
 
-                    IntPtr newStrPtr = NewIl2CppString(translated);
+                    if (isTmp && OverrideTranslationStore.ContainsArabicPresentationForms(effectiveText))
+                    {
+                        string wrapped;
+                        if (TryWrapNativeTmpText(obj, compClass, effectiveText, out wrapped))
+                        {
+                            effectiveText = wrapped;
+                            textUpdated = true;
+                        }
+                    }
+
+                    if (!textUpdated)
+                    {
+                        if (forceRefreshAll && forceMeshMethod != IntPtr.Zero)
+                        {
+                            IntPtr rfExc;
+                            InvokeMethod(forceMeshMethod, obj, null, out rfExc);
+                        }
+                        continue;
+                    }
+
+                    IntPtr newStrPtr = NewIl2CppString(effectiveText);
                     if (newStrPtr == IntPtr.Zero)
                     {
                         continue;
@@ -4977,6 +8607,146 @@ namespace ArabicTranslatorRuntime
                 Marshal.FreeHGlobal(fieldValBuf);
             }
             return replaced;
+        }
+
+        private static IntPtr UnboxNativeValue(IntPtr boxedObj)
+        {
+            if (boxedObj == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+            if (_objectUnbox != null)
+            {
+                return _objectUnbox(boxedObj);
+            }
+            return new IntPtr(boxedObj.ToInt64() + (long)(2 * IntPtr.Size));
+        }
+
+        private static float ReadFloatAt(IntPtr basePtr, int byteOffset)
+        {
+            int raw = Marshal.ReadInt32(basePtr, byteOffset);
+            return BitConverter.ToSingle(BitConverter.GetBytes(raw), 0);
+        }
+
+        private static bool TryWrapNativeTmpText(IntPtr obj, IntPtr compClass, string text, out string wrapped)
+        {
+            wrapped = text;
+            if (obj == IntPtr.Zero || compClass == IntPtr.Zero || string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+            if (!OverrideTranslationStore.ContainsArabicPresentationForms(text))
+            {
+                return false;
+            }
+
+            try
+            {
+                IntPtr wrapModeMethod = FindMethodInHierarchy(compClass, "get_textWrappingMode", 0);
+                if (wrapModeMethod != IntPtr.Zero)
+                {
+                    IntPtr wmExc;
+                    IntPtr wmBoxed = InvokeMethod(wrapModeMethod, obj, null, out wmExc);
+                    if (wmExc == IntPtr.Zero && wmBoxed != IntPtr.Zero)
+                    {
+                        int mode = Marshal.ReadInt32(UnboxNativeValue(wmBoxed), 0);
+                        if (mode != 1 && mode != 2)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                else
+                {
+                    IntPtr ewMethod = FindMethodInHierarchy(compClass, "get_enableWordWrapping", 0);
+                    if (ewMethod != IntPtr.Zero)
+                    {
+                        IntPtr ewExc;
+                        IntPtr ewBoxed = InvokeMethod(ewMethod, obj, null, out ewExc);
+                        if (ewExc == IntPtr.Zero && ewBoxed != IntPtr.Zero)
+                        {
+                            if (Marshal.ReadByte(UnboxNativeValue(ewBoxed), 0) == 0)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+
+                IntPtr getRtMethod = FindMethodInHierarchy(compClass, "get_rectTransform", 0);
+                IntPtr getPrefMethod = FindMethodInHierarchy(compClass, "GetPreferredValues", 1);
+                if (getRtMethod == IntPtr.Zero || getPrefMethod == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                IntPtr rtExc;
+                IntPtr rtObj = InvokeMethod(getRtMethod, obj, null, out rtExc);
+                if (rtExc != IntPtr.Zero || rtObj == IntPtr.Zero)
+                {
+                    return false;
+                }
+                IntPtr rtClass = _objectGetClass != null ? _objectGetClass(rtObj) : IntPtr.Zero;
+                IntPtr getRectMethod = (rtClass != IntPtr.Zero) ? FindMethodInHierarchy(rtClass, "get_rect", 0) : IntPtr.Zero;
+                if (getRectMethod == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                IntPtr rectExc;
+                IntPtr rectBoxed = InvokeMethod(getRectMethod, rtObj, null, out rectExc);
+                if (rectExc != IntPtr.Zero || rectBoxed == IntPtr.Zero)
+                {
+                    return false;
+                }
+                float availW = ReadFloatAt(UnboxNativeValue(rectBoxed), 8) - 2f;
+
+                IntPtr getMarginMethod = FindMethodInHierarchy(compClass, "get_margin", 0);
+                if (getMarginMethod != IntPtr.Zero)
+                {
+                    IntPtr mExc;
+                    IntPtr mBoxed = InvokeMethod(getMarginMethod, obj, null, out mExc);
+                    if (mExc == IntPtr.Zero && mBoxed != IntPtr.Zero)
+                    {
+                        IntPtr mPtr = UnboxNativeValue(mBoxed);
+                        availW -= ReadFloatAt(mPtr, 0);
+                        availW -= ReadFloatAt(mPtr, 8);
+                    }
+                }
+
+                if (availW <= 4f || availW >= 100000f)
+                {
+                    return false;
+                }
+
+                long cacheKey = obj.ToInt64();
+                IntPtr getInstId = FindMethodInHierarchy(compClass, "GetInstanceID", 0);
+                if (getInstId != IntPtr.Zero)
+                {
+                    IntPtr idExc;
+                    IntPtr idBoxed = InvokeMethod(getInstId, obj, null, out idExc);
+                    if (idExc == IntPtr.Zero && idBoxed != IntPtr.Zero)
+                    {
+                        cacheKey = Marshal.ReadInt32(UnboxNativeValue(idBoxed), 0);
+                    }
+                }
+
+                Func<string, float> measure = delegate(string cand)
+                {
+                    IntPtr sPtr = NewIl2CppString(cand);
+                    if (sPtr == IntPtr.Zero) return 0f;
+                    IntPtr pvExc;
+                    IntPtr pvBoxed = InvokeMethod(getPrefMethod, obj, new IntPtr[] { sPtr }, out pvExc);
+                    if (pvExc != IntPtr.Zero || pvBoxed == IntPtr.Zero) return 0f;
+                    return ReadFloatAt(UnboxNativeValue(pvBoxed), 0);
+                };
+
+                return RtlLineWrapper.WrapCached(cacheKey, text, availW, measure, out wrapped);
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 #endif
@@ -5013,10 +8783,33 @@ namespace ArabicTranslatorRuntime
                 if (ch == '{')
                 {
                     int close = sourceKey.IndexOf('}', i + 1);
-                    if (close > i + 1 && close - i <= 16 && char.IsDigit(sourceKey[i + 1]))
+                    int innerLen = close - i - 1;
+                    if (close > i + 1 && innerLen >= 1 && innerLen <= 32)
                     {
-                        tok = sourceKey.Substring(i, close - i + 1);
-                        tokLen = tok.Length;
+                        char first = sourceKey[i + 1];
+                        bool validStart = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9') || first == '_';
+                        if (validStart)
+                        {
+                            bool allValid = true;
+                            for (int p = i + 2; p < close; p++)
+                            {
+                                char pc = sourceKey[p];
+                                if (!((pc >= 'A' && pc <= 'Z') || (pc >= 'a' && pc <= 'z') || (pc >= '0' && pc <= '9') || pc == '_' || pc == '.'))
+                                {
+                                    allValid = false;
+                                    break;
+                                }
+                            }
+                            if (allValid)
+                            {
+                                string candTok = sourceKey.Substring(i, close - i + 1);
+                                if (targetVal.IndexOf(candTok, StringComparison.Ordinal) >= 0)
+                                {
+                                    tok = candTok;
+                                    tokLen = tok.Length;
+                                }
+                            }
+                        }
                     }
                 }
                 else if (ch == '%' && i + 1 < sourceKey.Length)
@@ -5024,8 +8817,12 @@ namespace ArabicTranslatorRuntime
                     char nxt = sourceKey[i + 1];
                     if (nxt == 's' || nxt == 'd' || nxt == 'f' || nxt == 'i')
                     {
-                        tok = sourceKey.Substring(i, 2);
-                        tokLen = 2;
+                        string candTok = sourceKey.Substring(i, 2);
+                        if (targetVal.IndexOf(candTok, StringComparison.Ordinal) >= 0)
+                        {
+                            tok = candTok;
+                            tokLen = 2;
+                        }
                     }
                 }
 
@@ -5070,6 +8867,11 @@ namespace ArabicTranslatorRuntime
         }
 
         public bool TryApply(string input, out string result)
+        {
+            return TryApply(input, null, out result);
+        }
+
+        public bool TryApply(string input, Dictionary<string, string> bySource, out string result)
         {
             result = null;
             if (string.IsNullOrEmpty(input))
@@ -5131,7 +8933,7 @@ namespace ArabicTranslatorRuntime
                 return false;
             }
 
-            // استبدال المتغيرات بمسح يساري أحادي المرور لتفادي تداخل القيم المستخرجة
+            // استبدال المتغيرات بمسح يساري أحادي المرور لتفادي تداخل القيم المستخرجة وترجمة الجزء الملتقط إن أمكن
             StringBuilder sb = new StringBuilder(TargetValue.Length + 32);
             int pos = 0;
             while (pos < TargetValue.Length)
@@ -5147,7 +8949,37 @@ namespace ArabicTranslatorRuntime
                 }
                 if (matchedToken >= 0)
                 {
-                    sb.Append(captured[matchedToken]);
+                    string repVal = captured[matchedToken];
+                    if (bySource != null && !OverrideTranslationStore.ContainsArabicPresentationForms(repVal))
+                    {
+                        string capTrans;
+                        if (bySource.TryGetValue(repVal, out capTrans) && !string.IsNullOrEmpty(capTrans))
+                        {
+                            repVal = capTrans;
+                        }
+                        else
+                        {
+                            string trimmedCap = repVal.Trim();
+                            if (trimmedCap.Length >= 2 && trimmedCap.Length != repVal.Length &&
+                                bySource.TryGetValue(trimmedCap, out capTrans) && !string.IsNullOrEmpty(capTrans))
+                            {
+                                int sIdx = repVal.IndexOf(trimmedCap, StringComparison.Ordinal);
+                                if (sIdx >= 0)
+                                {
+                                    string cLead = repVal.Substring(0, sIdx);
+                                    string cTrail = repVal.Substring(sIdx + trimmedCap.Length);
+                                    repVal = OverrideTranslationStore.ContainsArabicPresentationForms(capTrans)
+                                        ? (cTrail + capTrans + cLead)
+                                        : (cLead + capTrans + cTrail);
+                                }
+                                else
+                                {
+                                    repVal = capTrans;
+                                }
+                            }
+                        }
+                    }
+                    sb.Append(repVal);
                     pos += Tokens[matchedToken].Length;
                 }
                 else

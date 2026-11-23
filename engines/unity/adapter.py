@@ -15,6 +15,7 @@ from engines.unity.scanner import (
     ENGLISH_FILE_STEMS,
     SIBLING_LANG_KEYWORDS,
     UnityLanguageScanner,
+    candidate_has_structured_asset_table,
     is_sibling_lang_asset,
     is_translatable_value,
 )
@@ -132,7 +133,22 @@ class UnityAdapter(GameEngineAdapter):
             non_sibling = [
                 c for c in asset_cands if not is_sibling_lang_asset(c.relative_path)
             ]
-            return non_sibling if non_sibling else asset_cands
+            selected_assets = non_sibling if non_sibling else asset_cands
+            total_asset_entries = sum(c.translatable_entries for c in selected_assets)
+            has_large_structured = any(
+                candidate_has_structured_asset_table(c) and c.translatable_entries >= 25
+                for c in selected_assets
+            )
+            if not has_large_structured:
+                for c in candidates:
+                    if c.format_name == "unity_code" and c.score >= min_score:
+                        if (
+                            (total_asset_entries < 25 and c.translatable_entries >= 25)
+                            or c.translatable_entries >= max(50, total_asset_entries * 2)
+                        ):
+                            selected_assets.append(c)
+                            break
+            return selected_assets
 
         if top.format_name == "unity_code":
             return [top]

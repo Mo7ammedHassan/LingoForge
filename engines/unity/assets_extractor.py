@@ -51,6 +51,8 @@ IGNORED_TEXT_ASSET_NAMES = {
     "linebreaking following characters",
     "default sprite asset",
     "emojione",
+    "fungustypes",
+    "unitytypes",
 }
 _MONOSCRIPT_CLS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_`<>.\-]*$")
 _ASSM_TYPE_LEFT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.+`\[\]]*$")
@@ -73,6 +75,12 @@ SHADER_OR_CODE_MARKERS = (
     "void main(",
     "using system;",
     "namespace ",
+    "localization using ngui. in order to localize a widget",
+    "local function ",
+    "setmetatable(",
+    "require('",
+    'require("',
+    "return function(",
 )
 
 ENGLISH_LANG_LABELS = {
@@ -120,6 +128,7 @@ def build_unity_i2_languages_blob(
     descriptions: Optional[List[str]] = None,
     term_types: Optional[List[int]] = None,
     pre_terms_ints: Optional[List[int]] = None,
+    orders: Optional[List[int]] = None,
 ) -> bytes:
     """بناء تمثيل ثنائي لكتلة I2Languages (m_Name + m_Terms + m_Languages اختيارياً)."""
     buf = bytearray()
@@ -139,6 +148,9 @@ def build_unity_i2_languages_blob(
         for val in lang_values:
             buf.extend(_pack_aligned_string(val))
         buf.extend(struct.pack("<I", 0))  # Flags[] len = 0
+        if orders is not None:
+            order_val = orders[idx] if idx < len(orders) else idx
+            buf.extend(struct.pack("<i", order_val))
         buf.extend(struct.pack("<I", 0))  # Languages_Touch[] len = 0
 
     if languages:
@@ -276,7 +288,7 @@ def _looks_like_shader_or_code(text: str) -> bool:
     stripped = text.strip()
     if INPUT_BINDING_RE.match(stripped):
         return True
-    sample = text[:800].lower()
+    sample = text[:2000].lower()
     return any(marker in sample for marker in SHADER_OR_CODE_MARKERS)
 
 
@@ -422,9 +434,9 @@ def _pick_english_column_index(
 
 
 def _try_parse_i2_terms_with_schema(
-    data: bytes, table_offset: int, has_description: bool
+    data: bytes, table_offset: int, has_description: bool, has_order: bool = False
 ) -> Optional[Tuple[List[Tuple[str, str]], int]]:
-    """تحليل جدول m_Terms ثنائي متسلسل مع أو بدون حقل Description."""
+    """تحليل جدول m_Terms ثنائي متسلسل مع أو بدون حقلي Description و Order."""
     if table_offset < 0 or table_offset + 8 > len(data):
         return None
     terms_count = struct.unpack_from("<I", data, table_offset)[0]
@@ -486,6 +498,14 @@ def _try_parse_i2_terms_with_schema(
         else:
             return None
 
+        if has_order:
+            if cur + 4 > len(data):
+                return None
+            order_val = struct.unpack_from("<i", data, cur)[0]
+            if order_val < -100000 or order_val > 1000000:
+                return None
+            cur += 4
+
         # معالجة حقل Languages_Touch[] الاختياري في بعض إصدارات I2
         if cur + 4 <= len(data):
             touch_peek = struct.unpack_from("<I", data, cur)[0]
@@ -535,10 +555,18 @@ def _try_parse_i2_terms_table(
     data: bytes, table_offset: int
 ) -> Optional[Tuple[List[Tuple[str, str]], int]]:
     """محاولة تحليل جدول m_Terms ثنائي متسلسل بدءاً من table_offset."""
-    res = _try_parse_i2_terms_with_schema(data, table_offset, has_description=False)
-    if res is not None:
-        return res
-    return _try_parse_i2_terms_with_schema(data, table_offset, has_description=True)
+    for has_desc, has_order in (
+        (False, False),
+        (True, False),
+        (True, True),
+        (False, True),
+    ):
+        res = _try_parse_i2_terms_with_schema(
+            data, table_offset, has_description=has_desc, has_order=has_order
+        )
+        if res is not None:
+            return res
+    return None
 
 
 def _find_preceding_asset_name(data: bytes, table_offset: int, fallback: str) -> str:
@@ -850,10 +878,227 @@ def _detect_payload_format(text: str) -> Optional[str]:
     return None
 
 
+_INK_BARE_CALL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\([^)\n]*\)$")
+_INK_TAG_VAL_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*:[A-Za-z0-9_.-]+$")
+_INK_SPEAKER_RE = re.compile(r"^([A-Za-z0-9_ .-]{1,36})::\s*(.+)$", re.DOTALL)
+_INK_PLACEHOLDER_OR_TAG_RE = re.compile(r"\{[A-Za-z0-9_]+\}|<[^>]+>")
+
+
+def _is_ink_compiled_json(data: object) -> bool:
+    """التحقق من كون حمولة JSON تمثل قصة Ink مترجمة (inkVersion + root)."""
+    return (
+        isinstance(data, dict)
+        and isinstance(data.get("inkVersion"), int)
+        and isinstance(data.get("root"), list)
+    )
+
+
+def _sanitize_ink_var_name(raw_name: object) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(raw_name or "")).strip("_")
+    return cleaned or "0"
+
+
+def _extract_ink_eval_choice_text(tokens: List[object]) -> str:
+    """استخراج نص خيار Ink من مقطع التقييم (ev ... str ^... /str ... /ev)."""
+    parts: List[str] = []
+    in_str = False
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok == "str":
+            in_str = True
+        elif tok == "/str":
+            in_str = False
+        elif in_str:
+            if isinstance(tok, str) and tok.startswith("^"):
+                parts.append(tok[1:])
+            elif tok == "ev":
+                sub_vars: List[str] = []
+                has_out = False
+                j = i + 1
+                while j < n and tokens[j] != "/ev":
+                    sub_tok = tokens[j]
+                    if isinstance(sub_tok, dict) and "VAR?" in sub_tok:
+                        sub_vars.append(_sanitize_ink_var_name(sub_tok["VAR?"]))
+                    elif sub_tok == "out":
+                        has_out = True
+                    j += 1
+                if has_out:
+                    var_name = sub_vars[-1] if sub_vars else "0"
+                    parts.append(f"{{{var_name}}}")
+                i = j
+        i += 1
+    return "".join(parts)
+
+
+def extract_ink_json_entries(data: Dict[str, object]) -> List[Tuple[PathTuple, str, str]]:
+    """استخراج نصوص الحوار والخيارات النظيفة من قصة Ink compiled JSON القياسية."""
+    entries: List[Tuple[PathTuple, str, str]] = []
+    seen: Set[str] = set()
+
+    def _flush_line(parts: List[str]) -> None:
+        if not parts:
+            return
+        raw_line = "".join(parts).strip()
+        parts.clear()
+        if not raw_line:
+            return
+
+        if raw_line.startswith((">>>>", "<<", "[[", "//", "#")):
+            return
+        if _INK_BARE_CALL_RE.match(raw_line) or _INK_TAG_VAL_RE.match(raw_line):
+            return
+
+        m_spk = _INK_SPEAKER_RE.match(raw_line)
+        if m_spk:
+            raw_line = m_spk.group(2).strip()
+            if not raw_line or raw_line.startswith((">>>>", "<<", "[[", "//", "#")):
+                return
+            if _INK_BARE_CALL_RE.match(raw_line) or _INK_TAG_VAL_RE.match(raw_line):
+                return
+
+        raw_line = re.sub(r"\s*>>>>.*$", "", raw_line).strip()
+        if not raw_line:
+            return
+
+        non_tag = _INK_PLACEHOLDER_OR_TAG_RE.sub("", raw_line)
+        if not ASCII_LETTER_RE.search(non_tag):
+            return
+        if raw_line in seen:
+            return
+        seen.add(raw_line)
+        idx = len(entries)
+        entries.append((("ink", idx), f"ink_{idx}", raw_line))
+
+    def _has_following_line_text(seq: List[object], start_idx: int) -> bool:
+        for k in range(start_idx, len(seq)):
+            item = seq[k]
+            if item == "\n":
+                return False
+            if isinstance(item, str) and item.startswith("^"):
+                return True
+            if isinstance(item, dict) and any(
+                op in item for op in ("->", "*", "VAR=", "temp=")
+            ):
+                return False
+        return False
+
+    def _walk(node: object) -> None:
+        if isinstance(node, list):
+            line_parts: List[str] = []
+            eval_depth = 0
+            eval_tokens: List[object] = []
+            n = len(node)
+            for idx, el in enumerate(node):
+                if el == "ev":
+                    if eval_depth == 0:
+                        eval_tokens = []
+                    else:
+                        eval_tokens.append(el)
+                    eval_depth += 1
+                    continue
+                if el == "/ev":
+                    if eval_depth > 1:
+                        eval_depth -= 1
+                        eval_tokens.append(el)
+                        continue
+                    if eval_depth == 1:
+                        eval_depth = 0
+                        nxt = node[idx + 1] if idx + 1 < n else None
+                        if isinstance(nxt, dict) and "*" in nxt:
+                            _flush_line(line_parts)
+                            choice_text = _extract_ink_eval_choice_text(eval_tokens)
+                            if choice_text:
+                                _flush_line([choice_text])
+                        elif "out" in eval_tokens:
+                            if line_parts or _has_following_line_text(node, idx + 1):
+                                var_names = [
+                                    _sanitize_ink_var_name(t["VAR?"])
+                                    for t in eval_tokens
+                                    if isinstance(t, dict) and "VAR?" in t
+                                ]
+                                var_name = var_names[-1] if var_names else "0"
+                                line_parts.append(f"{{{var_name}}}")
+                        eval_tokens = []
+                    continue
+                if eval_depth > 0:
+                    eval_tokens.append(el)
+                    continue
+
+                if isinstance(el, str):
+                    if el.startswith("^"):
+                        line_parts.append(el[1:])
+                    elif el == "<>":
+                        continue
+                    else:
+                        _flush_line(line_parts)
+                elif isinstance(el, dict):
+                    if "#" in el:
+                        continue
+                    if any(
+                        op in el
+                        for op in (
+                            "->",
+                            "*",
+                            "f()",
+                            "x()",
+                            "VAR=",
+                            "temp=",
+                            "VAR?",
+                            "CNT?",
+                            "LIST",
+                            "list",
+                        )
+                    ):
+                        _flush_line(line_parts)
+                    else:
+                        _flush_line(line_parts)
+                        for k, v in el.items():
+                            if k in ("#n", "#f", "listDefs"):
+                                continue
+                            if isinstance(v, (list, dict)):
+                                _walk(v)
+                elif isinstance(el, list):
+                    _flush_line(line_parts)
+                    _walk(el)
+
+            _flush_line(line_parts)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("#n", "#f", "listDefs"):
+                    continue
+                if isinstance(v, (list, dict)):
+                    _walk(v)
+
+    root = data.get("root")
+    if isinstance(root, list):
+        _walk(root)
+    return entries
+
+
+def _is_type_registration_manifest(data: object) -> bool:
+    if not isinstance(data, dict) or list(data.keys()) != ["registerTypes"]:
+        return False
+    reg = data.get("registerTypes")
+    if not isinstance(reg, list) or not reg:
+        return False
+    return all(
+        isinstance(item, str)
+        and ("." in item or "," in item)
+        and " " not in item.split(",", 1)[0]
+        for item in reg
+    )
+
+
 def _load_entries_via_handler(fmt: str, text: str) -> List[Tuple[PathTuple, str, str]]:
     """تحليل النص المستخرج باستخدام محلل الصيغة المعتمد من حزمة formats."""
     if fmt == "json":
         data = json.loads(clean_jsonc(text))
+        if _is_type_registration_manifest(data):
+            return []
+        if _is_ink_compiled_json(data):
+            return extract_ink_json_entries(data)
         return flatten_json_strings(data)
 
     handler = get_format_handler(fmt)
@@ -887,6 +1132,8 @@ def parse_text_payload_entries(
     block_name: str, text: str
 ) -> Optional[Tuple[str, List[Tuple[PathTuple, str, str]]]]:
     """تحليل محتوى TextAsset وإرجاع (الصيغة، قائمة المدخلات مسبوقة باسم الكتلة)."""
+    if _looks_like_shader_or_code(text):
+        return None
     fmt = _detect_payload_format(text)
     if fmt is None:
         return None
@@ -1798,6 +2045,68 @@ def build_unity_ugui_text_blob(
     return bytes(buf)
 
 
+_TIME_STRING_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?$", re.IGNORECASE)
+
+
+def _extract_ngui_label_from_monobehaviour(
+    obj_bytes: bytes,
+    sf_version: int,
+    endian: str = "<",
+    confirmed_ngui_script: bool = False,
+) -> Optional[str]:
+    """استخراج نص mText من كائن NGUI UILabel المؤكد عبر MonoScript."""
+    if not confirmed_ngui_script:
+        return None
+    pptr_size = 12 if sf_version >= 14 else 8
+    header_size = pptr_size + 4 + pptr_size
+    if len(obj_bytes) < header_size + 16:
+        return None
+
+    name_res = _read_aligned_string(
+        obj_bytes, header_size, max_len=MAX_NAME_LEN, base_align=0, endian=endian
+    )
+    start_off = name_res[1] if name_res is not None else header_size + 4
+
+    for off in range(start_off, len(obj_bytes) - 4, 4):
+        txt_res = _read_aligned_string(
+            obj_bytes, off, max_len=4000, base_align=0, endian=endian
+        )
+        if txt_res is None:
+            continue
+        text, _ = txt_res
+        stripped = text.strip()
+        if len(stripped) < 2 or _TIME_STRING_RE.match(stripped):
+            continue
+        if _is_assembly_qualified_type_name(stripped):
+            continue
+        if not ASCII_LETTER_RE.search(stripped):
+            continue
+        if not _is_printable_ui_text(text, allow_multiline=True):
+            continue
+        return text
+    return None
+
+
+def build_unity_ngui_label_blob(
+    text: str,
+    sf_version: int = 17,
+    endian: str = "<",
+    script_file_id: int = 0,
+    script_path_id: int = 1,
+) -> bytes:
+    """بناء تمثيل ثنائي قياسي لكائن NGUI UILabel (MonoBehaviour ClassID=114) للاختبارات."""
+    pptr_fmt = endian + ("iq" if sf_version >= 14 else "ii")
+    buf = bytearray()
+    buf.extend(struct.pack(pptr_fmt, 0, 10))  # m_GameObject
+    buf.extend(struct.pack(endian + "I", 1))  # m_Enabled
+    buf.extend(struct.pack(pptr_fmt, script_file_id, script_path_id))  # m_Script
+    buf.extend(_pack_aligned_string(""))  # m_Name
+    buf.extend(b"\x00" * 160)  # UIWidget / UIRect base fields before UILabel.mText
+    buf.extend(_pack_aligned_string(text))  # mText
+    buf.extend(b"\x00" * 32)  # trailing font / size / flags fields
+    return bytes(buf)
+
+
 def extract_scene_ui_texts_from_bytes(data: bytes) -> List[Tuple[str, str]]:
     """استخراج نصوص واجهة TMP_Text/UGUI وجمل MonoBehaviour مباشرة من ملفات المشاهد والأصول."""
     if len(data) < 64:
@@ -2497,7 +2806,10 @@ def _extract_monobehaviour_dialogue_strings(
         off += 4
 
     multi_word_count = sum(1 for txt in results if " " in txt.strip())
-    if len(results) >= 3 and multi_word_count >= 2:
+    has_so_description = is_so and len(results) >= 2 and any(
+        len(txt.strip().split()) >= 4 for txt in results
+    )
+    if (len(results) >= 3 and multi_word_count >= 2) or has_so_description:
         return results
     return []
 
@@ -2754,6 +3066,8 @@ def _extract_blocks_from_serialized_objects(
     seen_ugui_texts: Set[str] = set()
     tmp_pairs: List[Tuple[str, str]] = []
     seen_tmp_texts: Set[str] = set()
+    ngui_pairs: List[Tuple[str, str]] = []
+    seen_ngui_texts: Set[str] = set()
     fallback_scene_pairs: List[Tuple[str, str]] = []
     seen_fallback_texts: Set[str] = set()
     ext_table_cache: Dict[int, Dict[int, Tuple[str, str, str]]] = {}
@@ -2847,6 +3161,23 @@ def _extract_blocks_from_serialized_objects(
                 and script_info[1] == "TMPro"
                 and script_info[0] in ("TextMeshProUGUI", "TextMeshPro", "TMP_Text")
             )
+            is_ngui_script = bool(
+                script_info is not None and script_info[0] == "UILabel"
+            )
+
+            if is_ngui_script:
+                ngui_text = _extract_ngui_label_from_monobehaviour(
+                    obj_bytes,
+                    sf_version=sf_version,
+                    endian=endian,
+                    confirmed_ngui_script=True,
+                )
+                if ngui_text is not None:
+                    if ngui_text not in seen_ngui_texts:
+                        seen_ngui_texts.add(ngui_text)
+                        ngui_pairs.append((f"ngui_{path_id}", ngui_text))
+                    structured_added = True
+                continue
 
             if is_ugui_script or not is_tmp_script:
                 ugui_text = _extract_ugui_text_from_monobehaviour(
@@ -3007,6 +3338,21 @@ def _extract_blocks_from_serialized_objects(
             )
         )
 
+    if ngui_pairs:
+        unique_name = _make_unique_block_name(f"NGUI_{base_blob}", used_names)
+        entries = [
+            ((unique_name, idx, key), f"{unique_name}.{key}", val)
+            for idx, (key, val) in enumerate(ngui_pairs)
+        ]
+        blocks.append(
+            AssetLocalizationBlock(
+                asset_file=assets_path,
+                block_name=unique_name,
+                block_kind="NGUI:UILabel",
+                entries=entries,
+            )
+        )
+
     if textmesh_pairs:
         unique_name = _make_unique_block_name(f"SceneText_{base_blob}_TextMesh", used_names)
         entries = [
@@ -3027,6 +3373,7 @@ def _extract_blocks_from_serialized_objects(
         and not textmesh_pairs
         and not ugui_pairs
         and not tmp_pairs
+        and not ngui_pairs
         and len(fallback_scene_pairs) >= 3
     ):
         if os.path.basename(blob_name).lower() != "globalgamemanagers":

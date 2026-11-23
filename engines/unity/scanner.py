@@ -9,7 +9,7 @@ import json
 import os
 import re
 import struct
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 import xml.etree.ElementTree as ET
 
 from core.backup import calculate_arabic_ratio, is_file_likely_arabic
@@ -241,36 +241,38 @@ def _read_compressed_uint(data: bytes, offset: int) -> Tuple[int, int]:
     return 0, offset + 1
 
 
-def _extract_dotnet_us_strings(dll_path: str) -> List[str]:
-    """استخراج السلاسل النصية مباشرة من مجرى #US في ملفات .NET PE."""
+def _parse_dotnet_pe_streams(
+    dll_path: str,
+) -> Optional[Tuple[bytes, Callable[[int], Optional[int]], Dict[str, Tuple[int, int]]]]:
+    """قراءة ترويسة .NET PE وجداول تدفقات البيانات التعريفية (BSJB)."""
     try:
         with open(dll_path, "rb") as f:
             data = f.read()
     except OSError:
-        return []
+        return None
 
     if len(data) < 256 or data[:2] != b"MZ":
-        return []
+        return None
 
     pe_off = struct.unpack_from("<I", data, 0x3C)[0]
     if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
-        return []
+        return None
 
     num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
     opt_hdr_size = struct.unpack_from("<H", data, pe_off + 20)[0]
     opt_off = pe_off + 24
     if opt_off + opt_hdr_size > len(data):
-        return []
+        return None
 
     magic = struct.unpack_from("<H", data, opt_off)[0]
     data_dir_off = opt_off + (96 if magic == 0x10B else 112)
     clr_dir_off = data_dir_off + 14 * 8
     if clr_dir_off + 8 > len(data):
-        return []
+        return None
 
     clr_rva, clr_size = struct.unpack_from("<II", data, clr_dir_off)
     if clr_rva == 0 or clr_size == 0:
-        return []
+        return None
 
     sec_table_off = opt_off + opt_hdr_size
     sections: List[Tuple[int, int, int]] = []
@@ -289,24 +291,22 @@ def _extract_dotnet_us_strings(dll_path: str) -> List[str]:
 
     clr_off = rva_to_off(clr_rva)
     if clr_off is None or clr_off + 16 > len(data):
-        return []
+        return None
 
     meta_rva, _ = struct.unpack_from("<II", data, clr_off + 8)
     meta_off = rva_to_off(meta_rva)
     if meta_off is None or meta_off + 16 > len(data) or data[meta_off : meta_off + 4] != b"BSJB":
-        return []
+        return None
 
     ver_len = struct.unpack_from("<I", data, meta_off + 12)[0]
     ver_padded = (ver_len + 3) & ~3
     streams_hdr_off = meta_off + 16 + ver_padded
     if streams_hdr_off + 4 > len(data):
-        return []
+        return None
 
     num_streams = struct.unpack_from("<H", data, streams_hdr_off + 2)[0]
     cur = streams_hdr_off + 4
-    us_offset = None
-    us_size = 0
-
+    streams: Dict[str, Tuple[int, int]] = {}
     for _ in range(num_streams):
         if cur + 8 > len(data):
             break
@@ -319,12 +319,22 @@ def _extract_dotnet_us_strings(dll_path: str) -> List[str]:
         cur += 1
         # محاذاة لأقرب 4 بايت
         cur = (cur + 3) & ~3
-        if s_name == "#US":
-            us_offset = meta_off + s_off
-            us_size = s_size
-            break
+        if s_name:
+            streams[s_name] = (meta_off + s_off, s_size)
 
-    if us_offset is None or us_offset + us_size > len(data):
+    return data, rva_to_off, streams
+
+
+def _extract_dotnet_us_strings(dll_path: str) -> List[str]:
+    """استخراج السلاسل النصية مباشرة من مجرى #US في ملفات .NET PE."""
+    parsed = _parse_dotnet_pe_streams(dll_path)
+    if parsed is None:
+        return []
+    data, _, streams = parsed
+    if "#US" not in streams:
+        return []
+    us_offset, us_size = streams["#US"]
+    if us_offset + us_size > len(data):
         return []
 
     us_blob = data[us_offset : us_offset + us_size]
@@ -348,6 +358,339 @@ def _extract_dotnet_us_strings(dll_path: str) -> List[str]:
         pos += byte_len
 
     return strings
+
+
+def _extract_dotnet_concat_templates(dll_path: str) -> List[str]:
+    """استخراج قوالب String.Concat المركّبة من أجسام IL داخل Assembly-CSharp.dll."""
+    parsed = _parse_dotnet_pe_streams(dll_path)
+    if parsed is None:
+        return []
+    data, rva_to_off, streams = parsed
+    if not all(k in streams for k in ("#~", "#Strings", "#US", "#Blob")):
+        return []
+
+    try:
+        str_off, str_sz = streams["#Strings"]
+        us_off, us_sz = streams["#US"]
+        blob_off, blob_sz = streams["#Blob"]
+        t_off, t_sz = streams["#~"]
+        if (
+            str_off + str_sz > len(data)
+            or us_off + us_sz > len(data)
+            or blob_off + blob_sz > len(data)
+            or t_off + 24 > len(data)
+            or t_off + t_sz > len(data)
+        ):
+            return []
+
+        str_blob = data[str_off : str_off + str_sz]
+        us_blob = data[us_off : us_off + us_sz]
+        blob_data = data[blob_off : blob_off + blob_sz]
+
+        def get_str(idx: int) -> str:
+            if idx <= 0 or idx >= len(str_blob):
+                return ""
+            end = str_blob.find(b"\x00", idx)
+            return str_blob[idx : end if end >= 0 else len(str_blob)].decode("utf-8", errors="ignore")
+
+        def get_us(idx: int) -> Optional[str]:
+            if idx <= 0 or idx >= len(us_blob):
+                return None
+            blen, p = _read_compressed_uint(us_blob, idx)
+            if blen <= 1 or p + blen - 1 > len(us_blob):
+                return ""
+            return us_blob[p : p + blen - 1].decode("utf-16-le", errors="ignore")
+
+        def get_blob(idx: int) -> bytes:
+            if idx <= 0 or idx >= len(blob_data):
+                return b""
+            blen, p = _read_compressed_uint(blob_data, idx)
+            if blen <= 0 or p + blen > len(blob_data):
+                return b""
+            return blob_data[p : p + blen]
+
+        def parse_method_sig_arity(sig: bytes) -> Tuple[bool, int, bool]:
+            if len(sig) < 3:
+                return (False, 0, True)
+            cc = sig[0]
+            has_this = bool(cc & 0x20)
+            p = 1
+            if cc & 0x10 and p < len(sig):
+                _, p = _read_compressed_uint(sig, p)
+            if p >= len(sig):
+                return (has_this, 0, True)
+            pc, p = _read_compressed_uint(sig, p)
+            ret_b = sig[p] if p < len(sig) else 0x0E
+            return (has_this, pc, ret_b != 0x01)
+
+        heap_sizes = data[t_off + 6]
+        valid_mask = struct.unpack_from("<Q", data, t_off + 8)[0]
+        str_idx_sz = 4 if (heap_sizes & 1) else 2
+        guid_idx_sz = 4 if (heap_sizes & 2) else 2
+        blob_idx_sz = 4 if (heap_sizes & 4) else 2
+
+        pos = t_off + 24
+        row_counts: Dict[int, int] = {}
+        for tid in range(64):
+            if valid_mask & (1 << tid):
+                if pos + 4 > len(data):
+                    return []
+                row_counts[tid] = struct.unpack_from("<I", data, pos)[0]
+                pos += 4
+
+        def tbl_sz(tid: int) -> int:
+            return 4 if row_counts.get(tid, 0) >= 65536 else 2
+
+        def coded_sz(tids: List[int], bits: int) -> int:
+            mx = max((row_counts.get(t, 0) for t in tids), default=0)
+            return 4 if mx >= (1 << (16 - bits)) else 2
+
+        res_scope_sz = coded_sz([0x00, 0x1A, 0x23, 0x01], 2)
+        tdor_sz = coded_sz([0x02, 0x01, 0x1B], 2)
+        mrp_sz = coded_sz([0x02, 0x01, 0x1A, 0x06, 0x1B], 3)
+
+        row_sizes = {
+            0x00: 2 + str_idx_sz + 3 * guid_idx_sz,
+            0x01: res_scope_sz + str_idx_sz + str_idx_sz,
+            0x02: 4 + str_idx_sz + str_idx_sz + tdor_sz + tbl_sz(0x04) + tbl_sz(0x06),
+            0x04: 2 + str_idx_sz + blob_idx_sz,
+            0x06: 4 + 2 + 2 + str_idx_sz + blob_idx_sz + tbl_sz(0x08),
+            0x08: 2 + 2 + str_idx_sz,
+            0x09: tbl_sz(0x02) + tdor_sz,
+            0x0A: mrp_sz + str_idx_sz + blob_idx_sz,
+        }
+        table_offsets: Dict[int, int] = {}
+        for tid in range(0x0B):
+            if tid in row_counts:
+                table_offsets[tid] = pos
+                pos += row_counts[tid] * row_sizes[tid]
+        if pos > t_off + t_sz:
+            return []
+
+        def read_u(off: int, sz: int) -> int:
+            return struct.unpack_from("<I" if sz == 4 else "<H", data, off)[0]
+
+        typeref_names: Dict[int, str] = {}
+        if 0x01 in table_offsets:
+            base = table_offsets[0x01]
+            rsz = row_sizes[0x01]
+            for r in range(1, row_counts[0x01] + 1):
+                o = base + (r - 1) * rsz
+                typeref_names[r] = get_str(read_u(o + res_scope_sz, str_idx_sz))
+
+        method_arity: Dict[int, Tuple[bool, int, bool]] = {}
+        if 0x06 in table_offsets:
+            base = table_offsets[0x06]
+            rsz = row_sizes[0x06]
+            for r in range(1, row_counts[0x06] + 1):
+                o = base + (r - 1) * rsz
+                sig = get_blob(read_u(o + 8 + str_idx_sz, blob_idx_sz))
+                method_arity[0x06000000 | r] = parse_method_sig_arity(sig)
+
+        concat_tokens: Dict[int, int] = {}
+        if 0x0A in table_offsets:
+            base = table_offsets[0x0A]
+            rsz = row_sizes[0x0A]
+            for r in range(1, row_counts[0x0A] + 1):
+                o = base + (r - 1) * rsz
+                parent = read_u(o, mrp_sz)
+                ptag = parent & 7
+                prow = parent >> 3
+                mname = get_str(read_u(o + mrp_sz, str_idx_sz))
+                sig = get_blob(read_u(o + mrp_sz + str_idx_sz, blob_idx_sz))
+                tok = 0x0A000000 | r
+                method_arity[tok] = parse_method_sig_arity(sig)
+                if ptag == 1 and typeref_names.get(prow) == "String" and mname == "Concat":
+                    if len(sig) >= 5 and sig[0] == 0x00 and sig[2] == 0x0E:
+                        pc = sig[1]
+                        if 2 <= pc <= 4 and len(sig) == 3 + pc and all(b == 0x0E for b in sig[3:]):
+                            concat_tokens[tok] = pc
+
+        if 0x06 not in table_offsets or not concat_tokens:
+            return []
+
+        templates: List[str] = []
+        seen: Set[str] = set()
+        base = table_offsets[0x06]
+        rsz = row_sizes[0x06]
+        for r in range(1, row_counts[0x06] + 1):
+            o = base + (r - 1) * rsz
+            rva = struct.unpack_from("<I", data, o)[0]
+            if rva == 0:
+                continue
+            moff = rva_to_off(rva)
+            if moff is None or moff >= len(data):
+                continue
+            hdr0 = data[moff]
+            if (hdr0 & 3) == 2:
+                il_start = moff + 1
+                il_len = hdr0 >> 2
+            elif (hdr0 & 3) == 3 and moff + 12 <= len(data):
+                hdr_sz = (data[moff + 1] >> 4) * 4
+                il_len = struct.unpack_from("<I", data, moff + 4)[0]
+                il_start = moff + hdr_sz
+            else:
+                continue
+            if il_len <= 0 or il_start + il_len > len(data):
+                continue
+
+            il = data[il_start : il_start + il_len]
+            stack: List[Tuple[str, Optional[str]]] = []
+            i = 0
+            while i < il_len:
+                op = il[i]
+                if op == 0x72 and i + 5 <= il_len:  # ldstr
+                    tok = struct.unpack_from("<I", il, i + 1)[0]
+                    s = get_us(tok & 0xFFFFFF) if (tok >> 24) == 0x70 else None
+                    stack.append(("lit", s) if s is not None else ("dyn", None))
+                    i += 5
+                elif op in (0x28, 0x6F, 0x73) and i + 5 <= il_len:  # call / callvirt / newobj
+                    tok = struct.unpack_from("<I", il, i + 1)[0]
+                    if op in (0x28, 0x6F) and tok in concat_tokens:
+                        pc = concat_tokens[tok]
+                        if len(stack) >= pc:
+                            args = stack[-pc:]
+                            del stack[-pc:]
+                            has_lit = any(k == "lit" for k, _ in args)
+                            has_dyn = any(k == "dyn" for k, _ in args)
+                            if has_lit and has_dyn:
+                                parts: List[str] = []
+                                ph = 0
+                                ok = True
+                                prev_dyn = False
+                                for k, v in args:
+                                    if k == "lit" and v is not None:
+                                        parts.append(v)
+                                        prev_dyn = False
+                                    else:
+                                        if prev_dyn:
+                                            ok = False
+                                            break
+                                        parts.append(f"{{{ph}}}")
+                                        ph += 1
+                                        prev_dyn = True
+                                if ok and 1 <= ph <= 3:
+                                    tpl = "".join(parts)
+                                    if tpl not in seen:
+                                        seen.add(tpl)
+                                        templates.append(tpl)
+                                    stack.append(("lit", tpl))
+                                else:
+                                    stack.append(("dyn", None))
+                            else:
+                                stack.append(("dyn", None))
+                        else:
+                            stack.clear()
+                            stack.append(("dyn", None))
+                    else:
+                        arity = method_arity.get(tok)
+                        if arity is not None:
+                            has_this, pc, has_ret = arity
+                            pops = pc + (1 if (has_this and op != 0x73) else 0)
+                            if pops <= len(stack):
+                                if pops > 0:
+                                    del stack[-pops:]
+                            else:
+                                stack.clear()
+                            if has_ret or op == 0x73:
+                                stack.append(("dyn", None))
+                        else:
+                            stack.clear()
+                            stack.append(("dyn", None))
+                    i += 5
+                elif op in (
+                    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+                    0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
+                ):
+                    stack.append(("dyn", None))
+                    i += 1
+                elif op in (0x0E, 0x0F, 0x11, 0x12, 0x1F):
+                    stack.append(("dyn", None))
+                    i += 2
+                elif op in (0x7B, 0x7C, 0x74, 0x75, 0x8C, 0xA5):
+                    if stack:
+                        stack[-1] = ("dyn", None)
+                    else:
+                        stack.append(("dyn", None))
+                    i += 5
+                elif op in (0x7E, 0x7F, 0x20, 0x22, 0xD0):
+                    stack.append(("dyn", None))
+                    i += 5
+                elif op in (0x21, 0x23):
+                    stack.append(("dyn", None))
+                    i += 9
+                elif op == 0x00:
+                    i += 1
+                elif op == 0x25:
+                    if stack:
+                        stack.append(stack[-1])
+                    i += 1
+                elif op == 0x26:
+                    if stack:
+                        stack.pop()
+                    i += 1
+                elif op in (
+                    0x8E, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E,
+                    0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6,
+                ):
+                    if stack:
+                        stack[-1] = ("dyn", None)
+                    i += 1
+                elif op in (
+                    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9A,
+                    0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F, 0x60, 0x61, 0x62, 0x63, 0x64,
+                ):
+                    if len(stack) >= 2:
+                        del stack[-2:]
+                        stack.append(("dyn", None))
+                    else:
+                        stack.clear()
+                        stack.append(("dyn", None))
+                    i += 1
+                elif op == 0xA3 and i + 5 <= il_len:
+                    if len(stack) >= 2:
+                        del stack[-2:]
+                        stack.append(("dyn", None))
+                    else:
+                        stack.clear()
+                        stack.append(("dyn", None))
+                    i += 5
+                elif op in (0x0A, 0x0B, 0x0C, 0x0D, 0x2A):
+                    stack.clear()
+                    i += 1
+                elif op in (
+                    0x10, 0x13, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F,
+                    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0xDE,
+                ):
+                    stack.clear()
+                    i += 2
+                elif op in (
+                    0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+                    0x40, 0x41, 0x42, 0x43, 0x44, 0x7D, 0x80, 0xDD,
+                ):
+                    stack.clear()
+                    i += 5
+                elif op == 0x45 and i + 5 <= il_len:
+                    cnt = struct.unpack_from("<I", il, i + 1)[0]
+                    stack.clear()
+                    i += 5 + 4 * cnt
+                elif op == 0xFE and i + 2 <= il_len:
+                    op2 = il[i + 1]
+                    if op2 in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E):
+                        stack.clear()
+                        i += 4
+                    elif op2 in (0x06, 0x07, 0x15, 0x16, 0x1C):
+                        stack.clear()
+                        i += 6
+                    else:
+                        stack.clear()
+                        i += 2
+                else:
+                    stack.clear()
+                    i += 1
+        return templates
+    except (struct.error, IndexError, KeyError, ValueError):
+        return []
 
 
 def _filter_localization_hints(
@@ -438,6 +781,17 @@ def is_translatable_value(key: str, value: str) -> bool:
     # إذا احتوى النص على مسافات، فهو على الأرجح جملة طبيعية (إلا لو كان مساراً تقنياً صريحاً)
     if " " in without_tokens:
         return True
+
+    key_leaf = re.split(r"[./\\]", (key or "").strip())[-1].strip().lower()
+    if key_leaf in {
+        "fontname",
+        "font_name",
+        "fontasset",
+        "languageversion",
+        "langcode",
+        "languagecode",
+    }:
+        return False
 
     # كلمة مفردة بدون مسافات: نستبعد snake_case / camelCase / المسارات التقنية
     if "_" in without_tokens or "/" in without_tokens or "\\" in without_tokens:
@@ -822,6 +1176,7 @@ PURE_MEDIA_RESOURCE_TYPES = frozenset(
         "UnityEngine.PhysicMaterial",
         "UnityEngine.PhysicsMaterial2D",
         "UnityEngine.Avatar",
+        "UnityEngine.U2D.SpriteAtlas",
     }
 )
 TEXT_RESOURCE_TYPE_KEYWORDS = (
@@ -832,6 +1187,11 @@ TEXT_RESOURCE_TYPE_KEYWORDS = (
     "localization",
     "yarnproject",
     "dialogue",
+    "tmpro",
+    "tmp_",
+    "unityengine.ui",
+    "uilabel",
+    "textmesh",
 )
 _CODE_NOISE_SUBSTRINGS = (
     "exception",
@@ -905,6 +1265,60 @@ _CODE_NOISE_SUBSTRINGS = (
     "must be attached",
     "missing component",
     "is not assigned",
+    "[ngui]",
+    "ngui state:",
+    "_ngui debug",
+    "localization key '",
+    "to the localization dictionary",
+    "no camera found for layer",
+    "uiwidgets must fill",
+    "too many vertices on one panel",
+    "on a parent object in order to work",
+    "requires a sorted uigrid",
+    "root for bounds",
+    "attempting to add a callback",
+    "could not find method '",
+    "null sprite",
+    "no arguments",
+    "last hit:",
+)
+_CODE_SHORT_DIALOGUE_WORDS = frozenset(
+    {
+        "online",
+        "offline",
+        "away",
+        "chat",
+        "hi",
+        "hey",
+        "hello",
+        "howdy",
+        "bye",
+        "goodbye",
+        "later",
+        "yes",
+        "no",
+        "yeah",
+        "yep",
+        "nope",
+        "ok",
+        "okay",
+        "sure",
+        "maybe",
+        "please",
+        "thanks",
+        "sorry",
+        "wow",
+        "wait",
+        "whatever",
+        "definitely",
+        "absolutely",
+        "anytime",
+        "congratulations",
+        "welcome",
+        "nothing",
+        "everything",
+        "something",
+    }
 )
 _CODE_INPUT_BINDING_RE = re.compile(
     r"^(?:joystick(?:\s+\d+)?\s+button\s+\d+|mouse\s+\d+|axis\s+\d+|key\s+\d+)$",
@@ -912,6 +1326,13 @@ _CODE_INPUT_BINDING_RE = re.compile(
 )
 _CODE_SLASH_PATH_RE = re.compile(r"[A-Za-z][/\\]|[/\\][A-Za-z]")
 _CODE_IDENT_UNDERSCORE_RE = re.compile(r"[A-Za-z0-9]_[A-Za-z0-9]")
+_CODE_SINGLE_WORD_RE = re.compile(r"^[A-Za-z]+[!?.~]*$")
+_CODE_WORD_TOKEN_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
+_CONCAT_PLACEHOLDER_RE = re.compile(r"\{\d+\}")
+_CONCAT_TECH_PLACEHOLDER_RE = re.compile(r"[/\\]\{\d+\}|\{\d+\}[/\\]|\{\d+\}\.\[|\.\{\d+\}")
+_TYPING_XML_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
+_TYPING_PAUSE_TOKEN_RE = re.compile(r"#[0-9](?![0-9A-Fa-f]{5})")
+_TYPING_BACKSPACE_RUN_RE = re.compile(r"(?<=[A-Za-z0-9.,!?;:])<{2,}")
 _ASSET_LEVEL_RE = re.compile(r"^level(\d+)$")
 _ASSET_SHARED_RE = re.compile(r"^sharedassets(\d+)\.assets$")
 
@@ -1071,6 +1492,84 @@ def parse_addressables_catalog(engine: EngineInfo) -> AddressablesCatalogInfo:
     return info
 
 
+def resolve_typing_script_text(text: str) -> Optional[str]:
+    """فك أوامر محاكاة الكتابة السطرية (`<` للحذف الخلفي و`#رقم` للتوقف و`~` للإرسال) عند التأكد من نمطها."""
+    if not text or "\n" in text or "\r" in text:
+        return None
+    if "<" not in text and "#" not in text:
+        return None
+    if _TYPING_XML_TAG_RE.search(text):
+        return None
+
+    has_trailing_tilde = text.endswith("~") and not text.startswith("~") and len(text) >= 3
+    pause_hits = len(_TYPING_PAUSE_TOKEN_RE.findall(text))
+    has_pauses = pause_hits >= 2 or (pause_hits >= 1 and (has_trailing_tilde or "<<" in text))
+
+    has_backspace = False
+    if has_trailing_tilde or pause_hits >= 2:
+        for idx, ch in enumerate(text):
+            if ch != "<":
+                continue
+            if idx + 1 < len(text) and text[idx + 1] == "3" and (idx == 0 or text[idx - 1].isspace()):
+                continue
+            if idx > 0 and text[idx - 1].isspace() and idx + 1 < len(text) and text[idx + 1].isspace():
+                continue
+            has_backspace = True
+            break
+    else:
+        if ">>" not in text and _TYPING_BACKSPACE_RUN_RE.search(text):
+            has_backspace = True
+
+    if not has_backspace and not has_pauses:
+        return None
+
+    src = text[:-1] if has_trailing_tilde else text
+    out: List[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if has_pauses and ch == "#" and i + 1 < n and src[i + 1].isdigit():
+            # تجاهل أكواد الألوان السداسية مثل #123456
+            if not (i + 6 < n and all(c in "0123456789abcdefABCDEF" for c in src[i + 1 : i + 7])):
+                i += 2
+                continue
+        if has_backspace and ch == "<":
+            if i + 1 < n and src[i + 1] == "3" and (i == 0 or src[i - 1].isspace()):
+                out.append(ch)
+                i += 1
+                continue
+            if out:
+                # لا تحذف داخل رمز متغير {0} في القوالب المركبة
+                if out[-1] == "}" and re.search(r"\{\d+\}$", "".join(out[-6:])):
+                    return None
+                out.pop()
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+
+    resolved = "".join(out)
+    if not resolved.strip() or resolved == text:
+        return None
+    return resolved
+
+
+def _has_two_clean_words(text: str) -> bool:
+    """التحقق من احتواء النص على كلمتين واضحتين على الأقل (مع دعم المختصرات مثل I'm وi/a)."""
+    word_tokens = _CODE_WORD_TOKEN_RE.findall(text)
+    long_words = [w for w in word_tokens if len(w.replace("'", "")) >= 2]
+    if len(long_words) >= 2:
+        return True
+    return (
+        len(word_tokens) >= 2
+        and len(long_words) >= 1
+        and len(long_words[0].replace("'", "")) >= 3
+        and word_tokens[0].lower() in ("i", "a")
+        and not any(ch in text for ch in "=_()[]{}/\\;:$<>|")
+    )
+
+
 def _is_clean_code_ui_string(text: str) -> bool:
     if not isinstance(text, str):
         return False
@@ -1113,19 +1612,37 @@ def _is_clean_code_ui_string(text: str) -> bool:
     bare_low = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", low)
     if low in UI_VOCABULARY or bare_low in UI_VOCABULARY:
         return True
+    if _CODE_SINGLE_WORD_RE.match(stripped) and bare_low in _CODE_SHORT_DIALOGUE_WORDS:
+        return True
     if " " not in stripped:
         return False
-    words = re.findall(r"[A-Za-z]{2,}", stripped)
-    if len(words) < 2:
+    if not _has_two_clean_words(stripped):
         return False
     return any(c.islower() for c in stripped) or any(w in low for w in UI_VOCABULARY)
+
+
+def _is_clean_concat_template(template: str) -> bool:
+    """التحقق من أن قالب String.Concat يمثل جملة واجهة/حوار نظيفة صالحة للترجمة."""
+    if not isinstance(template, str) or "\n" in template or "\r" in template:
+        return False
+    if not _CONCAT_PLACEHOLDER_RE.search(template) or "}{" in template:
+        return False
+    if _CONCAT_TECH_PLACEHOLDER_RE.search(template):
+        return False
+    if any(noise in template.lower() for noise in _CODE_NOISE_SUBSTRINGS):
+        return False
+    lit_only = _CONCAT_PLACEHOLDER_RE.sub(" ", template).strip()
+    if not _is_clean_code_ui_string(lit_only):
+        return False
+    return _has_two_clean_words(lit_only)
 
 
 def extract_code_ui_strings_from_file(file_path: str) -> List[str]:
     """استخراج السلاسل النصية البشرية الواضحة من Assembly-CSharp.dll أو global-metadata.dat."""
     if not file_path or not os.path.isfile(file_path):
         return []
-    if file_path.lower().endswith(".dll"):
+    is_dll = file_path.lower().endswith(".dll")
+    if is_dll:
         raw_strings = _extract_dotnet_us_strings(file_path)
     else:
         raw_strings = extract_il2cpp_metadata_strings(file_path)
@@ -1133,9 +1650,20 @@ def extract_code_ui_strings_from_file(file_path: str) -> List[str]:
     clean: List[str] = []
     seen: Set[str] = set()
     for s in raw_strings:
-        if _is_clean_code_ui_string(s) and s not in seen:
-            seen.add(s)
-            clean.append(s)
+        resolved = resolve_typing_script_text(s)
+        cand = resolved if resolved is not None else s
+        if _is_clean_code_ui_string(cand) and cand not in seen:
+            seen.add(cand)
+            clean.append(cand)
+
+    if is_dll:
+        for tpl in _extract_dotnet_concat_templates(file_path):
+            resolved_tpl = resolve_typing_script_text(tpl)
+            cand_tpl = resolved_tpl if resolved_tpl is not None else tpl
+            if _is_clean_concat_template(cand_tpl) and cand_tpl not in seen:
+                seen.add(cand_tpl)
+                clean.append(cand_tpl)
+
     return clean
 
 
@@ -1192,11 +1720,12 @@ def score_assets_file(
 
     has_ugui_text = any(blk.block_kind == "UGUI:Text" for blk in blocks)
     has_tmp_text = any(blk.block_kind == "TMP:Text" for blk in blocks)
+    has_ngui_label = any(blk.block_kind == "NGUI:UILabel" for blk in blocks)
     has_textmesh = any(
         blk.block_kind == "SceneText:binary" and "_textmesh" in blk.block_name.lower()
         for blk in blocks
     )
-    has_verified_ui = has_ugui_text or has_tmp_text or has_textmesh
+    has_verified_ui = has_ugui_text or has_tmp_text or has_ngui_label or has_textmesh
 
     eval_entries: List[Tuple[str, str]] = [
         (flat_key, val) for blk in blocks for _, flat_key, val in blk.entries
@@ -1257,6 +1786,9 @@ def score_assets_file(
     elif has_tmp_text:
         score += 35
         reasons.append("+35 اكتشاف نصوص واجهة Unity TextMeshPro (TMP_Text)")
+    elif has_ngui_label:
+        score += 35
+        reasons.append("+35 اكتشاف نصوص واجهة Unity NGUI (UILabel)")
     elif has_textmesh:
         score += 35
         reasons.append("+35 اكتشاف نصوص واجهة Unity TextMesh موثّقة")
@@ -1417,6 +1949,23 @@ def _collect_assets_paths(
     return found
 
 
+_STRUCTURED_ASSET_BLOCK_MARKERS = (
+    "TextAsset:",
+    "I2Languages:",
+    "UnityLocalization:",
+    "StringTable:",
+    "MonoBehaviour:dialogue",
+)
+
+
+def candidate_has_structured_asset_table(cand: CandidateFile) -> bool:
+    """التحقق من احتواء مرشح الأصول على جدول نصوص أو حوارات مهيكل وليس مجرد نصوص واجهة مشهدية."""
+    return any(
+        any(marker in reason for marker in _STRUCTURED_ASSET_BLOCK_MARKERS)
+        for reason in cand.reasons
+    )
+
+
 class UnityLanguageScanner:
     """الماسح الذكي رباعي الطبقات لاكتشاف ملفات اللغة في ألعاب Unity بدون موديل."""
 
@@ -1486,13 +2035,32 @@ class UnityLanguageScanner:
                     if cand is not None and cand.score > 0:
                         candidates.append(cand)
 
-        if deep_scan and (
-            not any(c.score >= 45 and c.translatable_entries >= 5 for c in candidates)
-            and sum(c.translatable_entries for c in candidates if c.score >= 45) < 3
-        ):
-            code_cand = score_code_strings_candidate(engine)
-            if code_cand is not None and code_cand.score > 0:
-                candidates.append(code_cand)
+        if deep_scan:
+            has_external_loc = any(
+                c.format_name not in ("unity_assets", "unity_code")
+                and c.score >= 45
+                and c.translatable_entries >= 5
+                for c in candidates
+            )
+            non_sibling_strong_entries = sum(
+                c.translatable_entries
+                for c in candidates
+                if c.score >= 45 and not is_sibling_lang_asset(c.relative_path)
+            )
+            has_large_structured_asset = any(
+                c.format_name == "unity_assets"
+                and c.score >= 45
+                and c.translatable_entries >= 25
+                and not is_sibling_lang_asset(c.relative_path)
+                and candidate_has_structured_asset_table(c)
+                for c in candidates
+            )
+            if not has_external_loc and (
+                non_sibling_strong_entries < 25 or not has_large_structured_asset
+            ):
+                code_cand = score_code_strings_candidate(engine)
+                if code_cand is not None and code_cand.score > 0:
+                    candidates.append(code_cand)
 
         candidates.sort(
             key=lambda c: (

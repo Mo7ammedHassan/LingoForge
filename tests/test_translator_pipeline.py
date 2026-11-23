@@ -8524,5 +8524,1334 @@ class GodotThemeTscnPropsLegacyPckAndPoTemplateTests(unittest.TestCase):
             self.assertIn('msgid "Play Game"', ar_txt)
 
 
+class UnityTextCoreNguiAndGuiCopyTests(unittest.TestCase):
+    def test_collect_managed_references_includes_split_textcore_dlls(self) -> None:
+        from engines.unity.injector import collect_managed_references
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in (
+                "mscorlib.dll",
+                "UnityEngine.CoreModule.dll",
+                "UnityEngine.TextCoreFontEngineModule.dll",
+                "UnityEngine.TextCoreTextEngineModule.dll",
+                "Unity.TextMeshPro.dll",
+            ):
+                with open(os.path.join(tmp, name), "wb") as f:
+                    f.write(b"MZ")
+            refs = {os.path.basename(p) for p in collect_managed_references(tmp)}
+            self.assertIn("UnityEngine.TextCoreFontEngineModule.dll", refs)
+            self.assertIn("UnityEngine.TextCoreTextEngineModule.dll", refs)
+
+    def test_ngui_noise_filtered_and_unity_code_merged_with_small_assets(self) -> None:
+        from engines.unity.adapter import UnityAdapter
+        from engines.unity.scanner import _is_clean_code_ui_string
+
+        self.assertFalse(_is_clean_code_ui_string("[NGUI] Mesh"))
+        self.assertFalse(_is_clean_code_ui_string("NGUI State: "))
+        self.assertFalse(_is_clean_code_ui_string("Localization key '"))
+        self.assertTrue(_is_clean_code_ui_string("hey! glad youre online"))
+
+        adapter = UnityAdapter()
+        c_assets = CandidateFile(
+            path="/game/Game_Data/resources.assets",
+            relative_path="Game_Data/resources.assets",
+            format_name="unity_assets",
+            score=55,
+            translatable_entries=7,
+        )
+        c_code = CandidateFile(
+            path="/game/Game_Data/Managed/Assembly-CSharp.dll",
+            relative_path="Game_Data/Managed/Assembly-CSharp.dll",
+            format_name="unity_code",
+            score=75,
+            translatable_entries=500,
+        )
+        selected = adapter.select_language_files(
+            EngineInfo(engine_name="Unity", supported=True, game_dir="/game"), [c_assets, c_code]
+        )
+        self.assertEqual([c.format_name for c in selected], ["unity_assets", "unity_code"])
+
+    def test_injector_cs_has_ngui_uilabel_support(self) -> None:
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cs_path = os.path.join(root_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+        with open(cs_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn("ApplyNguiLabelOverrides", src)
+        self.assertIn("GetNguiLabelType", src)
+
+    def test_gui_copy_log_copies_text_or_reports_empty(self) -> None:
+        from ui.gui import TranslatorGUI
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            gui = TranslatorGUI(root)
+            gui.copy_log()
+            self.assertIn("فارغ", gui.progress_text_var.get())
+            gui.append_log("line one")
+            gui.append_log("line two")
+            gui.copy_log()
+            self.assertEqual(root.clipboard_get(), "line one\nline two")
+            self.assertIn("نسخ", gui.progress_text_var.get())
+        finally:
+            root.destroy()
+
+
+class UniversalInkNguiAndRuntimeTests(unittest.TestCase):
+    def test_ink_compiled_json_extraction_universal_rules(self) -> None:
+        from engines.unity.assets_extractor import (
+            _is_ink_compiled_json,
+            build_unity_serialized_file_blob,
+            build_unity_text_asset_blob,
+            extract_assets_localization_blocks,
+            extract_ink_json_entries,
+        )
+
+        ink_payload = {
+            "inkVersion": 20,
+            "root": [
+                [
+                    "^>>>>FadeToTempBG(DiningCar, white)",
+                    "\n",
+                    "^Knuckles:: Nope. I have nothing to tell you.",
+                    "\n",
+                    "^Tip: Press E to interact.",
+                    "\n",
+                    "^Tails:: ",
+                    "ev",
+                    {"VAR?": "PLAYER_NAME"},
+                    "out",
+                    "/ev",
+                    "^! I'm over here. ",
+                    {"#": "face:left"},
+                    "\n",
+                    "ev",
+                    {"VAR?": "SELECTED_ITEM"},
+                    "str",
+                    "^hammer",
+                    "/str",
+                    "==",
+                    "/ev",
+                    "\n",
+                    "ev",
+                    "str",
+                    "^Can I get a poem about space?",
+                    "/str",
+                    "/ev",
+                    {"*": ".^.c-0", "flg": 4},
+                    "ev",
+                    "str",
+                    "^Is this it? >>>>InventoryChoice",
+                    "/str",
+                    "/ev",
+                    {"*": ".^.c-1", "flg": 4},
+                    "^exit:allinstant",
+                    "\n",
+                    "ev",
+                    {"VAR?": "score"},
+                    "out",
+                    "/ev",
+                    "\n",
+                    {"->": "next_knot"},
+                    ["done", {"#f": 5, "#n": "g-0"}],
+                ],
+                "done",
+                {"listDefs": {"items": {"hammer": 1}}},
+            ],
+        }
+        self.assertTrue(_is_ink_compiled_json(ink_payload))
+        self.assertFalse(_is_ink_compiled_json({"menu": {"play": "Play"}}))
+
+        entries = extract_ink_json_entries(ink_payload)
+        vals = [v for _, _, v in entries]
+        self.assertIn("Nope. I have nothing to tell you.", vals)
+        self.assertIn("Tip: Press E to interact.", vals)
+        self.assertIn("{PLAYER_NAME}! I'm over here.", vals)
+        self.assertIn("Can I get a poem about space?", vals)
+        self.assertIn("Is this it?", vals)
+        self.assertFalse(any(v.startswith("^") for v in vals))
+        self.assertFalse(any(">>>>" in v for v in vals))
+        self.assertNotIn("hammer", vals)
+        self.assertNotIn("exit:allinstant", vals)
+        self.assertNotIn("{score}", vals)
+        self.assertNotIn("done", vals)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_path = os.path.join(tmp, "sharedassets0.assets")
+            sf_blob = build_unity_serialized_file_blob(
+                [(10, 49, build_unity_text_asset_blob("story", json.dumps(ink_payload)))]
+            )
+            with open(sf_path, "wb") as f:
+                f.write(sf_blob)
+            blocks = extract_assets_localization_blocks(sf_path)
+            self.assertEqual(len(blocks), 1)
+            self.assertEqual(blocks[0].block_kind, "TextAsset:json")
+            b_vals = [v for _, _, v in blocks[0].entries]
+            self.assertIn("{PLAYER_NAME}! I'm over here.", b_vals)
+            self.assertNotIn("hammer", b_vals)
+
+    def test_ngui_sdk_demo_csv_filtered(self) -> None:
+        from engines.unity.assets_extractor import parse_text_payload_entries
+
+        demo_csv = (
+            'KEY,English,French\r\n'
+            'Flag,Flag-US,Flag-FR\r\n'
+            'Info,Localization example,Exemple\r\n'
+            'Paragraph,"This example shows how to ""implement"" localization using NGUI. '
+            'In order to localize a widget, attach UILocalize.",Français\r\n'
+        )
+        self.assertIsNone(parse_text_payload_entries("Localization", demo_csv))
+
+    def test_ngui_uilabel_extraction_scoring_and_merge_behavior(self) -> None:
+        from engines.unity.adapter import UnityAdapter
+        from engines.unity.assets_extractor import (
+            build_unity_monoscript_blob,
+            build_unity_ngui_label_blob,
+            build_unity_serialized_file_blob,
+            extract_assets_localization_blocks,
+        )
+        from engines.unity.scanner import _is_clean_code_ui_string, score_assets_file
+
+        self.assertTrue(_is_clean_code_ui_string("You need a key in order to work this machine"))
+        self.assertFalse(_is_clean_code_ui_string(" on a parent object in order to work"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_path = os.path.join(tmp, "level2")
+            objs = [
+                (1, 115, build_unity_monoscript_blob("UILabel", "", "Assembly-CSharp")),
+                (2, 114, build_unity_ngui_label_blob("Sign In", sf_version=17, script_path_id=1)),
+                (3, 114, build_unity_ngui_label_blob("Screenname", sf_version=17, script_path_id=1)),
+                (4, 114, build_unity_ngui_label_blob("06:38 PM", sf_version=17, script_path_id=1)),
+                (5, 114, build_unity_ngui_label_blob("[000000]Are you sure?[-]", sf_version=17, script_path_id=1)),
+            ]
+            with open(sf_path, "wb") as f:
+                f.write(build_unity_serialized_file_blob(objs, unity_version="2017.4.40f1", version=17))
+            blocks = extract_assets_localization_blocks(sf_path)
+            self.assertEqual(len(blocks), 1)
+            self.assertEqual(blocks[0].block_kind, "NGUI:UILabel")
+            vals = [v for _, _, v in blocks[0].entries]
+            self.assertEqual(vals, ["Sign In", "Screenname", "[000000]Are you sure?[-]"])
+
+            cand = score_assets_file(sf_path, tmp, [])
+            self.assertIsNotNone(cand)
+            self.assertGreaterEqual(cand.score, 60)
+
+            adapter = UnityAdapter()
+            c_code_large = CandidateFile(
+                path=os.path.join(tmp, "Assembly-CSharp.dll"),
+                relative_path="Assembly-CSharp.dll",
+                format_name="unity_code",
+                score=75,
+                translatable_entries=300,
+            )
+            sel = adapter.select_language_files(
+                EngineInfo(engine_name="Unity", supported=True, game_dir=tmp), [cand, c_code_large]
+            )
+            self.assertEqual([c.format_name for c in sel], ["unity_assets", "unity_code"])
+
+    def test_ngui_color_tags_protected_and_shaped(self) -> None:
+        from arabic.protector import mask_line, unmask_line
+        from arabic.shaper import process_text
+
+        src = "[000000]Are you sure?[-][616058]\nAll progress lost[-]"
+        m = mask_line(src.splitlines()[0])
+        self.assertEqual(m.placeholders, ["[000000]", "[-]", "[616058]"])
+        restored, repairs = unmask_line(
+            "[[[0]]]هل أنت متأكد؟[[[1]]][[[2]]]", m.placeholders, m.lead_ws, m.trail_ws
+        )
+        self.assertEqual(repairs, 0)
+        self.assertEqual(restored, "[000000]هل أنت متأكد؟[-][616058]")
+
+        shaped = process_text("[000000]مرحبا[-]")
+        self.assertTrue(shaped.startswith("[000000]"))
+        self.assertTrue(shaped.endswith("[-]"))
+        self.assertNotIn("000000", shaped[8:-3])
+
+    def test_compile_injector_guards_use_tmp_without_textcore(self) -> None:
+        from engines.unity.injector import UnityInjector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = os.path.join(tmp, "Game_Data", "Managed")
+            os.makedirs(managed, exist_ok=True)
+            for name in ("mscorlib.dll", "UnityEngine.CoreModule.dll", "Unity.TextMeshPro.dll"):
+                with open(os.path.join(managed, name), "wb") as f:
+                    f.write(b"MZ_NO_TEXTCORE")
+
+            eng = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=tmp,
+                managed_dir=managed,
+                has_tmp=True,
+            )
+            captured = {}
+
+            def fake_run(csc, refs, defines, out_dll):
+                captured["defines"] = list(defines)
+                return True, ""
+
+            inj = UnityInjector()
+            with patch.object(inj, "_run_csc_compile", side_effect=fake_run), patch(
+                "engines.unity.injector.find_csc_compiler", return_value="csc.exe"
+            ):
+                ok, _ = inj.compile_injector(eng, os.path.join(tmp, "out.dll"))
+            self.assertTrue(ok)
+            self.assertNotIn("USE_TMP", captured["defines"])
+
+    def test_injector_cs_has_synchronous_text_setter_detours(self) -> None:
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cs_path = os.path.join(root_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+        with open(cs_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        for sym in (
+            "ManagedMethodDetour",
+            "MonoTextSetterInterceptor",
+            "Hook_TmpSetText",
+            "Hook_TmpSetTextBool",
+            "Hook_UguiSetText",
+            "Hook_NguiSetText",
+        ):
+            self.assertIn(sym, src)
+
+    def test_add_source_mapping_indexes_tilde_alias(self) -> None:
+        from formats.assets_override_handler import _add_source_mapping
+
+        by_source = {}
+        _add_source_mapping(by_source, "nothing much, what are you up to?~", "~ﺲﻛ")
+        self.assertEqual(by_source["nothing much, what are you up to?~"], "~ﺲﻛ")
+        self.assertEqual(by_source["nothing much, what are you up to?"], "ﺲﻛ")
+
+        # لا يطغى على المفتاح الدقيق الموجود مسبقاً
+        by_source2 = {"emily! hey": "ﺔﺼﺼﺨﻣ"}
+        _add_source_mapping(by_source2, "emily! hey~", "~ىﺮﺧﺃ")
+        self.assertEqual(by_source2["emily! hey"], "ﺔﺼﺼﺨﻣ")
+
+    def test_live_csharp_composite_runtime_translation(self) -> None:
+        from engines.unity.injector import find_csc_compiler
+
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe unavailable")
+
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        inj_cs = os.path.join(root_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+
+        harness_cs = r"""
+using System;
+using System.IO;
+using ArabicTranslatorRuntime;
+
+public static class TestMain
+{
+    private static void AssertTrue(bool cond, string msg)
+    {
+        if (!cond) throw new Exception("ASSERT FAILED: " + msg);
+    }
+
+    public static void Main(string[] args)
+    {
+        string tmpDir = args[0];
+        OverrideTranslationStore store = new OverrideTranslationStore();
+        store.EnsureLoaded(new string[] { tmpDir }, null);
+        AssertTrue(store.HasOverrides, "HasOverrides");
+
+        string outVal;
+
+        // 1. Multi-segment NGUI rich-text
+        AssertTrue(store.TryTranslateRuntimeText("[0000F2]emerly35:[-] [000000]so, whats up?[-]", out outVal), "ngui-multi");
+        AssertTrue(outVal == "[0000F2]emerly35:[-] [000000]\uFEDF\uFEE3\uFEAE[-]", "ngui-multi-val=" + outVal);
+
+        // 2. Multi-segment TMP rich-text
+        AssertTrue(store.TryTranslateRuntimeText("<color=blue>Hero:</color> <color=white>Hello world!</color>", out outVal), "tmp-multi");
+        AssertTrue(outVal == "<color=blue>Hero:</color> <color=white>\uFEE3\uFEAE\uFEA3\uFE92\uFE8E</color>", "tmp-multi-val=" + outVal);
+
+        // 3. Numbered choices
+        AssertTrue(store.TryTranslateRuntimeText("1. i dont know", out outVal), "num-dot");
+        AssertTrue(outVal == "1. \uFEDF\uFE8E \uFE83\uFECB\uFEAE\uFED1", "num-dot-val=" + outVal);
+        AssertTrue(store.TryTranslateRuntimeText("2) yeah, totally", out outVal), "num-paren");
+        AssertTrue(outVal == "2) \uFEE7\uFECC\uFEE2", "num-paren-val=" + outVal);
+
+        // 4. Trailing ~ alias + blinking cursor |
+        AssertTrue(store.TryTranslateRuntimeText("nothing much, what are you up to?", out outVal), "tilde-alias");
+        AssertTrue(outVal == "\uFEDF\uFE8E \uFEB7\uFEF2\uFE80", "tilde-alias-val=" + outVal);
+        AssertTrue(store.TryTranslateRuntimeText("emily! hey|", out outVal), "cursor-tilde");
+        AssertTrue(outVal == "\uFE83\uFEEB\uFEFC|", "cursor-tilde-val=" + outVal);
+
+        // 5. Actor + suffix
+        AssertTrue(store.TryTranslateRuntimeText("emerly35 is typing...", out outVal), "actor-suffix");
+        AssertTrue(outVal == "emerly35 \uFEF3\uFEDB\uFE98\uFE90", "actor-suffix-val=" + outVal);
+
+        // 6. Mixed multi-line chat log (line 1 already Arabic, line 2 newly appended English)
+        string mixed = "[0000F2]emerly35:[-] [000000]\uFEDF\uFEE3\uFEAE[-]\n[0000F2]emerly35:[-] [000000]so, whats up?[-]";
+        AssertTrue(store.TryTranslateRuntimeText(mixed, out outVal), "mixed-multiline");
+        AssertTrue(outVal == "[0000F2]emerly35:[-] [000000]\uFEDF\uFEE3\uFEAE[-]\n[0000F2]emerly35:[-] [000000]\uFEDF\uFEE3\uFEAE[-]", "mixed-val=" + outVal);
+        // Once all lines are Arabic, second pass must return false (no redundant churn)
+        string out2;
+        AssertTrue(!store.TryTranslateRuntimeText(outVal, out out2), "mixed-idempotent");
+
+        // 7. Defensive typing-script alias resolution (< and #digit) + non-overwrite of explicit clean key
+        AssertTrue(store.TryTranslateRuntimeText("haha, yeah im so excited for college, did you pick a school yet?", out outVal), "typing-alias-backspace");
+        AssertTrue(outVal == "\uFEA4\uFEE4\uFE97", "typing-alias-backspace-val=" + outVal);
+        AssertTrue(store.TryTranslateRuntimeText("Hey, how are you feeling today?", out outVal), "typing-alias-pause");
+        AssertTrue(outVal == "\uFEE3\uFEAE\uFEA3\uFE92\uFE8E", "typing-alias-pause-val=" + outVal);
+        AssertTrue(store.TryTranslateRuntimeText("oh, theyre shit, i hate that kind of music", out outVal), "typing-alias-no-overwrite");
+        AssertTrue(outVal == "\uFEF3\uFEDF\uFE8E \uFE8D\uFEDF\uFE9F\uFEE3\uFEF2\uFEDF", "typing-alias-no-overwrite-val=" + outVal);
+
+        // 8. Short explicit leading-space suffix (e.g. "emerly35 chat")
+        AssertTrue(store.TryTranslateRuntimeText("emerly35 chat", out outVal), "short-leading-space-suffix");
+        AssertTrue(outVal == "emerly35 \uFEA9\uFEAE\uFEA9\uFEB7\uFE94", "short-suffix-val=" + outVal);
+
+        // 9. ParameterizedOverrideTemplate with proper names and translated captured values (RTL spacing)
+        AssertTrue(store.TryTranslateRuntimeText("wow Mohammed, sounds like things are going really well.", out outVal), "param-name");
+        AssertTrue(outVal == "\uFEED\uFE8D\uFEED Mohammed!", "param-name-val=" + outVal);
+        AssertTrue(store.TryTranslateRuntimeText("so how are you liking engineering school?", out outVal), "param-trans-cap");
+        AssertTrue(outVal == "\uFEDF\uFEE3\uFEAE \uFE94\uFEEB\uFEAA\uFEE7\uFEB3\uFE94", "param-trans-cap-val=" + outVal);
+        AssertTrue(store.TryTranslateRuntimeText("not great. she found out that I lied.", out outVal), "param-trans-cap-trailws");
+        AssertTrue(outVal == "\uFEDF\uFED8\uFEAA  .\uFEDF\uFEF2\uFEB3", "param-trans-cap-trailws-val=" + outVal);
+
+        Console.WriteLine("ALL_CSHARP_COMPOSITE_CHECKS_PASSED");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            override_json = {
+                "version": 1,
+                "by_key": {},
+                "by_source": {
+                    "so, whats up?": "\uFEDF\uFEE3\uFEAE",
+                    "Hello world!": "\uFEE3\uFEAE\uFEA3\uFE92\uFE8E",
+                    "i dont know": "\uFEDF\uFE8E \uFE83\uFECB\uFEAE\uFED1",
+                    "yeah, totally": "\uFEE7\uFECC\uFEE2",
+                    "nothing much, what are you up to?~": "~\uFEDF\uFE8E \uFEB7\uFEF2\uFE80",
+                    "emily! hey~": "~\uFE83\uFEEB\uFEFC",
+                    " is typing...": "\uFEF3\uFEDB\uFE98\uFE90 ",
+                    "haha, yeah im so excited for collr<ege, did you pick a school yet?~": "~\uFEA4\uFEE4\uFE97",
+                    "#8#6Hey#6, #4how are you#1 feeling#1 today?#8": "\uFEE3\uFEAE\uFEA3\uFE92\uFE8E",
+                    "oh, theyre shit, i hs<ate that kind of music~": "\uFEE3\uFEAA\uFEEB\uFE92",
+                    "oh, theyre shit, i hate that kind of music": "\uFEF3\uFEDF\uFE8E \uFE8D\uFEDF\uFE9F\uFEE3\uFEF2\uFEDF",
+                    " chat": "\uFEA9\uFEAE\uFEA9\uFEB7\uFE94 ",
+                    "wow {0}, sounds like things are going really well.": "\uFEED\uFE8D\uFEED {0}!",
+                    "so how are you liking {0}?": "\uFEDF\uFEE3\uFEAE {0}",
+                    "engineering school": "\uFE94\uFEEB\uFEAA\uFEE7\uFEB3\uFE94",
+                    "{0}she found out that I lied.": "\uFEDF\uFED8\uFEAA {0}",
+                    "not great.": ".\uFEDF\uFEF2\uFEB3",
+                },
+            }
+            with open(os.path.join(tmp, "ArabicOverride.json"), "w", encoding="utf-8") as f:
+                json.dump(override_json, f, ensure_ascii=False)
+            driver_cs = os.path.join(tmp, "TestMain.cs")
+            with open(driver_cs, "w", encoding="utf-8") as f:
+                f.write(harness_cs)
+            exe_path = os.path.join(tmp, "CompositeTest.exe")
+            p_comp = subprocess.run(
+                [
+                    csc,
+                    "/nologo",
+                    "/target:exe",
+                    "/main:TestMain",
+                    "/define:IL2CPP_BACKEND",
+                    f"/out:{exe_path}",
+                    inj_cs,
+                    driver_cs,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_comp.returncode, 0, p_comp.stdout + p_comp.stderr)
+            p_run = subprocess.run([exe_path, tmp], capture_output=True, text=True)
+            self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
+            self.assertIn("ALL_CSHARP_COMPOSITE_CHECKS_PASSED", p_run.stdout)
+
+    def test_scriptable_object_single_word_title_with_description_extracted(self) -> None:
+        from engines.unity.assets_extractor import (
+            _extract_monobehaviour_dialogue_strings,
+            _pack_aligned_string,
+        )
+
+        payload = (
+            _pack_aligned_string("Menu")
+            + _pack_aligned_string("The Mirage Express dining menu features tasty dishes.")
+        )
+        # ScriptableObject بمدخلين (عنوان مفرد + جملة وصفية من 4+ كلمات) يُستخرج
+        extracted_so = _extract_monobehaviour_dialogue_strings(
+            payload, 0, is_scriptable_object=True
+        )
+        self.assertEqual(
+            extracted_so,
+            ["Menu", "The Mirage Express dining menu features tasty dishes."],
+        )
+
+        # MonoBehaviour عادي (غير SO) لا يلتقطه كجدول ScriptableObject
+        self.assertEqual(
+            _extract_monobehaviour_dialogue_strings(payload, 0, is_scriptable_object=False),
+            [],
+        )
+
+        # ضوضاء قصيرة بدون جملة 4+ كلمات لا تُلتقط حتى مع SO
+        short_noise = _pack_aligned_string("Menu") + _pack_aligned_string("Open now")
+        self.assertEqual(
+            _extract_monobehaviour_dialogue_strings(short_noise, 0, is_scriptable_object=True),
+            [],
+        )
+
+    def test_addressables_catalog_promotes_ui_prefab_bundle_and_skips_sprite_atlas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unity_dir = os.path.join(tmp, "UiBundleGame")
+            data_dir = os.path.join(unity_dir, "MyGame_Data")
+            managed = os.path.join(data_dir, "Managed")
+            aa_dir = os.path.join(data_dir, "StreamingAssets", "aa")
+            os.makedirs(managed)
+            os.makedirs(aa_dir)
+            with open(os.path.join(unity_dir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ")
+
+            cat_dict = _build_addressables_catalog_json(
+                internal_ids=[
+                    "{Runtime}/StandaloneWindows64/defaultgroup_assets_all_1234.bundle",
+                    "{Runtime}/StandaloneWindows64/portraits_atlas_5678.bundle",
+                    "Assets/UI/NameInput.prefab",
+                    "Assets/Art/Portraits.spriteatlasv2",
+                ],
+                resource_types=[
+                    "UnityEngine.ResourceManagement.ResourceProviders.IAssetBundleResource",
+                    "TMPro.TMP_InputField+SubmitEvent",
+                    "UnityEngine.UI.Button+ButtonClickedEvent",
+                    "UnityEngine.U2D.SpriteAtlas",
+                ],
+                entries_spec=[
+                    (0, 0, -1, 0, 0, 0, 0),
+                    (1, 0, -1, 0, 0, 1, 0),
+                    (2, 1, 0, 1, 0, 2, 1),
+                    (2, 1, 0, 2, 0, 2, 2),
+                    (3, 1, 1, 3, 0, 3, 3),
+                ],
+                buckets_spec=[
+                    (0, [0]),
+                    (4, [1]),
+                ],
+            )
+            with open(os.path.join(aa_dir, "catalog.json"), "w", encoding="utf-8") as f:
+                json.dump(cat_dict, f)
+
+            eng = UnityDetector().detect(unity_dir)
+            cat_info = parse_addressables_catalog(eng)
+            self.assertIn("defaultgroup_assets_all_1234.bundle", cat_info.priority_bundles)
+            self.assertIn("portraits_atlas_5678.bundle", cat_info.skip_bundles)
+
+    def test_resolve_typing_script_text_and_short_dialogue_extraction(self) -> None:
+        from engines.unity.scanner import (
+            _is_clean_code_ui_string,
+            resolve_typing_script_text,
+        )
+
+        self.assertEqual(
+            resolve_typing_script_text(
+                "haha, yeah im so excited for collr<ege, did you pick a school yet?~"
+            ),
+            "haha, yeah im so excited for college, did you pick a school yet?",
+        )
+        self.assertEqual(
+            resolve_typing_script_text("oh, theyre shit, i hs<ate that kind of music~"),
+            "oh, theyre shit, i hate that kind of music",
+        )
+        self.assertEqual(
+            resolve_typing_script_text(
+                "can we talk about things<<<<<<<<<<<<<<<<<<<<<<<<do anything fun recently?~"
+            ),
+            "do anything fun recently?",
+        )
+        self.assertEqual(
+            resolve_typing_script_text(
+                "#8#6Hello#6<<<#1y, #4what's up?#6<<<<<<<<<<#4how are you#1 feeling#1 today?#8"
+            ),
+            "Hey, how are you feeling today?",
+        )
+        self.assertEqual(
+            resolve_typing_script_text("just in one of my clazses<<<<sses. she's"),
+            "just in one of my classes. she's",
+        )
+        self.assertEqual(
+            resolve_typing_script_text(
+                "it's {0} loss, you're amazing <<<<<<<<an amazing person.~"
+            ),
+            "it's {0} loss, you're an amazing person.",
+        )
+
+        # نصوص لا تمثل أوامر كتابة يجب عدم تعديلها أبداً
+        for preserve in (
+            "Emily is Away <3",
+            "<color=#FF0000>Hi</color>",
+            "You are #1!",
+            "<<< WARNING >>>",
+            "<<<< Execution failed",
+            "a < b",
+            "{0}<<<<bad",
+        ):
+            self.assertIsNone(resolve_typing_script_text(preserve), f"Should ignore: {preserve!r}")
+
+        for accepted in (
+            "I'm good",
+            "I'm sorry.~",
+            "i promise",
+            "a friend",
+            "hey",
+            "hello",
+            "howdy",
+            "hi!",
+            "online",
+            "offline",
+            "bye~",
+            " chat",
+        ):
+            self.assertTrue(_is_clean_code_ui_string(accepted), f"Should accept: {accepted!r}")
+
+        for rejected in (
+            "x y",
+            "a = b",
+            "KeyboardListener",
+            "buddylist_online",
+            "{0} seems to have a null sprite!",
+            "Last Hit: {0}",
+            "{0}no arguments",
+        ):
+            self.assertFalse(_is_clean_code_ui_string(rejected), f"Should reject: {rejected!r}")
+
+    def test_extract_dotnet_concat_templates_from_compiled_dll(self) -> None:
+        from engines.unity.injector import find_csc_compiler
+        from engines.unity.scanner import (
+            _extract_dotnet_concat_templates,
+            _is_clean_concat_template,
+            extract_code_ui_strings_from_file,
+        )
+
+        self.assertTrue(_is_clean_concat_template("wow {0}, sounds like things are going really well."))
+        self.assertTrue(_is_clean_concat_template("me and {0} broke up last week."))
+        self.assertTrue(_is_clean_concat_template("{0}she found out that I lied."))
+        self.assertFalse(_is_clean_concat_template("/{0}{1}"))
+        self.assertFalse(_is_clean_concat_template("{0}.{1}"))
+        self.assertFalse(_is_clean_concat_template("{0} chat"))
+        self.assertFalse(_is_clean_concat_template("{0} seems to have a null sprite!"))
+
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe unavailable")
+
+        cs_src = r"""
+using System;
+public static class SampleDialogue
+{
+    public static string Greet(string name, string school)
+    {
+        string a = "wow " + name + ", sounds like things are going really well.";
+        string b = "do you and " + name + " as<rgue alot?~";
+        string c = "so how are you liking " + school + "?";
+        string noise = "Hidden/" + name + " (TextureClip)";
+        return a + "|" + b + "|" + c + "|" + noise;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = os.path.join(tmp, "SampleDialogue.cs")
+            dll_path = os.path.join(tmp, "SampleDialogue.dll")
+            with open(src_path, "w", encoding="utf-8") as f:
+                f.write(cs_src)
+            comp = subprocess.run(
+                [csc, "/nologo", "/target:library", f"/out:{dll_path}", src_path],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stdout + comp.stderr)
+
+            raw_tpls = _extract_dotnet_concat_templates(dll_path)
+            self.assertIn("wow {0}, sounds like things are going really well.", raw_tpls)
+            self.assertIn("do you and {0} as<rgue alot?~", raw_tpls)
+            self.assertIn("so how are you liking {0}?", raw_tpls)
+
+            extracted = extract_code_ui_strings_from_file(dll_path)
+            self.assertIn("wow {0}, sounds like things are going really well.", extracted)
+            self.assertIn("do you and {0} argue alot?", extracted)
+            self.assertIn("so how are you liking {0}?", extracted)
+            self.assertNotIn("Hidden/{0} (TextureClip)", extracted)
+
+    def test_live_csharp_rtl_line_wrapper_across_ngui_tmp_ugui_and_cache(self) -> None:
+        from engines.unity.injector import find_csc_compiler
+
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe unavailable")
+
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        inj_cs = os.path.join(root_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+
+        harness_cs = r"""
+using System;
+using System.Text;
+using System.Text.RegularExpressions;
+using ArabicTranslatorRuntime;
+
+public static class RtlWrapTestMain
+{
+    private static void AssertTrue(bool cond, string msg)
+    {
+        if (!cond) throw new Exception("ASSERT FAILED: " + msg);
+    }
+
+    private static float MonospaceMeasure(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return 0f;
+        string stripped = Regex.Replace(s, @"\[(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}|-)\]|</?[A-Za-z][^<>]*>", "");
+        return stripped.Length * 10f;
+    }
+
+    public static void Main(string[] args)
+    {
+        // 1. Exact Emily is Away chat message (NGUI speaker + outer color tag)
+        string emilyLine = "[0000F2]emerly35:[-] [000000].\uFEE5\uFEF3\uFEAE\uFEA7\uFEF7\uFE8D \uFEE5\uFEE3 \uFEA9\uFEA3\uFE8D\uFEED \uFEF0\uFEDF\uFE87 \uFE90\uFEEB\uFEAC\uFE83\uFEB3 \uFEDB\uFEDF\uFEAC\uFEDF .\uFEF2\uFE97\uFEB3\uFEAE\uFEA9\uFEE3 \uFEF2\uFEDB \uFEF2\uFEDF\uFEED\uFE92\uFED7 \uFEE2\uFE97\uFEF3 \uFEE2\uFEDF \u060C\uFEE9\uFE8D[-]";
+        string wrappedEmily = RtlLineWrapper.WrapText(emilyLine, 390f, MonospaceMeasure);
+        string[] emilyLines = wrappedEmily.Split('\n');
+        AssertTrue(emilyLines.Length >= 2, "emily-multiline=" + wrappedEmily);
+        AssertTrue(emilyLines[0].StartsWith("[0000F2]emerly35:[-] [000000]"), "emily-line0-prefix=" + emilyLines[0]);
+        AssertTrue(emilyLines[0].EndsWith("\u060C\uFEE9\uFE8D[-]"), "emily-line0-begin=" + emilyLines[0]);
+        AssertTrue(emilyLines[1].StartsWith("[000000]"), "emily-line1-open=" + emilyLines[1]);
+        AssertTrue(emilyLines[1].EndsWith("[-]"), "emily-line1-close=" + emilyLines[1]);
+        AssertTrue(emilyLines[1].Contains(".\uFEE5\uFEF3\uFEAE\uFEA7\uFEF7\uFE8D"), "emily-line1-end=" + emilyLines[1]);
+        // Idempotent on second call
+        AssertTrue(RtlLineWrapper.WrapText(wrappedEmily, 390f, MonospaceMeasure) == wrappedEmily, "emily-idempotent");
+
+        // 2. Plain Arabic sentence (beginning of sentence stays on line 0, continuation on line 1)
+        string plainAr = "\uFE8D\uFEDF\uFEB4\uFE8E\uFE93\uFE8E \uFE8D\uFEDF\uFE9F\uFEE3\uFEF2\uFEDF \uFE8D\uFEDF\uFE9B\uFE8E\uFEE7\uFEF2 \uFE8D\uFEDF\uFE83\uFEED\uFEDF";
+        string wrappedPlain = RtlLineWrapper.WrapText(plainAr, 140f, MonospaceMeasure);
+        string[] plainLines = wrappedPlain.Split('\n');
+        AssertTrue(plainLines.Length == 2, "plain-lines=" + wrappedPlain);
+        AssertTrue(plainLines[0] == "\uFE8D\uFEDF\uFE9B\uFE8E\uFEE7\uFEF2 \uFE8D\uFEDF\uFE83\uFEED\uFEDF", "plain-line0=" + plainLines[0]);
+        AssertTrue(plainLines[1] == "\uFE8D\uFEDF\uFEB4\uFE8E\uFE93\uFE8E \uFE8D\uFEDF\uFE9F\uFEE3\uFEF2\uFEDF", "plain-line1=" + plainLines[1]);
+        AssertTrue(RtlLineWrapper.WrapText(wrappedPlain, 140f, MonospaceMeasure) == wrappedPlain, "plain-idempotent");
+
+        // 3. Mixed Arabic + multi-word English phrase ("The Lord of the Rings")
+        string mixed = "\uFEB3\uFEE3\uFE83 The Lord of the Rings \uFE90\uFE8E\uFE97\uFEDB \uFE97\uFE83\uFEAE\uFED7";
+        string wrappedMixed = RtlLineWrapper.WrapText(mixed, 230f, MonospaceMeasure);
+        string[] mixedLines = wrappedMixed.Split('\n');
+        AssertTrue(mixedLines.Length == 2, "mixed-lines=" + wrappedMixed);
+        AssertTrue(mixedLines[0] == "The Lord of \uFE90\uFE8E\uFE97\uFEDB \uFE97\uFE83\uFEAE\uFED7", "mixed-line0=" + mixedLines[0]);
+        AssertTrue(mixedLines[1] == "\uFEB3\uFEE3\uFE83 the Rings", "mixed-line1=" + mixedLines[1]);
+
+        // 4. Multi-word inline rich-text tags (<color=red> and [FF0000]) maintain balanced tags per line
+        string xmlTagged = "\uFEDF\uFEE3\uFEAE <color=red>\uFEE3\uFEAE\uFEA3\uFE92\uFE8E \uFE90\uFEDB\uFEE2</color> \uFE8D\uFEDF\uFEF2\uFEED\uFEE1";
+        string wrappedXml = RtlLineWrapper.WrapText(xmlTagged, 140f, MonospaceMeasure);
+        foreach (string ln in wrappedXml.Split('\n'))
+        {
+            int opens = Regex.Matches(ln, @"<color=red>").Count;
+            int closes = Regex.Matches(ln, @"</color>").Count;
+            AssertTrue(opens == closes, "xml-balanced-line=" + ln);
+        }
+        string nguiTagged = "[FF0000]\uFEDF\uFEE3\uFEAE \uFEE3\uFEAE\uFEA3\uFE92\uFE8E[-] \uFE90\uFEDB\uFEE2";
+        string wrappedNguiTag = RtlLineWrapper.WrapText(nguiTagged, 100f, MonospaceMeasure);
+        foreach (string ln in wrappedNguiTag.Split('\n'))
+        {
+            int opens = Regex.Matches(ln, @"\[FF0000\]").Count;
+            int closes = Regex.Matches(ln, @"\[-\]").Count;
+            AssertTrue(opens == closes, "ngui-balanced-line=" + ln);
+        }
+
+        // 5. Cache behavior: identical width skips re-wrap; resized width re-wraps from Unwrapped
+        string outC1;
+        AssertTrue(RtlLineWrapper.WrapCached(42L, plainAr, 140f, MonospaceMeasure, out outC1), "cache-first");
+        AssertTrue(outC1 == wrappedPlain, "cache-first-val");
+        string outC2;
+        AssertTrue(!RtlLineWrapper.WrapCached(42L, outC1, 140f, MonospaceMeasure, out outC2), "cache-hit-skip");
+        string outResized;
+        AssertTrue(RtlLineWrapper.WrapCached(42L, outC1, 400f, MonospaceMeasure, out outResized), "cache-resize-unwrap");
+        AssertTrue(outResized == plainAr, "cache-resize-restored=" + outResized);
+
+        // 6. Single-line fitting Arabic & pure English stay untouched
+        AssertTrue(RtlLineWrapper.WrapText(plainAr, 500f, MonospaceMeasure) == plainAr, "fit-untouched");
+        string pureEn = "This is a long English sentence that should not be altered.";
+        AssertTrue(RtlLineWrapper.WrapText(pureEn, 100f, MonospaceMeasure) == pureEn, "en-untouched");
+
+        Console.WriteLine("ALL_RTL_WRAPPER_CHECKS_PASSED");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            driver_cs = os.path.join(tmp, "RtlWrapTestMain.cs")
+            with open(driver_cs, "w", encoding="utf-8") as f:
+                f.write(harness_cs)
+            exe_path = os.path.join(tmp, "RtlWrapTest.exe")
+            p_comp = subprocess.run(
+                [
+                    csc,
+                    "/nologo",
+                    "/target:exe",
+                    "/main:RtlWrapTestMain",
+                    "/define:IL2CPP_BACKEND",
+                    f"/out:{exe_path}",
+                    inj_cs,
+                    driver_cs,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_comp.returncode, 0, p_comp.stdout + p_comp.stderr)
+            p_run = subprocess.run([exe_path], capture_output=True, text=True)
+            self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
+            self.assertIn("ALL_RTL_WRAPPER_CHECKS_PASSED", p_run.stdout)
+
+    def test_godot3_autoload_includes_rtl_wrap_while_godot4_stays_native(self) -> None:
+        from engines.godot.injector import ARABIC_AUTOLOAD_GD, ARABIC_DIR_NAME, GodotInjector
+
+        injector = GodotInjector()
+        with tempfile.TemporaryDirectory() as tmp:
+            g3_dir = os.path.join(tmp, "g3")
+            g4_dir = os.path.join(tmp, "g4")
+            os.makedirs(g3_dir)
+            os.makedirs(g4_dir)
+            with open(os.path.join(g3_dir, "project.godot"), "w", encoding="utf-8") as f:
+                f.write("[application]\nconfig/name=\"G3\"\n")
+            with open(os.path.join(g4_dir, "project.godot"), "w", encoding="utf-8") as f:
+                f.write("[application]\nconfig/name=\"G4\"\n")
+
+            eng3 = EngineInfo(
+                engine_name="Godot 3",
+                supported=True,
+                game_dir=g3_dir,
+                architecture="x64",
+                requires_arabic_shaping=True,
+            )
+            eng4 = EngineInfo(
+                engine_name="Godot 4",
+                supported=True,
+                game_dir=g4_dir,
+                architecture="x64",
+                requires_arabic_shaping=False,
+            )
+            res3 = injector._deploy_runtime_autoload(
+                eng3,
+                "res://arabic_l10n/arabic_font.tres",
+                "res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+            )
+            res4 = injector._deploy_runtime_autoload(
+                eng4,
+                None,
+                "res://arabic_l10n/IBMPlexSansArabic-Regular.ttf",
+            )
+            self.assertIsNotNone(res3)
+            self.assertIsNotNone(res4)
+
+            with open(os.path.join(g3_dir, ARABIC_DIR_NAME, ARABIC_AUTOLOAD_GD), "r", encoding="utf-8") as f:
+                gd3 = f.read()
+            with open(os.path.join(g4_dir, ARABIC_DIR_NAME, ARABIC_AUTOLOAD_GD), "r", encoding="utf-8") as f:
+                gd4 = f.read()
+
+            for sym in ("_apply_rtl_wrap_node", "_wrap_rtl_text", "_flip_run_order", "_wrapped_cache"):
+                self.assertIn(sym, gd3)
+                self.assertNotIn(sym, gd4)
+
+
+class Unity2019Tmp2AndI2FungusTests(unittest.TestCase):
+    def test_compile_injector_against_tmp2_0_unity2019_signatures(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe unavailable")
+
+        core_stub_cs = r"""
+using System;
+namespace UnityEngine
+{
+    public enum HideFlags { None = 0, DontSave = 52, HideAndDontSave = 61 }
+    public enum RuntimeInitializeLoadType { AfterSceneLoad = 0 }
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class RuntimeInitializeOnLoadMethodAttribute : Attribute
+    {
+        public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType t) {}
+    }
+    public enum TextureFormat { Alpha8 = 1 }
+    public struct Color32 { public byte r, g, b, a; }
+    public enum KeyCode { None = 0 }
+    public class Object
+    {
+        public HideFlags hideFlags { get; set; }
+        public string name { get; set; }
+        public static void DontDestroyOnLoad(Object target) {}
+        public static void Destroy(Object obj) {}
+    }
+    public class Component : Object
+    {
+        public GameObject gameObject { get { return null; } }
+    }
+    public class MonoBehaviour : Component {}
+    public class ScriptableObject : Object
+    {
+        public static T CreateInstance<T>() where T : ScriptableObject, new() { return new T(); }
+    }
+    public sealed class GameObject : Object
+    {
+        public GameObject(string name) {}
+        public bool activeInHierarchy { get { return true; } }
+        public T AddComponent<T>() where T : Component, new() { return new T(); }
+    }
+    public sealed class Camera : Component
+    {
+        public delegate void CameraCallback(Camera cam);
+        public static event CameraCallback onPreRender;
+    }
+    public static class Application
+    {
+        public static string dataPath { get { return string.Empty; } }
+        public static string streamingAssetsPath { get { return string.Empty; } }
+        public static event Action onBeforeRender;
+    }
+    public static class Time { public static int frameCount { get { return 1; } } }
+    public static class Resources
+    {
+        public static T[] FindObjectsOfTypeAll<T>() where T : Object { return new T[0]; }
+        public static Object[] FindObjectsOfTypeAll(Type t) { return new Object[0]; }
+    }
+    public sealed class Font : Object
+    {
+        public Font(string name) {}
+        public static Font CreateDynamicFontFromOSFont(string[] names, int size) { return null; }
+        public bool HasCharacter(char c) { return false; }
+    }
+    public sealed class Texture2D : Object
+    {
+        public Texture2D(int w, int h, TextureFormat fmt, bool mip) {}
+        public void SetPixels32(Color32[] cols) {}
+        public void Apply(bool u, bool r) {}
+    }
+    public sealed class Shader : Object { public static Shader Find(string n) { return null; } }
+    public sealed class Material : Object
+    {
+        public Shader shader { get { return null; } }
+        public Material(Shader s) {}
+        public void SetTexture(int id, Texture2D tex) {}
+        public void SetFloat(int id, float v) {}
+    }
+}
+"""
+        tmp2_stub_cs = r"""
+using System.Collections.Generic;
+using UnityEngine;
+namespace UnityEngine.TextCore
+{
+    public struct FaceInfo {}
+    public struct GlyphRect { public GlyphRect(int x, int y, int w, int h) {} }
+    public class Glyph { public int atlasIndex { get; set; } }
+}
+namespace UnityEngine.TextCore.LowLevel
+{
+    public enum GlyphRenderMode { SDFAA = 4165 }
+    public enum GlyphPackingMode { BestShortSideFit = 0 }
+    public enum FontEngineError { Success = 0 }
+    public static class FontEngine
+    {
+        public static FontEngineError InitializeFontEngine() { return FontEngineError.Success; }
+        public static FontEngineError LoadFontFace(string p, int pt) { return FontEngineError.Success; }
+        public static FontEngineError LoadFontFace(byte[] b, int pt) { return FontEngineError.Success; }
+        public static bool TryAddGlyphToTexture(uint idx, int pad, GlyphPackingMode m, List<GlyphRect> f, List<GlyphRect> u, GlyphRenderMode r, Texture2D t, out Glyph g) { g = new Glyph(); return true; }
+        public static void ResetAtlasTexture(Texture2D t) {}
+        public static FaceInfo GetFaceInfo() { return new FaceInfo(); }
+        public static bool TryGetGlyphIndex(uint cp, out uint idx) { idx = 0; return false; }
+    }
+}
+namespace TMPro
+{
+    using UnityEngine.TextCore;
+    using UnityEngine.TextCore.LowLevel;
+    public enum AtlasPopulationMode { Static = 0, Dynamic = 1 }
+    public class TMP_Character
+    {
+        public TMP_Character() {}
+        public TMP_Character(uint u, Glyph g) {}
+    }
+    public class TMP_FontAsset : ScriptableObject
+    {
+        private FaceInfo m_FaceInfo;
+        public List<Glyph> glyphTable { get; set; }
+        public List<TMP_Character> characterTable { get; set; }
+        public Dictionary<uint, TMP_Character> characterLookupTable { get; set; }
+        public Texture2D atlasTexture { get { return null; } }
+        public Texture2D[] atlasTextures { get; set; }
+        public Material material { get; set; }
+        public FaceInfo faceInfo { get { return m_FaceInfo; } internal set { m_FaceInfo = value; } }
+        public AtlasPopulationMode atlasPopulationMode { get; set; }
+        public float normalStyle { get { return 0f; } }
+        public float boldStyle { get { return 0f; } }
+        public static TMP_FontAsset CreateFontAsset(Font f) { return null; }
+        public static TMP_FontAsset CreateFontAsset(Font f, int s, int p, GlyphRenderMode r, int w, int h, AtlasPopulationMode m) { return null; }
+        public bool TryAddCharacters(uint[] c) { return true; }
+        public bool TryAddCharacters(uint[] c, out uint[] m) { m = null; return true; }
+        public void ReadFontAssetDefinition() {}
+    }
+    public class TMP_Settings
+    {
+        public static TMP_Settings instance { get { return null; } }
+        public static List<TMP_FontAsset> fallbackFontAssets { get { return null; } }
+    }
+    public class TMP_Text : Component
+    {
+        public string text { get; set; }
+        public void ForceMeshUpdate() {}
+        public void ForceMeshUpdate(bool i) {}
+        public void SetAllDirty() {}
+    }
+    public static class ShaderUtilities
+    {
+        public static Shader ShaderRef_MobileSDF { get { return null; } }
+        public static int ID_MainTex = 1;
+        public static int ID_TextureWidth = 2;
+        public static int ID_TextureHeight = 3;
+        public static int ID_GradientScale = 4;
+        public static int ID_WeightNormal = 5;
+        public static int ID_WeightBold = 6;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = os.path.join(tmp, "Game_Data", "Managed")
+            os.makedirs(managed)
+            fx_dir = os.path.dirname(csc)
+            for fx_dll in ("mscorlib.dll", "System.dll", "System.Core.dll"):
+                shutil.copy2(os.path.join(fx_dir, fx_dll), os.path.join(managed, fx_dll))
+
+            core_cs = os.path.join(tmp, "CoreStub.cs")
+            tmp_cs = os.path.join(tmp, "Tmp2Stub.cs")
+            with open(core_cs, "w", encoding="utf-8") as f:
+                f.write(core_stub_cs)
+            with open(tmp_cs, "w", encoding="utf-8") as f:
+                f.write(tmp2_stub_cs)
+
+            core_dll = os.path.join(managed, "UnityEngine.CoreModule.dll")
+            tmp_dll = os.path.join(managed, "Unity.TextMeshPro.dll")
+
+            p1 = subprocess.run(
+                [csc, "/nologo", "/target:library", f"/out:{core_dll}", core_cs],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            p2 = subprocess.run(
+                [csc, "/nologo", "/target:library", f"/r:{core_dll}", f"/out:{tmp_dll}", tmp_cs],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+
+            eng = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=tmp,
+                architecture="x64",
+                scripting_backend="Mono",
+                managed_dir=managed,
+                has_tmp=True,
+            )
+            out_dll = os.path.join(tmp, "ArabicRuntimeInjector.dll")
+            ok, msg = UnityInjector().compile_injector(eng, out_dll, include_input_utils=False)
+            self.assertTrue(ok, msg)
+            self.assertTrue(os.path.isfile(out_dll))
+
+    def test_i2_term_order_extraction_and_lua_register_types_filtering(self) -> None:
+        from engines.unity.assets_extractor import (
+            build_unity_i2_languages_blob,
+            extract_i2_binary_terms_from_bytes,
+            parse_text_payload_entries,
+        )
+        from engines.unity.scanner import is_translatable_value
+
+        terms = [
+            ("Dev/fontName", ["PixelMplus12", "PixelMplus12"]),
+            ("Global/paused", ["Paused", "Pausado"]),
+            ("Global/resume", ["Resume", "Reanudar"]),
+            ("Basecamp_Chapter0/SAY.Chapter0.258.", ["Help!", "¡Ayuda!"]),
+        ]
+        blob = build_unity_i2_languages_blob(
+            "I2Languages",
+            terms,
+            languages=["English", "Spanish"],
+            descriptions=["", "", "", ""],
+            orders=[0, 1, 2, 3],
+        )
+        tables = extract_i2_binary_terms_from_bytes(blob)
+        self.assertEqual(len(tables), 1)
+        name, pairs = tables[0]
+        self.assertEqual(name, "I2Languages")
+        self.assertEqual(
+            pairs,
+            [
+                ("Dev/fontName", "PixelMplus12"),
+                ("Global/paused", "Paused"),
+                ("Global/resume", "Resume"),
+                ("Basecamp_Chapter0/SAY.Chapter0.258.", "Help!"),
+            ],
+        )
+
+        self.assertFalse(is_translatable_value("I2Languages.Dev/fontName", "PixelMplus12"))
+        self.assertFalse(is_translatable_value("I2Languages.Dev/languageVersion", "1.1"))
+        self.assertTrue(is_translatable_value("I2Languages.Global/paused", "Paused"))
+
+        lua_script = (
+            "local inspect = {\n"
+            "  _VERSION = 'inspect.lua 3.0.2',\n"
+            "  _DESCRIPTION = 'human-readable representations of tables',\n"
+            "}\n"
+            "local function rawlen(t)\n"
+            "  return #t\n"
+            "end\n"
+            "inspect.KEY = setmetatable({}, {__tostring = function() return 'inspect.KEY' end})\n"
+        )
+        self.assertIsNone(parse_text_payload_entries("inspect", lua_script))
+
+        reg_json = json.dumps(
+            {
+                "registerTypes": [
+                    "Fungus.AnimatorVariable",
+                    "Fungus.BooleanVariable",
+                    "Fungus.FloatVariable",
+                ]
+            }
+        )
+        self.assertIsNone(parse_text_payload_entries("CustomTypes", reg_json))
+
+    def test_fungus_curly_tag_protection_and_bidi_shaping(self) -> None:
+        from arabic.protector import mask_line, unmask_line, verify_placeholders
+        from arabic.shaper import process_text
+
+        src = "Have you found the {item}Red Magic Book{/item} and {b}{w=0.5}key{/b}?"
+        masked_obj = mask_line(src)
+        self.assertEqual(
+            masked_obj.placeholders,
+            ["{item}", "{/item}", "{b}", "{w=0.5}", "{/b}"],
+        )
+        translated_core = "هل وجدت [[[0]]]الكتاب الأحمر[[[1]]] و[[[2]]][[[3]]]المفتاح[[[4]]]؟"
+        unmasked, repairs = unmask_line(
+            translated_core,
+            masked_obj.placeholders,
+            masked_obj.lead_ws,
+            masked_obj.trail_ws,
+        )
+        self.assertEqual(repairs, 0)
+        self.assertEqual(verify_placeholders(masked_obj.placeholders, unmasked), [])
+
+        shaped = process_text("هل وجدت {item}الكتاب الأحمر{/item}؟")
+        self.assertIn("{item}", shaped)
+        self.assertIn("{/item}", shaped)
+        self.assertNotIn("}meti", shaped)
+        self.assertLess(shaped.index("{item}"), shaped.index("{/item}"))
+
+    def test_live_csharp_auto_size_wrap_width_resolution(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe unavailable")
+
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        inj_cs = os.path.join(root_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+
+        harness_cs = r"""
+using System;
+using System.Collections.Generic;
+using ArabicTranslatorRuntime;
+
+namespace UnityEngine
+{
+    public struct Vector2
+    {
+        public float x, y;
+        public Vector2(float x, float y) { this.x = x; this.y = y; }
+    }
+    public class RectOffset
+    {
+        public int left { get; set; }
+        public int right { get; set; }
+        public RectOffset(int l, int r) { left = l; right = r; }
+    }
+    public class Object {}
+    public class Component : Object
+    {
+        internal List<Component> _bag = new List<Component>();
+        public Transform transform { get; set; }
+        public bool enabled { get; set; }
+        public Component() { enabled = true; }
+        public T AddComp<T>(T c) where T : Component
+        {
+            c._bag = _bag;
+            c.transform = transform;
+            _bag.Add(c);
+            return c;
+        }
+        public Component GetComponent(Type t)
+        {
+            if (t == null) return null;
+            for (int i = 0; i < _bag.Count; i++)
+            {
+                if (t.IsInstanceOfType(_bag[i])) return _bag[i];
+            }
+            return null;
+        }
+        public Component[] GetComponents(Type t)
+        {
+            List<Component> res = new List<Component>();
+            if (t != null)
+            {
+                for (int i = 0; i < _bag.Count; i++)
+                {
+                    if (t.IsInstanceOfType(_bag[i])) res.Add(_bag[i]);
+                }
+            }
+            return res.ToArray();
+        }
+    }
+    public class Transform : Component
+    {
+        public Transform parent { get; set; }
+        public Transform() { transform = this; _bag.Add(this); }
+    }
+    public class RectTransform : Transform
+    {
+        public Vector2 anchorMin { get; set; }
+        public Vector2 anchorMax { get; set; }
+    }
+    public class Canvas : Component {}
+}
+
+namespace UnityEngine.UI
+{
+    using UnityEngine;
+    public class ContentSizeFitter : Component
+    {
+        public int horizontalFit { get; set; }
+    }
+    public class LayoutElement : Component
+    {
+        public bool ignoreLayout { get; set; }
+        public float preferredWidth { get; set; }
+        public LayoutElement() { preferredWidth = -1f; }
+    }
+    public class LayoutGroup : Component
+    {
+        public RectOffset padding { get; set; }
+    }
+}
+
+public class LayoutMaxSize : UnityEngine.UI.LayoutElement
+{
+    public float maxWidth = -1f;
+}
+
+public class DummyTmpText : UnityEngine.Component {}
+
+public static class AutoSizeWrapTestMain
+{
+    private static void Assert(bool cond, string msg)
+    {
+        if (!cond) throw new Exception("ASSERT_FAILED: " + msg);
+    }
+
+    public static void Main(string[] args)
+    {
+        float outW;
+
+        // 1. Fixed-width text (no ContentSizeFitter)
+        var nFixed = new UnityEngine.RectTransform();
+        var tFixed = nFixed.AddComp(new DummyTmpText());
+        Assert(RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tFixed, 300f, out outW), "case1-ret");
+        Assert(Math.Abs(outW - 300f) < 0.01f, "case1-w=" + outW);
+
+        // 2. Direct ContentSizeFitter(horizontalFit=2) on self with no cap
+        var nSelfCsf = new UnityEngine.RectTransform();
+        nSelfCsf.AddComp(new UnityEngine.UI.ContentSizeFitter { horizontalFit = 2 });
+        var tSelfCsf = nSelfCsf.AddComp(new DummyTmpText());
+        Assert(!RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tSelfCsf, 80f, out outW), "case2-ret");
+
+        // 3. Ancestor Panel with ContentSizeFitter(horizontalFit=2) and no cap
+        var nPanelUncapped = new UnityEngine.RectTransform();
+        nPanelUncapped.AddComp(new UnityEngine.UI.ContentSizeFitter { horizontalFit = 2 });
+        var nChildUncapped = new UnityEngine.RectTransform { parent = nPanelUncapped };
+        var tChildUncapped = nChildUncapped.AddComp(new DummyTmpText());
+        Assert(!RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tChildUncapped, 90f, out outW), "case3-ret");
+
+        // 4. ASFTU PlaceholderText hierarchy with stale rectWidth = 45f
+        var panel = new UnityEngine.RectTransform();
+        panel.AddComp(new UnityEngine.UI.ContentSizeFitter { horizontalFit = 2 });
+        panel.AddComp(new UnityEngine.UI.LayoutElement { preferredWidth = 250f });
+
+        var expander = new UnityEngine.RectTransform { parent = panel };
+        expander.AddComp(new UnityEngine.UI.LayoutGroup { padding = new UnityEngine.RectOffset(10, 10) });
+
+        var textContainer = new UnityEngine.RectTransform { parent = expander };
+        textContainer.AddComp(new LayoutMaxSize { maxWidth = 250f });
+
+        var placeholder = new UnityEngine.RectTransform { parent = textContainer };
+        placeholder.AddComp(new LayoutMaxSize { maxWidth = 250f });
+        var tPlaceholder = placeholder.AddComp(new DummyTmpText());
+
+        Assert(RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tPlaceholder, 45f, out outW), "case4-ret");
+        Assert(Math.Abs(outW - 230f) < 0.01f, "case4-w=" + outW);
+
+        // 5. ASFTU TextMeshPro Story hierarchy through stretched GameObject (ignoreLayout=true, anchor 0..1)
+        var stretchedGo = new UnityEngine.RectTransform
+        {
+            parent = textContainer,
+            anchorMin = new UnityEngine.Vector2(0f, 0f),
+            anchorMax = new UnityEngine.Vector2(1f, 1f),
+        };
+        stretchedGo.AddComp(new UnityEngine.UI.LayoutElement { ignoreLayout = true });
+        var storyGo = new UnityEngine.RectTransform { parent = stretchedGo };
+        var tStory = storyGo.AddComp(new DummyTmpText());
+
+        Assert(RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tStory, 45f, out outW), "case5-ret");
+        Assert(Math.Abs(outW - 230f) < 0.01f, "case5-w=" + outW);
+
+        // 6. Floating non-stretched ignoreLayout=true overlay inside auto-sizing Panel
+        var floatingOverlay = new UnityEngine.RectTransform
+        {
+            parent = panel,
+            anchorMin = new UnityEngine.Vector2(1f, 1f),
+            anchorMax = new UnityEngine.Vector2(1f, 1f),
+        };
+        floatingOverlay.AddComp(new UnityEngine.UI.LayoutElement { ignoreLayout = true });
+        var tFloating = floatingOverlay.AddComp(new DummyTmpText());
+
+        Assert(RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tFloating, 120f, out outW), "case6-ret");
+        Assert(Math.Abs(outW - 120f) < 0.01f, "case6-w=" + outW);
+
+        // 7. Ancestor ContentSizeFitter(horizontalFit=1 MinSize or 0 Unconstrained)
+        var panelMin = new UnityEngine.RectTransform();
+        panelMin.AddComp(new UnityEngine.UI.ContentSizeFitter { horizontalFit = 1 });
+        var childMin = new UnityEngine.RectTransform { parent = panelMin };
+        var tMin = childMin.AddComp(new DummyTmpText());
+        Assert(RuntimeOverrideReflection.TryResolveAutoSizeWrapWidth(tMin, 180f, out outW), "case7-ret");
+        Assert(Math.Abs(outW - 180f) < 0.01f, "case7-w=" + outW);
+
+        Console.WriteLine("ALL_AUTOSIZE_WRAP_CHECKS_PASSED");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            driver_cs = os.path.join(tmp, "AutoSizeWrapTestMain.cs")
+            with open(driver_cs, "w", encoding="utf-8") as f:
+                f.write(harness_cs)
+            exe_path = os.path.join(tmp, "AutoSizeWrapTest.exe")
+            p_comp = subprocess.run(
+                [
+                    csc,
+                    "/nologo",
+                    "/target:exe",
+                    "/main:AutoSizeWrapTestMain",
+                    "/define:IL2CPP_BACKEND",
+                    f"/out:{exe_path}",
+                    inj_cs,
+                    driver_cs,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_comp.returncode, 0, p_comp.stdout + p_comp.stderr)
+            p_run = subprocess.run([exe_path], capture_output=True, text=True)
+            self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
+            self.assertIn("ALL_AUTOSIZE_WRAP_CHECKS_PASSED", p_run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

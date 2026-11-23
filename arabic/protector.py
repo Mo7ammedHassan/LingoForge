@@ -13,8 +13,11 @@ BBCODE_PARAM_TAGS = (
 
 PLACEHOLDER_RE = re.compile(
     rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
-    rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}|<[^>]+>|"
+    rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}|"
+    rf"\{{/[A-Za-z][A-Za-z0-9_]*\}}|"
+    rf"\{{[A-Za-z][A-Za-z0-9_]*=[^{{}}\n]{{1,40}}\}}|<[^>]+>|"
     rf"\[(?:/[a-zA-Z][a-zA-Z0-9_]*|[a-zA-Z][a-zA-Z0-9_]*(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)|(?:{BBCODE_PARAM_TAGS}))\]|"
+    rf"\[(?:[0-9A-Fa-f]{{6}}|[0-9A-Fa-f]{{8}}|-)\]|"
     rf"%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|"
     rf"\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|"
     rf"\\(?:[A-Za-z]+\[\d+\]|[\{{}}.|!<>^$Gg])|\t|\\n|\\t"
@@ -128,7 +131,7 @@ def unmask_line(
 
         # خط دفاع أخير: إذا حذف المترجم الرمز بالكامل، نعيد إلحاق المتغير بأمان
         repairs += 1
-        if orig_val.startswith(("</", "[/")):
+        if orig_val.startswith(("</", "[/", "{/")):
             result = f"{result}{orig_val}"
         elif orig_val in ("\t", "\\n", "\\t"):
             result = f"{result}{orig_val}"

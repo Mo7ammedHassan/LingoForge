@@ -63,19 +63,25 @@ UNREAL_PAIRED_TAG_RE = re.compile(
 PAIRED_BBCODE_RE = re.compile(
     r"\[([a-zA-Z][a-zA-Z0-9_]*)(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)?\](.*?)\[/\1\]"
 )
+PAIRED_CURLY_TAG_RE = re.compile(
+    r"\{([a-zA-Z][a-zA-Z0-9_]*)(?:=[^{}\n]{1,40})?\}(.*?)\{/\1\}"
+)
+PAIRED_NGUI_COLOR_RE = re.compile(r"\[([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\](.*?)\[-\]")
 _BBCODE_SINGLE_RE = (
     r"\[(?:/[a-zA-Z][a-zA-Z0-9_]*|[a-zA-Z][a-zA-Z0-9_]*(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)|"
     r"(?:b|i|u|s|code|center|left|right|fill|indent|url|img|font|table|cell|ul|ol|wave|pulse|tornado|shake|fade|rainbow|lb|rb|p|br|hr))\]"
 )
+_CURLY_SINGLE_RE = r"\{/[A-Za-z][A-Za-z0-9_]*\}|\{[A-Za-z][A-Za-z0-9_]*=[^{}\n]{1,40}\}"
+_NGUI_COLOR_SINGLE_RE = r"\[(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}|-)\]"
 _UE_PLURAL_OR_VAR_RE = (
     r"\{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}\n]+)?\}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
     r"\{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}\n]+)?\}"
 )
 ATOMIC_TAG_OR_VAR_RE = re.compile(
-    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t)"
+    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|{_CURLY_SINGLE_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|{_NGUI_COLOR_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t)"
 )
 COMBINED_LTR_RE = re.compile(
-    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t|[A-Za-z0-9\u2070-\u209F\u00B2\u00B3\u00B9]+)"
+    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|{_CURLY_SINGLE_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|{_NGUI_COLOR_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t|[A-Za-z0-9\u2070-\u209F\u00B2\u00B3\u00B9]+)"
 )
 
 MIRROR_MAP = str.maketrans({
@@ -215,11 +221,30 @@ def bidi_line_visual(line: str) -> str:
         tag_placeholders.append(f"{full_open}{processed_inner}[/{tag_name}]")
         return f"\uE000TAG{idx}\uE001"
 
+    def _replace_paired_ngui(match: re.Match) -> str:
+        color_hex = match.group(1)
+        inner = match.group(2)
+        processed_inner = bidi_line_visual(inner)
+        idx = len(tag_placeholders)
+        tag_placeholders.append(f"[{color_hex}]{processed_inner}[-]")
+        return f"\uE000TAG{idx}\uE001"
+
+    def _replace_paired_curly(match: re.Match) -> str:
+        full_open = match.group(0)[: match.group(0).index("}") + 1]
+        tag_name = match.group(1)
+        inner = match.group(2)
+        processed_inner = bidi_line_visual(inner)
+        idx = len(tag_placeholders)
+        tag_placeholders.append(f"{full_open}{processed_inner}{{/{tag_name}}}")
+        return f"\uE000TAG{idx}\uE001"
+
     work = cleaned
     while True:
         new_work = PAIRED_TAG_RE.sub(_replace_paired, work)
         new_work = UNREAL_PAIRED_TAG_RE.sub(_replace_paired_unreal, new_work)
         new_work = PAIRED_BBCODE_RE.sub(_replace_paired_bbcode, new_work)
+        new_work = PAIRED_CURLY_TAG_RE.sub(_replace_paired_curly, new_work)
+        new_work = PAIRED_NGUI_COLOR_RE.sub(_replace_paired_ngui, new_work)
         if new_work == work:
             break
         work = new_work
@@ -272,6 +297,15 @@ def process_text(text: str) -> str:
     )
     if m_bb_full and "\n" in m_bb_full.group(3):
         open_tag, _, inner, close_tag = m_bb_full.groups()
+        return f"{open_tag}{process_text(inner)}{close_tag}"
+
+    m_curly_full = re.fullmatch(
+        r"(\{([a-zA-Z][a-zA-Z0-9_]*)(?:=[^{}\n]{1,40})?\})(.*)(\{/\2\})",
+        text,
+        re.DOTALL,
+    )
+    if m_curly_full and "\n" in m_curly_full.group(3):
+        open_tag, _, inner, close_tag = m_curly_full.groups()
         return f"{open_tag}{process_text(inner)}{close_tag}"
 
     parts = re.split(r"(\r?\n)", text)

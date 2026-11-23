@@ -177,6 +177,13 @@ class TranslatorGUI:
         )
         self.clear_log_btn.pack(side=tk.RIGHT)
 
+        self.copy_log_btn = ttk.Button(
+            actions_frame,
+            text="نسخ السجل",
+            command=self.copy_log,
+        )
+        self.copy_log_btn.pack(side=tk.RIGHT, padx=(0, 8))
+
         # 5. شريط التقدم
         prog_frame = ttk.Frame(main_frame)
         prog_frame.pack(fill=tk.X, pady=(0, 8))
@@ -256,6 +263,17 @@ class TranslatorGUI:
         self.log_text.configure(state=tk.NORMAL)
         self.log_text.delete("1.0", tk.END)
         self.log_text.configure(state=tk.DISABLED)
+
+    def copy_log(self) -> None:
+        """نسخ محتوى السجل المباشر إلى الحافظة."""
+        content = self.log_text.get("1.0", tk.END).strip()
+        if not content:
+            self.progress_text_var.set("السجل فارغ حالياً.")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(content)
+        self.root.update_idletasks()
+        self.progress_text_var.set("تم نسخ السجل إلى الحافظة.")
 
     def browse_game_dir(self) -> Optional[str]:
         """فتح نافذة اختيار مجلد اللعبة وتشغيل الفحص التلقائي فور الاختيار."""

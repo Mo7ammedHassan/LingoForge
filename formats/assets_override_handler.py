@@ -39,6 +39,11 @@ def _add_source_mapping(by_source: Dict[str, str], orig_val: str, translated: st
     stripped_src = orig_val.strip()
     if stripped_src and stripped_src != orig_val:
         by_source.setdefault(stripped_src, translated)
+    if orig_val.endswith("~") and not orig_val.startswith("~") and len(orig_val) >= 3:
+        stripped_tilde = orig_val.rstrip("~")
+        clean_trans = translated.strip("~")
+        if len(stripped_tilde) >= 2 and clean_trans:
+            by_source.setdefault(stripped_tilde, clean_trans)
     if "\n" in orig_val:
         orig_lines = [ln.strip() for ln in orig_val.splitlines()]
         trans_lines = [ln.strip() for ln in translated.splitlines()]

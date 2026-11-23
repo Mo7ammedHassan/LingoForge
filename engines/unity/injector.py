@@ -108,6 +108,8 @@ def collect_managed_references(managed_dir: str) -> List[str]:
         "UnityEngine.InputLegacyModule.dll",
         "UnityEngine.TextRenderingModule.dll",
         "UnityEngine.TextCoreModule.dll",
+        "UnityEngine.TextCoreFontEngineModule.dll",
+        "UnityEngine.TextCoreTextEngineModule.dll",
         "UnityEngine.IMGUIModule.dll",
         "UnityEngine.UI.dll",
         "UnityEngine.UIModule.dll",
@@ -204,7 +206,15 @@ class UnityInjector:
         refs = collect_managed_references(engine.managed_dir)
         defines: List[str] = []
         ref_basenames = {os.path.basename(r).lower(): r for r in refs}
-        if "unity.textmeshpro.dll" in ref_basenames:
+        has_textcore = any(
+            name in ref_basenames
+            for name in (
+                "unityengine.textcoremodule.dll",
+                "unityengine.textcorefontenginemodule.dll",
+                "unityengine.textcoretextenginemodule.dll",
+            )
+        ) or any(_dll_contains_ascii(r, b"UnityEngine.TextCore") for r in refs)
+        if "unity.textmeshpro.dll" in ref_basenames and has_textcore:
             defines.append("USE_TMP")
         for core_name in ("unityengine.coremodule.dll", "unityengine.dll"):
             core_path = ref_basenames.get(core_name)
