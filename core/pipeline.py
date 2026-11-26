@@ -28,6 +28,7 @@ from formats.assets_override_handler import (
 )
 from formats.base import ParsedDocument, PathTuple
 from formats.registry import get_format_handler
+from translators.glossary import GamingGlossary
 from translators.google_batch import (
     GoogleBatchTranslator,
     TranslationInterruptedError,
@@ -50,6 +51,9 @@ class AutoTranslatorPipeline:
         shape_arabic: bool = True,
         adapters: Optional[Sequence[GameEngineAdapter]] = None,
         engine_options: Optional[Dict[str, object]] = None,
+        use_glossary: bool = True,
+        glossary_path: Optional[str] = None,
+        glossary: Optional[GamingGlossary] = None,
     ) -> None:
         self._fixed_adapter = adapter
         self._adapters = list(adapters) if adapters is not None else None
@@ -57,6 +61,33 @@ class AutoTranslatorPipeline:
         self.translator = translator or GoogleBatchTranslator()
         self.shape_arabic = shape_arabic
         self.engine_options: Dict[str, object] = dict(engine_options or {})
+        self.use_glossary = use_glossary
+        self.glossary_path = glossary_path
+        self._explicit_glossary = glossary
+
+    def _resolve_glossary(self, game_dir: str, warnings: List[str]) -> GamingGlossary:
+        """تحميل القاموس المناسب وفق إعدادات الخط وسلسلة الأولوية."""
+        if self._explicit_glossary is not None:
+            return self._explicit_glossary
+        if self.use_glossary:
+            return GamingGlossary.load(
+                game_dir=game_dir,
+                custom_glossary_path=self.glossary_path,
+                use_default=True,
+                use_global=True,
+                use_game_glossary=True,
+                warnings=warnings,
+            )
+        if self.glossary_path:
+            return GamingGlossary.load(
+                game_dir=None,
+                custom_glossary_path=self.glossary_path,
+                use_default=False,
+                use_global=False,
+                use_game_glossary=False,
+                warnings=warnings,
+            )
+        return GamingGlossary()
 
     def _configure_adapter(self, adapter: GameEngineAdapter) -> None:
         configure = getattr(adapter, "configure", None)
@@ -174,6 +205,9 @@ class AutoTranslatorPipeline:
         stats = TranslationStats()
         unique_lines: List[str] = []
         seen_lines = set()
+        glossary = self._resolve_glossary(game_dir, report.warnings)
+        glossary_direct_seen: set = set()
+        glossary_inline_seen: set = set()
 
         for selected in targets:
             handler = get_format_handler(selected.format_name)
@@ -202,12 +236,20 @@ class AutoTranslatorPipeline:
                 if not adapter.is_translatable_entry(doc, path_tuple, flat_key, orig_val):
                     continue
                 stats.translatable_keys += 1
-                line_records = self._prepare_line_records(orig_val, seen_lines, unique_lines)
+                line_records = self._prepare_line_records(
+                    orig_val,
+                    seen_lines,
+                    unique_lines,
+                    glossary=glossary,
+                    glossary_direct_seen=glossary_direct_seen,
+                    glossary_inline_seen=glossary_inline_seen,
+                )
                 parsed_entries.append((path_tuple, orig_val, line_records))
 
             prepared_files.append((selected, handler, doc, parsed_entries))
 
-        stats.unique_lines = len(unique_lines)
+        stats.glossary_hits = len(glossary_direct_seen) + len(glossary_inline_seen)
+        stats.unique_lines = len(unique_lines) + len(glossary_direct_seen)
         report.stats = stats
 
         if dry_run:
@@ -270,9 +312,12 @@ class AutoTranslatorPipeline:
             pass
 
         try:
-            translated_map, batches_sent, cached_count = self.translator.translate_lines(
-                unique_lines, **tr_kwargs
-            )
+            if unique_lines:
+                translated_map, batches_sent, cached_count = self.translator.translate_lines(
+                    unique_lines, **tr_kwargs
+                )
+            else:
+                translated_map, batches_sent, cached_count = {}, 0, 0
         except (TranslationInterruptedError, KeyboardInterrupt) as exc:
             latest_cache = GoogleBatchTranslator._load_cache(cache_path)
             done_now = sum(1 for ln in unique_lines if ln in latest_cache)
@@ -298,7 +343,7 @@ class AutoTranslatorPipeline:
 
         stats.batches_sent = batches_sent
         stats.cached_lines = cached_count
-        stats.translated_lines = len(translated_map)
+        stats.translated_lines = len(translated_map) + len(glossary_direct_seen)
 
         if cancel_event is not None and cancel_event.is_set():
             session_state["status"] = "paused"
@@ -412,22 +457,53 @@ class AutoTranslatorPipeline:
 
     @staticmethod
     def _prepare_line_records(
-        orig_val: str, seen_lines: set, unique_lines: List[str]
+        orig_val: str,
+        seen_lines: set,
+        unique_lines: List[str],
+        glossary: Optional[GamingGlossary] = None,
+        glossary_direct_seen: Optional[set] = None,
+        glossary_inline_seen: Optional[set] = None,
     ) -> list:
         parts = re.split(r"(\r?\n)", orig_val)
         line_records = []
         for idx, part in enumerate(parts):
             if idx % 2 == 1:
                 line_records.append(("sep", part))
-            else:
-                masked_obj = mask_line(part)
-                if not ASCII_LETTER_RE.search(masked_obj.masked):
-                    line_records.append(("raw", part))
-                else:
-                    line_records.append(("trans", masked_obj))
-                    if masked_obj.masked not in seen_lines:
-                        seen_lines.add(masked_obj.masked)
-                        unique_lines.append(masked_obj.masked)
+                continue
+
+            masked_obj = mask_line(part)
+            if not ASCII_LETTER_RE.search(masked_obj.masked):
+                line_records.append(("raw", part))
+                continue
+
+            if glossary is not None and not glossary.is_empty:
+                exact_core = glossary.match_exact_ui_masked(masked_obj)
+                if exact_core is not None:
+                    line_records.append(("glossary_exact", masked_obj, exact_core))
+                    if glossary_direct_seen is not None:
+                        glossary_direct_seen.add((masked_obj.masked, exact_core))
+                    continue
+
+                inline_masked, inline_hit = glossary.apply_inline_terms(masked_obj)
+                if inline_hit:
+                    if not ASCII_LETTER_RE.search(inline_masked.masked):
+                        line_records.append(("glossary_exact", inline_masked, inline_masked.masked))
+                        if glossary_direct_seen is not None:
+                            glossary_direct_seen.add((masked_obj.masked, inline_masked.masked))
+                        continue
+
+                    line_records.append(("trans", inline_masked))
+                    if inline_masked.masked not in seen_lines:
+                        seen_lines.add(inline_masked.masked)
+                        unique_lines.append(inline_masked.masked)
+                    if glossary_inline_seen is not None:
+                        glossary_inline_seen.add(inline_masked.masked)
+                    continue
+
+            line_records.append(("trans", masked_obj))
+            if masked_obj.masked not in seen_lines:
+                seen_lines.add(masked_obj.masked)
+                unique_lines.append(masked_obj.masked)
         return line_records
 
     @staticmethod
@@ -447,7 +523,11 @@ class AutoTranslatorPipeline:
                 chunks.append(item[1])
             else:
                 masked_obj = item[1]
-                trans_core = translated_map.get(masked_obj.masked, masked_obj.masked)
+                trans_core = (
+                    item[2]
+                    if kind == "glossary_exact"
+                    else translated_map.get(masked_obj.masked, masked_obj.masked)
+                )
                 unmasked, repairs = unmask_line(
                     trans_core,
                     masked_obj.placeholders,
@@ -492,12 +572,22 @@ class AutoTranslatorPipeline:
         unique_lines: List[str] = []
         seen_lines = set()
         prepared: List[Tuple[str, list]] = []
+        glossary = self._resolve_glossary(abs_dir, report.warnings)
+        glossary_direct_seen: set = set()
+        glossary_inline_seen: set = set()
 
         for text in raw_captured:
             if not adapter.is_translatable_value("captured", text):
                 continue
             stats.translatable_keys += 1
-            records = self._prepare_line_records(text, seen_lines, unique_lines)
+            records = self._prepare_line_records(
+                text,
+                seen_lines,
+                unique_lines,
+                glossary=glossary,
+                glossary_direct_seen=glossary_direct_seen,
+                glossary_inline_seen=glossary_inline_seen,
+            )
             prepared.append((text, records))
 
         if not prepared:
@@ -507,20 +597,24 @@ class AutoTranslatorPipeline:
             )
             return report
 
-        stats.unique_lines = len(unique_lines)
+        stats.glossary_hits = len(glossary_direct_seen) + len(glossary_inline_seen)
+        stats.unique_lines = len(unique_lines) + len(glossary_direct_seen)
         cache_path = os.path.join(
             BackupManager.get_state_dir(abs_dir), "translation_cache.json"
         )
-        translated_map, batches_sent, cached_count = self.translator.translate_lines(
-            unique_lines,
-            source_lang="en",
-            target_lang="ar",
-            cache_path=cache_path,
-            progress_cb=progress_cb,
-        )
+        if unique_lines:
+            translated_map, batches_sent, cached_count = self.translator.translate_lines(
+                unique_lines,
+                source_lang="en",
+                target_lang="ar",
+                cache_path=cache_path,
+                progress_cb=progress_cb,
+            )
+        else:
+            translated_map, batches_sent, cached_count = {}, 0, 0
         stats.batches_sent = batches_sent
         stats.cached_lines = cached_count
-        stats.translated_lines = len(translated_map)
+        stats.translated_lines = len(translated_map) + len(glossary_direct_seen) + len(glossary_direct_seen)
         report.stats = stats
 
         should_shape = self.shape_arabic and adapter.requires_arabic_shaping(engine)

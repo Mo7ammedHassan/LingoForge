@@ -3,6 +3,8 @@
 
 import os
 import queue
+import subprocess
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -12,6 +14,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from core.backup import BackupManager, TransactionJournal
 from core.models import PipelineReport
 from core.pipeline import AutoTranslatorPipeline
+from translators.glossary import ensure_game_glossary_template
 
 
 class TranslatorGUI:
@@ -45,6 +48,12 @@ class TranslatorGUI:
         self.inject_var = tk.BooleanVar(value=True)
         self.rpgmaker_fix_var = tk.BooleanVar(value=True)
         self.deep_scan_var = tk.BooleanVar(value=True)
+        self.use_glossary_var = tk.BooleanVar(
+            value=getattr(pipeline, "use_glossary", True) if pipeline is not None else True
+        )
+        self.custom_glossary_var = tk.StringVar(
+            value=(getattr(pipeline, "glossary_path", "") or "") if pipeline is not None else ""
+        )
         self.progress_text_var = tk.StringVar(value="جاهز — اختر مجلد اللعبة للبدء.")
 
         self._build_widgets()
@@ -130,6 +139,33 @@ class TranslatorGUI:
         )
         self.deep_scan_chk.pack(anchor="w", pady=2)
 
+        self.glossary_chk = ttk.Checkbutton(
+            opts_frame,
+            text="تفعيل قاموس مصطلحات الألعاب (تصحيح القوائم وحماية الأسماء والمصطلحات المخصصة)",
+            variable=self.use_glossary_var,
+        )
+        self.glossary_chk.pack(anchor="w", pady=2)
+
+        glossary_row = ttk.Frame(opts_frame)
+        glossary_row.pack(fill=tk.X, pady=(4, 2))
+        ttk.Label(glossary_row, text="قاموس إضافي (اختياري):").pack(side=tk.LEFT, padx=(0, 6))
+        self.glossary_entry = ttk.Entry(glossary_row, textvariable=self.custom_glossary_var)
+        self.glossary_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self.browse_glossary_btn = ttk.Button(
+            glossary_row, text="اختيار ملف...", command=self.browse_custom_glossary
+        )
+        self.browse_glossary_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.clear_glossary_btn = ttk.Button(
+            glossary_row, text="مسح", command=self.clear_custom_glossary
+        )
+        self.clear_glossary_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self.open_game_glossary_btn = ttk.Button(
+            glossary_row,
+            text="فتح/إنشاء قاموس اللعبة",
+            command=self.open_or_create_game_glossary,
+        )
+        self.open_game_glossary_btn.pack(side=tk.LEFT)
+
         # 4. أزرار التنفيذ الرئيسية
         actions_frame = ttk.Frame(main_frame)
         actions_frame.pack(fill=tk.X, pady=(0, 8))
@@ -209,16 +245,25 @@ class TranslatorGUI:
 
     def _get_pipeline(self) -> AutoTranslatorPipeline:
         shape_flag = bool(self.shape_var.get())
+        use_glossary = bool(self.use_glossary_var.get())
+        custom_glossary = self.custom_glossary_var.get().strip() or None
         engine_options = {
             "rpgmaker_text_fix": bool(self.rpgmaker_fix_var.get()),
             "deep_scan": bool(self.deep_scan_var.get()),
         }
         if self._custom_pipeline is not None:
             self._custom_pipeline.shape_arabic = shape_flag
+            self._custom_pipeline.use_glossary = use_glossary
+            self._custom_pipeline.glossary_path = custom_glossary
             if isinstance(getattr(self._custom_pipeline, "engine_options", None), dict):
                 self._custom_pipeline.engine_options.update(engine_options)
             return self._custom_pipeline
-        return AutoTranslatorPipeline(shape_arabic=shape_flag, engine_options=engine_options)
+        return AutoTranslatorPipeline(
+            shape_arabic=shape_flag,
+            engine_options=engine_options,
+            use_glossary=use_glossary,
+            glossary_path=custom_glossary,
+        )
 
     def _set_busy(self, busy: bool, translating: bool = False) -> None:
         self._is_busy = busy
@@ -230,6 +275,9 @@ class TranslatorGUI:
             self.rollback_btn,
             self.update_font_btn,
             self.captured_btn,
+            self.browse_glossary_btn,
+            self.clear_glossary_btn,
+            self.open_game_glossary_btn,
         ):
             btn.configure(state=state)
         self.pause_btn.configure(state=tk.NORMAL if (busy and translating) else tk.DISABLED)
@@ -287,6 +335,53 @@ class TranslatorGUI:
             self.start_scan_async(chosen, prompt_backup=True)
             return chosen
         return None
+
+    def browse_custom_glossary(self) -> Optional[str]:
+        """اختيار ملف قاموس JSON مخصص لتمريره أثناء التعريب."""
+        current = self.custom_glossary_var.get().strip()
+        initial_dir = os.path.dirname(current) if current and os.path.exists(current) else None
+        chosen = filedialog.askopenfilename(
+            title="اختر ملف القاموس المخصص (JSON)",
+            initialdir=initial_dir,
+            filetypes=[("JSON Glossary", "*.json"), ("All Files", "*.*")],
+        )
+        if chosen:
+            self.custom_glossary_var.set(chosen)
+            self.append_log(f"[قاموس] تم اختيار القاموس المخصص: {chosen}")
+            return chosen
+        return None
+
+    def clear_custom_glossary(self) -> None:
+        """إلغاء مسار القاموس المخصص."""
+        self.custom_glossary_var.set("")
+
+    @staticmethod
+    def _open_file_in_os(path: str) -> None:
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except OSError:
+            pass
+
+    def open_or_create_game_glossary(self, open_in_editor: bool = True) -> Optional[str]:
+        """إنشاء قالب قاموس اللعبة المخصص (.arabic_translator/glossary.json) إن لم يوجد وفتحه للتعديل."""
+        target = self._resolve_target_dir(None)
+        if not target:
+            return None
+        glossary_path, created = ensure_game_glossary_template(target)
+        if created:
+            self.append_log(f"[قاموس] تم إنشاء قالب قاموس اللعبة: {glossary_path}")
+            self.progress_text_var.set("تم إنشاء قاموس اللعبة المخصص — يمكنك تعديله الآن.")
+        else:
+            self.append_log(f"[قاموس] فتح قاموس اللعبة الموجود: {glossary_path}")
+            self.progress_text_var.set("تم فتح قاموس اللعبة المخصص.")
+        if open_in_editor:
+            self._open_file_in_os(glossary_path)
+        return glossary_path
 
     def _resolve_target_dir(self, game_dir: Optional[str]) -> Optional[str]:
         target = (game_dir if game_dir is not None else self.game_dir_var.get()).strip()
@@ -449,8 +544,8 @@ class TranslatorGUI:
             st = report.stats
             lines.append(
                 f"الإحصائيات: إجمالي {st.total_keys} | قابل للترجمة {st.translatable_keys} | "
-                f"أسطر فريدة {st.unique_lines} | من الكاش {st.cached_lines} | "
-                f"دفعات {st.batches_sent} | متغيرات مُصلحة {st.repaired_placeholders}"
+                f"أسطر فريدة {st.unique_lines} | من القاموس {st.glossary_hits} | "
+                f"من الكاش {st.cached_lines} | دفعات {st.batches_sent} | متغيرات مُصلحة {st.repaired_placeholders}"
             )
         if report.injection is not None:
             inj = report.injection

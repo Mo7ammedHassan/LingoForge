@@ -141,6 +141,18 @@ def main(argv=None) -> int:
     p_cap.add_argument("--skip-inject", action="store_true", help="تحديث ArabicOverride.json فقط دون إعادة الحقن")
     p_cap.add_argument("--no-shape", action="store_true", help="عدم تشبيك الحروف وعكس الاتجاه")
 
+    for sp in (p_tr, p_cap):
+        sp.add_argument(
+            "--glossary",
+            default=None,
+            help="مسار ملف قاموس مخصص (JSON) لتعريف مصطلحات وأسماء إضافية",
+        )
+        sp.add_argument(
+            "--no-glossary",
+            action="store_true",
+            help="تعطيل قاموس مصطلحات الألعاب التلقائي (باستثناء --glossary إن مُرّر)",
+        )
+
     args = parser.parse_args(argv)
     if args.command in (None, "gui"):
         from ui.gui import launch_gui
@@ -155,6 +167,8 @@ def main(argv=None) -> int:
     pipeline = AutoTranslatorPipeline(
         shape_arabic=not getattr(args, "no_shape", False),
         engine_options=engine_options,
+        use_glossary=not getattr(args, "no_glossary", False),
+        glossary_path=getattr(args, "glossary", None),
     )
 
     if args.command == "scan":
@@ -182,8 +196,9 @@ def main(argv=None) -> int:
             print("\n=== إحصائيات الترجمة ===")
             print(
                 f"إجمالي النصوص: {st.total_keys} | القابلة للترجمة: {st.translatable_keys} | "
-                f"الأسطر الفريدة: {st.unique_lines} | من الكاش: {st.cached_lines} | "
-                f"الدفعات المرسلة: {st.batches_sent} | متغيرات مُصلحة: {st.repaired_placeholders}"
+                f"الأسطر الفريدة: {st.unique_lines} | من القاموس: {st.glossary_hits} | "
+                f"من الكاش: {st.cached_lines} | الدفعات المرسلة: {st.batches_sent} | "
+                f"متغيرات مُصلحة: {st.repaired_placeholders}"
             )
         if report.injection:
             inj = report.injection
@@ -242,7 +257,10 @@ def main(argv=None) -> int:
         _print_scan_report(report)
         if report.stats:
             st = report.stats
-            print(f"\nالنصوص الملتقطة المترجمة: {st.translatable_keys} / {st.total_keys}")
+            print(
+                f"\nالنصوص الملتقطة المترجمة: {st.translatable_keys} / {st.total_keys} "
+                f"(من القاموس: {st.glossary_hits})"
+            )
         return 0 if report.success else 1
 
     return 1

@@ -65,6 +65,7 @@ class TranslationStats:
     translated_lines: int = 0
     repaired_placeholders: int = 0
     batches_sent: int = 0
+    glossary_hits: int = 0
 
 
 @dataclass

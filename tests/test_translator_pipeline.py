@@ -5337,7 +5337,8 @@ class PowerLossAndTransactionalSafetyTests(unittest.TestCase):
                     max_lines=3,
                     inter_batch_delay=0.0,
                     endpoint_caller=crash_on_second_batch,
-                )
+                ),
+                use_glossary=False,
             )
             with patch("translators.google_batch.time.sleep"):
                 rep1 = pipe1.translate(gdir, skip_inject=False)
@@ -5367,7 +5368,8 @@ class PowerLossAndTransactionalSafetyTests(unittest.TestCase):
                     endpoint_caller=lambda bt, ep, s, t: "\n".join(
                         "ع:" + ln for ln in bt.splitlines()
                     ),
-                )
+                ),
+                use_glossary=False,
             )
             rep2 = pipe2.translate(gdir, skip_inject=True)
             self.assertTrue(rep2.success, rep2.errors)
@@ -5422,7 +5424,8 @@ class PowerLossAndTransactionalSafetyTests(unittest.TestCase):
                     endpoint_caller=lambda bt, ep, s, t: "\n".join(
                         "ع:" + ln for ln in bt.splitlines()
                     ),
-                )
+                ),
+                use_glossary=False,
             )
             with patch.object(JsonFormatHandler, "save", fail_second_stage):
                 rep1 = pipe.translate(gdir, skip_inject=True)
@@ -5520,7 +5523,8 @@ class PowerLossAndTransactionalSafetyTests(unittest.TestCase):
                 translator=GoogleBatchTranslator(
                     inter_batch_delay=0.0,
                     endpoint_caller=lambda bt, ep, s, t: self.fail("Should not call remote translator when cache is intact"),
-                )
+                ),
+                use_glossary=False,
             )
             rep = pipe.translate(g2, skip_inject=True)
             self.assertTrue(rep.success, rep.errors)
@@ -5574,7 +5578,8 @@ class PowerLossAndTransactionalSafetyTests(unittest.TestCase):
                     max_lines=2,
                     inter_batch_delay=0.0,
                     endpoint_caller=pause_after_first_batch,
-                )
+                ),
+                use_glossary=False,
             )
             rep_paused = pipe.translate(gdir, skip_inject=True, cancel_event=cancel_ev)
             self.assertFalse(rep_paused.success)
@@ -9851,6 +9856,724 @@ public static class AutoSizeWrapTestMain
             p_run = subprocess.run([exe_path], capture_output=True, text=True)
             self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
             self.assertIn("ALL_AUTOSIZE_WRAP_CHECKS_PASSED", p_run.stdout)
+
+
+class GamingGlossaryAndCustomDictionaryTests(unittest.TestCase):
+    def test_default_glossary_exact_ui_preserves_punctuation_tags_and_skips_translator(self) -> None:
+        from translators.glossary import DEFAULT_GLOSSARY_PATH, GamingGlossary
+
+        self.assertTrue(os.path.isfile(DEFAULT_GLOSSARY_PATH))
+        glossary = GamingGlossary.load()
+        self.assertGreaterEqual(glossary.exact_ui_count, 100)
+
+        required_terms = [
+            "Resume", "Save", "Save Game", "Load", "Load Game", "Play", "Back",
+            "Continue", "New Game", "Options", "Settings", "Exit", "Exit to Desktop",
+            "Quit", "Cancel", "Confirm", "Apply", "Reset", "Defaults", "Controls",
+            "Keybindings", "Gamepad", "Controller", "Sensitivity", "Invert Y-Axis",
+            "Audio", "Sound", "Music", "SFX", "Master Volume", "Graphics", "Display",
+            "Fullscreen", "Windowed", "Borderless", "Resolution", "V-Sync",
+            "Frame Rate", "FPS", "Subtitles", "Language", "Brightness", "Achievements",
+            "Credits", "Tutorial", "Inventory", "Pause", "Paused", "Restart", "Retry",
+            "Skip", "Next", "Previous", "Main Menu", "Back to Main Menu", "Yes", "No",
+            "OK", "Loading",
+        ]
+        for term in required_terms:
+            matched = glossary.match_exact_ui(term)
+            self.assertIsNotNone(matched, f"Missing exact_ui term: {term}")
+            self.assertNotRegex(matched, r"[\uFE70-\uFEFF]", f"Glossary must stay logical Arabic: {term}")
+
+        # مطابقة case-insensitive وحفظ المسافات وعلامات الترقيم والوسوم
+        self.assertEqual(glossary.match_exact_ui("Resume"), "استئناف")
+        self.assertEqual(glossary.match_exact_ui("Resume..."), "استئناف...")
+        self.assertEqual(glossary.match_exact_ui("RESUME:"), "استئناف:")
+        self.assertEqual(glossary.match_exact_ui("[Play]"), "[لعب]")
+        self.assertEqual(glossary.match_exact_ui("  Back  "), "  رجوع  ")
+        self.assertEqual(glossary.match_exact_ui("> Options"), "> الخيارات")
+        self.assertEqual(glossary.match_exact_ui("Loading..."), "جاري التحميل...")
+
+        m_tag = mask_line("<color=#FFF>Save Game</color>")
+        self.assertEqual(glossary.match_exact_ui_masked(m_tag), "[[[0]]]حفظ اللعبة[[[1]]]")
+
+        # عدم مطابقة الجمل الأطول أو القوالب ذات المتغيرات
+        self.assertIsNone(glossary.match_exact_ui("Resume the mission"))
+        self.assertIsNone(glossary.match_exact_ui_masked(mask_line("Save {0}")))
+
+        # اختبار التكامل مع Pipeline وعدم إرسال عناصر القاموس للمترجم
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "project.godot"), "w", encoding="utf-8") as f:
+                f.write('config_version=5\n[application]\nconfig/name="GlossaryDemo"\n')
+            en_po = os.path.join(tmp, "en.po")
+            with open(en_po, "w", encoding="utf-8") as f:
+                f.write(
+                    'msgid ""\nmsgstr ""\n"Language: en\\n"\n\n'
+                    'msgid "UI_RESUME"\nmsgstr "Resume..."\n\n'
+                    'msgid "UI_SAVE"\nmsgstr "<color=#FFF>Save Game</color>"\n\n'
+                    'msgid "UI_MISSION"\nmsgstr "Resume the mission"\n\n'
+                    'msgid "UI_SLOT"\nmsgstr "Save {0}"\n'
+                )
+
+            sent_lines = []
+
+            def fake_ep(batch_text, ep, sl, tl):
+                lines = batch_text.splitlines()
+                sent_lines.extend(lines)
+                return "\n".join(
+                    ln.replace("Resume the mission", "استأنف المهمة").replace("Save [[[0]]]", "احفظ [[[0]]]")
+                    for ln in lines
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp, skip_inject=True)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertEqual(rep.stats.glossary_hits, 2)
+            self.assertEqual(rep.stats.batches_sent, 1)
+            self.assertEqual(sent_lines, ["Resume the mission", "Save [[[0]]]"])
+
+            with open(en_po, "r", encoding="utf-8") as f:
+                po_txt = f.read()
+            self.assertIn('msgstr "استئناف..."', po_txt)
+            self.assertIn('msgstr "<color=#FFF>حفظ اللعبة</color>"', po_txt)
+            self.assertIn('msgstr "استأنف المهمة"', po_txt)
+            self.assertIn('msgstr "احفظ {0}"', po_txt)
+
+    def test_glossary_overrides_stale_translation_cache_and_updates_immediately(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "project.godot"), "w", encoding="utf-8") as f:
+                f.write('config_version=5\n[application]\nconfig/name="CacheOverrideDemo"\n')
+            en_po = os.path.join(tmp, "en.po")
+            with open(en_po, "w", encoding="utf-8") as f:
+                f.write(
+                    'msgid ""\nmsgstr ""\n"Language: en\\n"\n\n'
+                    'msgid "Resume"\nmsgstr "Resume"\n\n'
+                    'msgid "Save"\nmsgstr "Save"\n\n'
+                    'msgid "An old sentence from cache."\nmsgstr "An old sentence from cache."\n'
+                )
+
+            cache_path = os.path.join(BackupManager.get_state_dir(tmp), "translation_cache.json")
+            GoogleBatchTranslator._save_cache_atomic(
+                cache_path,
+                {
+                    "Resume": "سيرة ذاتية",
+                    "Save": "ينقذ",
+                    "An old sentence from cache.": "جملة قديمة من الذاكرة.",
+                },
+            )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(
+                    inter_batch_delay=0.0,
+                    endpoint_caller=lambda bt, ep, s, t: self.fail("Should not call translator"),
+                )
+            )
+            rep1 = pipe.translate(tmp, skip_inject=True)
+            self.assertTrue(rep1.success, rep1.errors)
+            self.assertEqual(rep1.stats.batches_sent, 0)
+            self.assertEqual(rep1.stats.glossary_hits, 2)
+
+            with open(en_po, "r", encoding="utf-8") as f:
+                po1 = f.read()
+            self.assertIn('msgstr "استئناف"', po1)
+            self.assertIn('msgstr "حفظ"', po1)
+            self.assertNotIn("سيرة ذاتية", po1)
+            self.assertNotIn("ينقذ", po1)
+            self.assertIn('msgstr "جملة قديمة من الذاكرة."', po1)
+
+            # تعديل قاموس اللعبة وإعادة التعريب يظهر التعديل فوراً متجاوزاً الكاش
+            game_glossary = os.path.join(BackupManager.get_state_dir(tmp), "glossary.json")
+            with open(game_glossary, "w", encoding="utf-8") as f:
+                json.dump(
+                    {"exact_ui": {"Resume": "مواصلة اللعب", "Save": "تخزين التقدم"}},
+                    f,
+                    ensure_ascii=False,
+                )
+
+            rep2 = pipe.translate(tmp, skip_inject=True)
+            self.assertTrue(rep2.success, rep2.errors)
+            with open(en_po, "r", encoding="utf-8") as f:
+                po2 = f.read()
+            self.assertIn('msgstr "مواصلة اللعب"', po2)
+            self.assertIn('msgstr "تخزين التقدم"', po2)
+
+    def test_glossary_precedence_per_game_over_custom_over_global_over_default(self) -> None:
+        from translators.glossary import GamingGlossary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            def_p = os.path.join(tmp, "default.json")
+            glb_p = os.path.join(tmp, "global.json")
+            cst_p = os.path.join(tmp, "custom.json")
+            gdir = os.path.join(tmp, "MyGame")
+            gm_p = os.path.join(BackupManager.get_state_dir(gdir), "glossary.json")
+            os.makedirs(os.path.dirname(gm_p), exist_ok=True)
+
+            with open(def_p, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {
+                            "Resume": "الافتراضي_استئناف",
+                            "Save": "الافتراضي_حفظ",
+                            "Load": "الافتراضي_تحميل",
+                            "Back": "الافتراضي_رجوع",
+                            "SuppressMe": "موجود",
+                        }
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            with open(glb_p, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {
+                            "Resume": "العام_استئناف",
+                            "Save": "العام_حفظ",
+                            "Load": "العام_تحميل",
+                        },
+                        "inline_terms": {"Hero": "البطل_عام", "Raya": "رايا_عام"},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            with open(cst_p, "w", encoding="utf-8") as f:
+                f.write(
+                    '// JSONC comment supported\n'
+                    '{\n'
+                    '  "exact_ui": {\n'
+                    '    "Resume": "المخصص_استئناف",\n'
+                    '    "Save": "المخصص_حفظ",\n'
+                    '  },\n'
+                    '  "inline_terms": {"Hero": "البطل_مخصص"},\n'
+                    '}\n'
+                )
+            with open(gm_p, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {
+                            "Resume": "اللعبة_استئناف",
+                            "SuppressMe": None,
+                        },
+                        "inline_terms": {"Raya": None},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            warns = []
+            gl = GamingGlossary.load(
+                game_dir=gdir,
+                custom_glossary_path=cst_p,
+                default_glossary_path=def_p,
+                global_glossary_path=glb_p,
+                warnings=warns,
+            )
+            self.assertEqual(warns, [])
+            self.assertEqual(gl.match_exact_ui("Resume"), "اللعبة_استئناف")
+            self.assertEqual(gl.match_exact_ui("Save"), "المخصص_حفظ")
+            self.assertEqual(gl.match_exact_ui("Load"), "العام_تحميل")
+            self.assertEqual(gl.match_exact_ui("Back"), "الافتراضي_رجوع")
+            self.assertIsNone(gl.match_exact_ui("SuppressMe"))
+
+            # تحذير لطيف دون انهيار عند تمرير ملف مخصص مفقود أو تالف
+            bad_warns = []
+            gl_bad = GamingGlossary.load(
+                game_dir=gdir,
+                custom_glossary_path=os.path.join(tmp, "missing_glossary.json"),
+                default_glossary_path=def_p,
+                global_glossary_path=glb_p,
+                warnings=bad_warns,
+            )
+            self.assertEqual(len(bad_warns), 1)
+            self.assertEqual(gl_bad.match_exact_ui("Resume"), "اللعبة_استئناف")
+
+    def test_inline_terms_protection_with_tags_word_boundaries_and_cache_safety(self) -> None:
+        from translators.glossary import GamingGlossary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "InlineGame")
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "project.godot"), "w", encoding="utf-8") as f:
+                f.write('config_version=5\n[application]\nconfig/name="InlineDemo"\n')
+            en_po = os.path.join(gdir, "en.po")
+            with open(en_po, "w", encoding="utf-8") as f:
+                f.write(
+                    'msgid ""\nmsgstr ""\n"Language: en\\n"\n\n'
+                    'msgid "L1"\nmsgstr "{item}Atma{/item} and <color=#00FF00>Raya</color> found %s"\n\n'
+                    'msgid "L2"\nmsgstr "Take the Magic Book now."\n\n'
+                    'msgid "L3"\nmsgstr "Atmospheric Array check."\n\n'
+                    'msgid "L4"\nmsgstr "Atma!"\n'
+                )
+
+            game_glossary = os.path.join(BackupManager.get_state_dir(gdir), "glossary.json")
+            os.makedirs(os.path.dirname(game_glossary), exist_ok=True)
+            with open(game_glossary, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {},
+                        "inline_terms": {
+                            "Atma": "أتما",
+                            "Raya": None,
+                            "Magic Book": "كتاب السحر",
+                            "item": "عنصر",
+                            "color": "لون",
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+
+            # تحقق مباشر على مستوى apply_inline_terms مع وجود وسوم
+            gl_loaded = GamingGlossary.load(game_dir=gdir, use_default=False, use_global=False)
+            m1 = mask_line("{item}Atma{/item} and <color=#00FF00>Raya</color> found %s")
+            m1_inline, hit1 = gl_loaded.apply_inline_terms(m1)
+            self.assertTrue(hit1)
+            self.assertEqual(m1_inline.placeholders[:4], ["{item}", "{/item}", "<color=#00FF00>", "</color>"])
+            self.assertEqual(m1_inline.placeholders[4], "%s")
+            self.assertEqual(m1_inline.placeholders[5:], ["أتما", "Raya"])
+
+            sent_batches = []
+
+            def fake_ep(batch_text, ep, sl, tl):
+                lines = batch_text.splitlines()
+                sent_batches.append(lines)
+                out = []
+                for ln in lines:
+                    if "Atmospheric" in ln:
+                        out.append(ln.replace("Atmospheric Array check.", "فحص Array الجوي."))
+                    elif "Take the" in ln:
+                        out.append(ln.replace("Take the", "خذ").replace("now.", "الآن."))
+                    elif "found" in ln:
+                        out.append(ln.replace(" and ", " و").replace(" found ", " وجدا "))
+                    else:
+                        out.append(ln)
+                return "\n".join(out)
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep1 = pipe.translate(gdir, skip_inject=True)
+            self.assertTrue(rep1.success, rep1.errors)
+
+            joined_sent = "\n".join(ln for b in sent_batches for ln in b)
+            self.assertNotIn("Atma", joined_sent)
+            self.assertNotIn("Raya", joined_sent)
+            self.assertNotIn("Magic Book", joined_sent)
+            self.assertIn("Atmospheric Array check.", joined_sent)
+
+            with open(en_po, "r", encoding="utf-8") as f:
+                txt1 = f.read()
+            self.assertIn('msgstr "{item}أتما{/item} و<color=#00FF00>Raya</color> وجدا %s"', txt1)
+            self.assertIn('msgstr "خذ كتاب السحر الآن."', txt1)
+            self.assertIn('msgstr "فحص Array الجوي."', txt1)
+            self.assertIn('msgstr "أتما!"', txt1)
+
+            # تغيير قيمة مصطلح ضمني لا يلوث الكاش ويظهر التعديل فوراً دون إعادة إرسال
+            with open(game_glossary, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {},
+                        "inline_terms": {
+                            "Atma": "آتما",
+                            "Raya": None,
+                            "Magic Book": "كتاب السحر",
+                            "item": "عنصر",
+                            "color": "لون",
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            sent_batches.clear()
+            rep2 = pipe.translate(gdir, skip_inject=True)
+            self.assertTrue(rep2.success, rep2.errors)
+            self.assertEqual(rep2.stats.batches_sent, 0)
+            self.assertEqual(sent_batches, [])
+            with open(en_po, "r", encoding="utf-8") as f:
+                txt2 = f.read()
+            self.assertIn("{item}آتما{/item}", txt2)
+            self.assertIn('msgstr "آتما!"', txt2)
+
+            # إضافة مصطلح جديد "check" يغيّر مفتاح التوكن ويمنع استخدام الكاش القديم الملوث
+            with open(game_glossary, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {},
+                        "inline_terms": {
+                            "Atma": "آتما",
+                            "Raya": None,
+                            "Magic Book": "كتاب السحر",
+                            "check": "اختبار",
+                        },
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            sent_batches.clear()
+            rep3 = pipe.translate(gdir, skip_inject=True)
+            self.assertTrue(rep3.success, rep3.errors)
+            self.assertEqual(rep3.stats.batches_sent, 1)
+            self.assertEqual(len(sent_batches[0]), 1)
+            self.assertIn("Atmospheric Array", sent_batches[0][0])
+
+    def test_glossary_logical_arabic_on_rtl_engines_and_shaped_on_unity_plus_captured_texts(self) -> None:
+        from formats.assets_override_handler import CAPTURED_TEXTS_FILENAME
+        from formats.locres_handler import build_locres_bytes, parse_locres_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Unreal Engine (RTL أصلي -> عربي منطقي بدون تشبيك)
+            ue_dir = os.path.join(tmp, "UeGame")
+            ue_loc = os.path.join(ue_dir, "UeGame", "Content", "Localization", "Game", "en")
+            os.makedirs(ue_loc)
+            with open(os.path.join(ue_dir, "UeGame.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"EngineAssociation": "5.3"}, f)
+            loc_path = os.path.join(ue_loc, "Game.locres")
+            with open(loc_path, "wb") as f:
+                f.write(
+                    build_locres_bytes(
+                        [
+                            ("UI", "RESUME", "Resume"),
+                            ("UI", "VSYNC", "V-Sync"),
+                        ],
+                        version=3,
+                    )
+                )
+
+            pipe_no_net = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(
+                    inter_batch_delay=0.0,
+                    endpoint_caller=lambda bt, ep, s, t: self.fail("Should skip translator"),
+                )
+            )
+            ue_rep = pipe_no_net.translate(ue_dir, skip_inject=True)
+            self.assertTrue(ue_rep.success, ue_rep.errors)
+            self.assertFalse(ue_rep.engine.requires_arabic_shaping)
+            self.assertEqual(ue_rep.stats.glossary_hits, 2)
+            with open(loc_path, "rb") as f:
+                parsed_loc = parse_locres_bytes(f.read())
+            ue_texts = [e.text for e in parsed_loc.namespaces[0].entries]
+            self.assertEqual(ue_texts, ["استئناف", "المزامنة العمودية"])
+            for txt in ue_texts:
+                self.assertNotRegex(txt, r"[\uFE70-\uFEFF]")
+
+            # 2. Unity (LTR -> تشبيك تلقائي لعبارات القاموس + translate_captured_texts)
+            unity_dir = os.path.join(tmp, "UnityGlossaryGame")
+            managed = os.path.join(unity_dir, "MyGame_Data", "Managed")
+            loc_dir = os.path.join(unity_dir, "MyGame_Data", "StreamingAssets", "Localization")
+            os.makedirs(managed)
+            os.makedirs(loc_dir)
+            with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ")
+            en_json = os.path.join(loc_dir, "English.json")
+            with open(en_json, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "resume": "Resume",
+                        "save": "Save Game",
+                        "options": "Options",
+                        "audio": "Master Volume",
+                        "quit": "Quit",
+                        "new_game": "New Game",
+                    },
+                    f,
+                )
+
+            u_rep = pipe_no_net.translate(unity_dir, skip_inject=True)
+            self.assertTrue(u_rep.success, u_rep.errors)
+            self.assertEqual(u_rep.stats.glossary_hits, 6)
+            with open(en_json, "r", encoding="utf-8") as f:
+                u_out = json.load(f)
+            self.assertEqual(u_out["resume"], process_text("استئناف"))
+            self.assertEqual(u_out["save"], process_text("حفظ اللعبة"))
+            self.assertRegex(u_out["resume"], r"[\uFE70-\uFEFF]")
+
+            # 3. translate_captured_texts مع القاموس
+            cap_path = os.path.join(unity_dir, CAPTURED_TEXTS_FILENAME)
+            with open(cap_path, "w", encoding="utf-8") as f:
+                f.write("Invert Y-Axis\nBack to Main Menu\nPress the secret switch\n")
+
+            cap_pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(
+                    inter_batch_delay=0.0,
+                    endpoint_caller=lambda bt, ep, s, t: bt.replace(
+                        "Press the secret switch", "اضغط المفتاح السري"
+                    ),
+                )
+            )
+            cap_rep = cap_pipe.translate_captured_texts(unity_dir, skip_inject=True)
+            self.assertTrue(cap_rep.success, cap_rep.errors)
+            self.assertEqual(cap_rep.stats.glossary_hits, 2)
+            self.assertEqual(cap_rep.stats.batches_sent, 1)
+
+            with open(os.path.join(unity_dir, "ArabicOverride.json"), "r", encoding="utf-8") as f:
+                ov = json.load(f)
+            self.assertEqual(ov["by_source"]["Invert Y-Axis"], process_text("عكس المحور العمودي"))
+            self.assertEqual(ov["by_source"]["Back to Main Menu"], process_text("العودة إلى القائمة الرئيسية"))
+            self.assertEqual(ov["by_source"]["Press the secret switch"], process_text("اضغط المفتاح السري"))
+
+    def test_cli_glossary_flags_and_gui_glossary_controls_and_rollback_preserves_game_glossary(self) -> None:
+        from formats.assets_override_handler import CAPTURED_TEXTS_FILENAME
+        from main import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. إعداد لعبة Godot 4 لسهولة فحص النص المنطقي عبر CLI
+            gdir = os.path.join(tmp, "CliGame")
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "project.godot"), "w", encoding="utf-8") as f:
+                f.write('config_version=5\n[application]\nconfig/name="CliGlossaryGame"\n')
+            en_po = os.path.join(gdir, "en.po")
+            with open(en_po, "w", encoding="utf-8") as f:
+                f.write('msgid ""\nmsgstr ""\n"Language: en\\n"\n\nmsgid "R"\nmsgstr "Resume"\n')
+
+            custom_gl = os.path.join(tmp, "custom_gl.json")
+            with open(custom_gl, "w", encoding="utf-8") as f:
+                json.dump({"exact_ui": {"Resume": "استئناف مخصص CLI"}}, f, ensure_ascii=False)
+
+            calls = []
+
+            class DummyFakeTranslator(GoogleBatchTranslator):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(
+                        inter_batch_delay=0.0,
+                        endpoint_caller=lambda bt, ep, s, t: (
+                            calls.append(bt) or bt.replace("Resume", "بدون قاموس")
+                        ),
+                    )
+
+            with patch("core.pipeline.GoogleBatchTranslator", DummyFakeTranslator):
+                # تشغيل مع --glossary (لا يستدعي المترجم)
+                rc1 = cli_main(["translate", gdir, "--skip-inject", "--glossary", custom_gl])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(calls, [])
+                with open(en_po, "r", encoding="utf-8") as f:
+                    self.assertIn('msgstr "استئناف مخصص CLI"', f.read())
+
+                # تشغيل مع --no-glossary (يعطّل القاموس المدمج ويستدعي المترجم)
+                rc2 = cli_main(["translate", gdir, "--skip-inject", "--no-glossary"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(calls, ["Resume"])
+                with open(en_po, "r", encoding="utf-8") as f:
+                    self.assertIn('msgstr "بدون قاموس"', f.read())
+
+                # اختبار translate-captured مع --glossary
+                with open(os.path.join(gdir, CAPTURED_TEXTS_FILENAME), "w", encoding="utf-8") as f:
+                    f.write("Resume\n")
+                calls.clear()
+                rc3 = cli_main(["translate-captured", gdir, "--skip-inject", "--glossary", custom_gl])
+                self.assertEqual(rc3, 0)
+                self.assertEqual(calls, [])
+                with open(os.path.join(gdir, "ArabicOverride.json"), "r", encoding="utf-8") as f:
+                    ov = json.load(f)
+                self.assertEqual(ov["by_source"]["Resume"], "استئناف مخصص CLI")
+
+            # 2. اختبار واجهة Tkinter للقاموس وزر إنشاء/فتح قاموس اللعبة والحفاظ عليه عند Rollback
+            try:
+                root = tk.Tk()
+            except tk.TclError as exc:
+                self.skipTest(f"تعذر تهيئة Tkinter في هذه البيئة: {exc}")
+            root.withdraw()
+            try:
+                app = TranslatorGUI(root=root, initial_game_dir="")
+                self.assertTrue(app.use_glossary_var.get())
+                app.game_dir_var.set(gdir)
+                app.custom_glossary_var.set(custom_gl)
+                pipe_built = app._get_pipeline()
+                self.assertTrue(pipe_built.use_glossary)
+                self.assertEqual(pipe_built.glossary_path, custom_gl)
+
+                # إنشاء قالب قاموس اللعبة عبر الزر/الدالة
+                created_path = app.open_or_create_game_glossary(open_in_editor=False)
+                self.assertIsNotNone(created_path)
+                self.assertTrue(os.path.isfile(created_path))
+                with open(created_path, "r", encoding="utf-8") as f:
+                    tpl = json.load(f)
+                self.assertIn("exact_ui", tpl)
+                self.assertIn("inline_terms", tpl)
+
+                # تعديل المستخدم للقاموس لا يُستبدل عند الضغط مجدداً ولا يُحذف عند Rollback
+                tpl["exact_ui"]["Resume"] = "قاموس_محفوظ"
+                with open(created_path, "w", encoding="utf-8") as f:
+                    json.dump(tpl, f, ensure_ascii=False)
+                app.open_or_create_game_glossary(open_in_editor=False)
+                with open(created_path, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["exact_ui"]["Resume"], "قاموس_محفوظ")
+
+                app.run_rollback(gdir)
+                self.assertTrue(os.path.isfile(created_path))
+
+                # فحص تقرير الإحصائيات في السجل
+                from core.models import PipelineReport, TranslationStats
+
+                dummy_rep = PipelineReport(
+                    engine=EngineInfo(engine_name="Unity", supported=True, game_dir=gdir),
+                    stats=TranslationStats(total_keys=10, translatable_keys=8, unique_lines=5, glossary_hits=3),
+                    success=True,
+                )
+                log_lines = app._format_report_log_lines(dummy_rep, "تعريب")
+                self.assertTrue(any("من القاموس 3" in ln for ln in log_lines))
+            finally:
+                root.destroy()
+
+    def test_keyboard_letters_keys_combos_and_context_protection(self) -> None:
+        from translators.glossary import GamingGlossary
+
+        glossary = GamingGlossary.load()
+
+        # 1. الحروف المفردة ومفاتيح الوظائف وأزرار التحكم الأساسية عبر exact_ui
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            self.assertEqual(glossary.match_exact_ui(ch), ch)
+            self.assertEqual(glossary.match_exact_ui(ch.lower()), ch)
+        for fn in (f"F{i}" for i in range(1, 13)):
+            self.assertEqual(glossary.match_exact_ui(fn), fn)
+
+        exact_cases = {
+            "left shift": "Left Shift",
+            "Right Shift": "Right Shift",
+            "ctrl": "Ctrl",
+            "Left Ctrl": "Left Ctrl",
+            "Shift": "Shift",
+            "enter": "Enter",
+            "Space": "Space",
+            "Spacebar": "Spacebar",
+            "Tab": "Tab",
+            "Backspace": "Backspace",
+            "Caps Lock": "Caps Lock",
+            "Esc": "Esc",
+            "Page Up": "Page Up",
+            "Page Down": "Page Down",
+            "Print Screen": "Print Screen",
+            "WASD": "WASD",
+            "W / A / S / D": "W / A / S / D",
+            "Numpad 5": "Numpad 5",
+            "Ctrl + Shift": "Ctrl + Shift",
+            "Left Mouse Button": "زر الفأرة الأيسر",
+            "Right Click": "نقر يمين",
+            "Arrow Up": "سهم لأعلى",
+            # الحفاظ على معاني القوائم القائمة وعدم كسر RPG Maker Escape
+            "Return": "رجوع",
+            "Delete": "حذف",
+            "Pause": "إيقاف مؤقت",
+        }
+        for src, expected in exact_cases.items():
+            self.assertEqual(glossary.match_exact_ui(src), expected, f"Failed exact_ui for: {src}")
+        self.assertIsNone(glossary.match_exact_ui("Escape"))
+
+        # 2. حماية الأزرار والاختصارات والحروف السياقية داخل الجمل دون تلويث الكلمات العادية
+        inline_samples = [
+            ("Press Left Shift to sprint", ["Left Shift"]),
+            ("Press [Left Shift] to sprint", ["[Left Shift]"]),
+            ("Hold Ctrl + Shift + S to save", ["Ctrl + Shift + S"]),
+            (" = P/Esc", ["P/Esc"]),
+            (" =  WSAD/Arrows ", ["WSAD"]),
+            (" =  Left mouse", ["زر الفأرة الأيسر"]),
+            ("Press <color=yellow>Enter</color> to continue", ["<color=yellow>", "</color>", "Enter"]),
+            ("Press <b>E</b> to interact", ["<b>", "</b>", "E"]),
+            ("Press A or D to steer", ["A", "D"]),
+            ("Press W, A, S, D to move", ["W", "A", "S", "D"]),
+            ("Use the Shift key to run", ["Shift"]),
+            ("Jump (Space)", ["Space"]),
+            ("Press Escape to pause", ["Escape"]),
+        ]
+        for text, expected_ph in inline_samples:
+            m = mask_line(text)
+            applied, hit = glossary.apply_inline_terms(m)
+            self.assertTrue(hit, f"Expected keyboard inline hit for: {text}")
+            self.assertEqual(applied.placeholders, expected_ph, f"Placeholders mismatch for: {text}")
+            self.assertNotIn("[[[[", applied.masked)
+
+        # عدم التقاط الكلمات الإنجليزية العادية خارج سياق لوحة المفاتيح
+        non_key_sentences = [
+            "Enter your name below.",
+            "Find A Key to unlock the door.",
+            "Press a button to start.",
+            "Space is vast and dark.",
+            "Take a break now.",
+            "It's not my fault.",
+            "You win + 1 point.",
+            "Grade A + B test.",
+        ]
+        for text in non_key_sentences:
+            m = mask_line(text)
+            _, hit = glossary.apply_inline_terms(m)
+            self.assertFalse(hit, f"False positive keyboard match in: {text}")
+
+        # 3. تكامل كامل مع Pipeline على لعبة Godot 4 (عربي منطقي) ولعبة Unity (تشكيل LTR)
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "KbGodotGame")
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "project.godot"), "w", encoding="utf-8") as f:
+                f.write('config_version=5\n[application]\nconfig/name="KbDemo"\n')
+            en_po = os.path.join(gdir, "en.po")
+            with open(en_po, "w", encoding="utf-8") as f:
+                f.write(
+                    'msgid ""\nmsgstr ""\n"Language: en\\n"\n\n'
+                    'msgid "K_SHIFT"\nmsgstr "Left Shift"\n\n'
+                    'msgid "K_COMBO"\nmsgstr "Ctrl + Shift"\n\n'
+                    'msgid "K_ENTER"\nmsgstr "Enter"\n\n'
+                    'msgid "K_W"\nmsgstr "W"\n\n'
+                    'msgid "K_HINT1"\nmsgstr "Hold Left Shift to sprint"\n\n'
+                    'msgid "K_HINT2"\nmsgstr "Press <color=#FF0>Enter</color> to continue"\n\n'
+                    'msgid "K_HINT3"\nmsgstr "Press [Left Shift] or E to interact"\n\n'
+                    'msgid "K_NORMAL"\nmsgstr "Enter your name"\n'
+                )
+
+            sent_lines = []
+
+            def fake_ep(batch_text, ep, sl, tl):
+                lines = batch_text.splitlines()
+                sent_lines.extend(lines)
+                out = []
+                for ln in lines:
+                    out.append(
+                        ln.replace("Hold ", "اضغط باستمرار على ")
+                        .replace(" to sprint", " للركض")
+                        .replace("Press ", "اضغط ")
+                        .replace(" to continue", " للمتابعة")
+                        .replace(" or ", " أو ")
+                        .replace(" to interact", " للتفاعل")
+                        .replace("Enter your name", "أدخل اسمك")
+                    )
+                return "\n".join(out)
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(gdir, skip_inject=True)
+            self.assertTrue(rep.success, rep.errors)
+            # الكلمات المفردة والاختصارات لا تُرسل للمترجم أصلاً
+            self.assertEqual(len(sent_lines), 4)
+            self.assertNotIn("Left Shift", "\n".join(sent_lines))
+            self.assertNotIn("Ctrl + Shift", "\n".join(sent_lines))
+
+            with open(en_po, "r", encoding="utf-8") as f:
+                po_out = f.read()
+            self.assertIn('msgstr "Left Shift"', po_out)
+            self.assertIn('msgstr "Ctrl + Shift"', po_out)
+            self.assertIn('msgstr "Enter"', po_out)
+            self.assertIn('msgstr "W"', po_out)
+            self.assertIn('msgstr "اضغط باستمرار على Left Shift للركض"', po_out)
+            self.assertIn('msgstr "اضغط <color=#FF0>Enter</color> للمتابعة"', po_out)
+            self.assertIn('msgstr "اضغط [Left Shift] أو E للتفاعل"', po_out)
+            self.assertIn('msgstr "أدخل اسمك"', po_out)
+
+            # السماح بتخصيص ترجمة زر معين عبر قاموس اللعبة المخصص فوق الافتراضي
+            game_gl = os.path.join(BackupManager.get_state_dir(gdir), "glossary.json")
+            os.makedirs(os.path.dirname(game_gl), exist_ok=True)
+            with open(game_gl, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "exact_ui": {"Enter": "إدخال"},
+                        "inline_terms": {"Left Shift": "Shift الأيسر"},
+                    },
+                    f,
+                    ensure_ascii=False,
+                )
+            rep2 = pipe.translate(gdir, skip_inject=True)
+            self.assertTrue(rep2.success, rep2.errors)
+            with open(en_po, "r", encoding="utf-8") as f:
+                po_out2 = f.read()
+            self.assertIn('msgstr "إدخال"', po_out2)
+            self.assertIn('msgstr "اضغط باستمرار على Shift الأيسر للركض"', po_out2)
+
 
 
 if __name__ == "__main__":
