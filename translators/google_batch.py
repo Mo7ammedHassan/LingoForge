@@ -124,6 +124,7 @@ class GoogleBatchTranslator(TranslatorProvider):
         source_lang: str,
         target_lang: str,
         endpoint_idx_ref: List[int],
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[str]:
         if not lines:
             return []
@@ -133,6 +134,8 @@ class GoogleBatchTranslator(TranslatorProvider):
         last_error: Optional[Exception] = None
 
         for attempt in range(max_attempts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise TranslationInterruptedError(0, 0)
             ep = self.ENDPOINTS[endpoint_idx_ref[0] % len(self.ENDPOINTS)]
             try:
                 translated_raw = self._endpoint_caller(batch_text, ep, source_lang, target_lang)
@@ -147,20 +150,34 @@ class GoogleBatchTranslator(TranslatorProvider):
 
                 # الانقسام الثنائي التلقائي عند اختلاف عدد الأسطر من المترجم
                 mid = len(lines) // 2
-                left = self._translate_batch_with_retry(lines[:mid], source_lang, target_lang, endpoint_idx_ref)
-                right = self._translate_batch_with_retry(lines[mid:], source_lang, target_lang, endpoint_idx_ref)
+                left = self._translate_batch_with_retry(
+                    lines[:mid], source_lang, target_lang, endpoint_idx_ref, cancel_event=cancel_event
+                )
+                right = self._translate_batch_with_retry(
+                    lines[mid:], source_lang, target_lang, endpoint_idx_ref, cancel_event=cancel_event
+                )
                 return left + right
 
+            except TranslationInterruptedError:
+                raise
             except urllib.error.HTTPError as exc:
                 last_error = exc
                 endpoint_idx_ref[0] += 1
                 wait = min(30.0, 1.5 * (2 ** min(attempt, 4)))
-                time.sleep(wait)
+                if cancel_event is not None:
+                    if cancel_event.wait(wait):
+                        raise TranslationInterruptedError(0, 0) from exc
+                else:
+                    time.sleep(wait)
             except Exception as exc:
                 last_error = exc
                 endpoint_idx_ref[0] += 1
                 wait = min(20.0, 1.0 * (2 ** min(attempt, 4)))
-                time.sleep(wait)
+                if cancel_event is not None:
+                    if cancel_event.wait(wait):
+                        raise TranslationInterruptedError(0, 0) from exc
+                else:
+                    time.sleep(wait)
 
         raise RuntimeError(f"فشلت الترجمة بعد {max_attempts} محاولات: {last_error}")
 
@@ -292,7 +309,11 @@ class GoogleBatchTranslator(TranslatorProvider):
                         raise TranslationInterruptedError(completed_in_job, total_in_job)
 
                     out_lines = self._translate_batch_with_retry(
-                        batch, source_lang, target_lang, endpoint_idx_ref
+                        batch,
+                        source_lang,
+                        target_lang,
+                        endpoint_idx_ref,
+                        cancel_event=cancel_event,
                     )
                     batch_pairs = list(zip(batch, out_lines))
                     for src, dst in batch_pairs:
@@ -321,6 +342,8 @@ class GoogleBatchTranslator(TranslatorProvider):
                                 raise TranslationInterruptedError(completed_in_job, total_in_job)
                         else:
                             time.sleep(self.inter_batch_delay)
+            except TranslationInterruptedError as exc:
+                raise TranslationInterruptedError(completed_in_job, total_in_job) from exc
             except KeyboardInterrupt as exc:
                 raise TranslationInterruptedError(completed_in_job, total_in_job) from exc
 

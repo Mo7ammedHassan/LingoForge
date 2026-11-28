@@ -216,25 +216,45 @@ def _detect_localization_systems(
             except OSError:
                 pass
 
-    meta_blob = b""
-    if il2cpp_metadata_path and os.path.isfile(il2cpp_metadata_path):
-        try:
-            with open(il2cpp_metadata_path, "rb") as f:
-                meta_blob = f.read(16 * 1024 * 1024).lower()
-        except OSError:
-            pass
-
     joined_text = "\n".join(corpus_chunks)
-    detected: List[str] = []
+    detected_set: set = set()
+    unmatched: List[Tuple[str, Tuple[bytes, ...]]] = []
     for sys_name, markers in _LOCALIZATION_SYSTEM_SIGNATURES:
         matched = any(m in joined_text for m in markers)
-        if not matched and meta_blob:
-            matched = any(m.encode("ascii") in meta_blob for m in markers)
         if not matched and sys_name == "Addressables" and has_aa_catalog:
             matched = True
         if matched:
-            detected.append(sys_name)
-    return detected
+            detected_set.add(sys_name)
+        else:
+            unmatched.append((sys_name, tuple(m.encode("ascii") for m in markers)))
+
+    if unmatched and il2cpp_metadata_path and os.path.isfile(il2cpp_metadata_path):
+        max_total = 16 * 1024 * 1024
+        chunk_sz = 2 * 1024 * 1024
+        overlap = 64
+        try:
+            with open(il2cpp_metadata_path, "rb") as f:
+                read_total = 0
+                tail = b""
+                while read_total < max_total and unmatched:
+                    to_read = min(chunk_sz, max_total - read_total)
+                    raw_chunk = f.read(to_read)
+                    if not raw_chunk:
+                        break
+                    read_total += len(raw_chunk)
+                    buf_low = (tail + raw_chunk).lower()
+                    still_unmatched: List[Tuple[str, Tuple[bytes, ...]]] = []
+                    for sys_name, b_markers in unmatched:
+                        if any(bm in buf_low for bm in b_markers):
+                            detected_set.add(sys_name)
+                        else:
+                            still_unmatched.append((sys_name, b_markers))
+                    unmatched = still_unmatched
+                    tail = raw_chunk[-overlap:] if len(raw_chunk) >= overlap else raw_chunk
+        except OSError:
+            pass
+
+    return [sys_name for sys_name, _ in _LOCALIZATION_SYSTEM_SIGNATURES if sys_name in detected_set]
 
 
 def _detect_risk_warnings(abs_dir: str, data_dir: Optional[str]) -> List[str]:

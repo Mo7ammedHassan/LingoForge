@@ -2,6 +2,7 @@
 """استخراج نصوص التعريب من ملفات أصول Unity المعبأة (.assets) بدون تعديلها."""
 
 import base64
+import bisect
 from collections import Counter, OrderedDict
 import csv
 from dataclasses import dataclass, field
@@ -1419,23 +1420,35 @@ def _decode_unityfs_blocks_and_nodes(
     return blocks, wanted_nodes
 
 
+_UNITYFS_BLOCK_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
 def _assemble_unityfs_nodes(
     blocks: List[Tuple[int, int, int, int, int]],
     wanted_nodes: List[Tuple[str, int, int]],
     read_block_fn,
 ) -> List[Tuple[str, bytes]]:
-    """تجميع العقد المطلوبة من الكتل الضرورية فقط باستخدام دالة قراءة مرنة (ذاكرة أو ملف)."""
-    block_cache: Dict[int, bytes] = {}
+    """تجميع العقد المطلوبة من الكتل الضرورية فقط باستخدام دالة قراءة مرنة وكاش محدود الحجم."""
+    block_cache: "OrderedDict[int, bytes]" = OrderedDict()
+    cache_bytes = 0
+    block_ends = [b_u_off + b_u_sz for b_u_off, b_u_sz, _, _, _ in blocks]
     extracted: List[Tuple[str, bytes]] = []
     for n_name, n_off, n_sz in wanted_nodes:
         out = bytearray()
         n_end = n_off + n_sz
         failed = False
-        for b_idx, (b_u_off, b_u_sz, b_c_off, b_c_sz, b_flags) in enumerate(blocks):
+        start_idx = bisect.bisect_right(block_ends, n_off)
+        for b_idx in range(start_idx, len(blocks)):
+            b_u_off, b_u_sz, b_c_off, b_c_sz, b_flags = blocks[b_idx]
+            if b_u_off >= n_end:
+                break
             b_u_end = b_u_off + b_u_sz
-            if b_u_end <= n_off or b_u_off >= n_end:
+            if b_u_end <= n_off:
                 continue
-            if b_idx not in block_cache:
+            if b_idx in block_cache:
+                block_cache.move_to_end(b_idx)
+                dec_blk = block_cache[b_idx]
+            else:
                 raw_blk = read_block_fn(b_c_off, b_c_sz)
                 if raw_blk is None or len(raw_blk) != b_c_sz:
                     failed = True
@@ -1454,8 +1467,13 @@ def _assemble_unityfs_nodes(
                 else:
                     failed = True
                     break
-                block_cache[b_idx] = dec
-            dec_blk = block_cache[b_idx]
+                dec_blk = dec
+                block_cache[b_idx] = dec_blk
+                block_cache.move_to_end(b_idx)
+                cache_bytes += len(dec_blk)
+                while cache_bytes > _UNITYFS_BLOCK_CACHE_MAX_BYTES and len(block_cache) > 1:
+                    _, evicted = block_cache.popitem(last=False)
+                    cache_bytes -= len(evicted)
             s = max(0, n_off - b_u_off)
             e = min(len(dec_blk), n_end - b_u_off)
             if e > s:

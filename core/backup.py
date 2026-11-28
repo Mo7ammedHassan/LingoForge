@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import stat
 from typing import Dict, List, Optional, Tuple
 
 
@@ -14,6 +15,15 @@ ARABIC_CHARS_RE = re.compile(r"[\u0600-\u06FF\uFE70-\uFEFF]")
 TEXT_EXTENSIONS = {".json", ".csv", ".tsv", ".xml", ".ini", ".po", ".pot", ".txt", ".bytes", ".yaml", ".yml"}
 COMMIT_TMP_SUFFIX = ".arabic_commit.tmp"
 RESTORE_TMP_SUFFIX = ".restore.tmp"
+
+
+def _ensure_writable_if_exists(path: str) -> None:
+    """إزالة سمة القراءة فقط مؤقتاً قبل الاستبدال أو الحذف على ويندوز."""
+    if os.path.exists(path):
+        try:
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        except OSError:
+            pass
 
 
 def atomic_write_bytes(file_path: str, data: bytes, tmp_suffix: str = ".tmp") -> None:
@@ -28,6 +38,7 @@ def atomic_write_bytes(file_path: str, data: bytes, tmp_suffix: str = ".tmp") ->
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        _ensure_writable_if_exists(abs_dst)
         os.replace(tmp_path, abs_dst)
     except Exception:
         if os.path.exists(tmp_path):
@@ -56,6 +67,7 @@ def atomic_write_text(
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        _ensure_writable_if_exists(abs_dst)
         os.replace(tmp_path, abs_dst)
     except Exception:
         if os.path.exists(tmp_path):
@@ -87,6 +99,7 @@ def atomic_copy_file(src_path: str, dst_path: str, tmp_suffix: str = ".tmp") -> 
             shutil.copystat(abs_src, tmp_path)
         except OSError:
             pass
+        _ensure_writable_if_exists(abs_dst)
         os.replace(tmp_path, abs_dst)
     except Exception:
         if os.path.exists(tmp_path):
@@ -211,6 +224,21 @@ class BackupManager:
         )
 
     @classmethod
+    def make_manifest_key(cls, game_dir: str, target_path: str) -> Tuple[str, str]:
+        """إرجاع (مفتاح السجل, المسار النسبي للنسخة الداخلية) مع دعم المسارات خارج مجلد اللعبة."""
+        abs_game = os.path.abspath(game_dir)
+        abs_target = os.path.abspath(target_path)
+        try:
+            rel = os.path.relpath(abs_target, abs_game)
+            if rel != ".." and not rel.startswith(".." + os.sep) and not os.path.isabs(rel):
+                return rel, rel
+        except ValueError:
+            pass
+        digest = hashlib.sha1(os.path.normcase(abs_target).encode("utf-8")).hexdigest()[:12]
+        internal_rel = os.path.join("_external", f"{digest}_{os.path.basename(abs_target)}")
+        return abs_target, internal_rel
+
+    @classmethod
     def backup_file(cls, game_dir: str, target_path: str) -> Tuple[Optional[str], List[str]]:
         """إنشاء نسخة احتياطية آمنة مع منع الكتابة فوق ملف .bak أصلي بنسخة معرّبة."""
         warnings: List[str] = []
@@ -219,9 +247,10 @@ class BackupManager:
         if not os.path.exists(abs_target):
             raise FileNotFoundError(f"الملف غير موجود لأخذ نسخة احتياطية: {abs_target}")
 
-        rel_path = os.path.relpath(abs_target, abs_game)
+        rel_path, internal_rel = cls.make_manifest_key(abs_game, abs_target)
+        is_external = os.path.isabs(rel_path)
         bak_path = abs_target + ".bak"
-        internal_backup_path = os.path.join(cls.get_state_dir(abs_game), "backups", rel_path)
+        internal_backup_path = os.path.join(cls.get_state_dir(abs_game), "backups", internal_rel)
         os.makedirs(os.path.dirname(internal_backup_path), exist_ok=True)
 
         manifest = cls.load_manifest(abs_game)
@@ -234,7 +263,11 @@ class BackupManager:
             )
 
         chosen_backup: Optional[str] = None
-        if os.path.exists(bak_path):
+        if is_external:
+            if rel_path not in files_map or not os.path.exists(internal_backup_path):
+                atomic_copy_file(abs_target, internal_backup_path)
+            chosen_backup = internal_backup_path
+        elif os.path.exists(bak_path):
             # لا نكتب أبداً فوق ملف .bak موجود مسبقاً لحماية النسخة الإنجليزية الأصلية
             chosen_backup = bak_path
             if not os.path.exists(internal_backup_path) and not is_file_likely_arabic(bak_path):
@@ -272,7 +305,7 @@ class BackupManager:
         """تسجيل ملف مضاف حديثاً (لم يكن موجوداً أصلاً) ليُحذف عند الاسترجاع الكامل."""
         abs_game = os.path.abspath(game_dir)
         abs_created = os.path.abspath(created_path)
-        rel_path = os.path.relpath(abs_created, abs_game)
+        rel_path, _ = cls.make_manifest_key(abs_game, abs_created)
 
         manifest = cls.load_manifest(abs_game)
         files_map = manifest.setdefault("files", {})
@@ -316,7 +349,7 @@ class BackupManager:
 
         active_created: List[str] = []
         for rel_path in manifest.get("created_files", []):
-            target = os.path.join(abs_game, rel_path)
+            target = rel_path if os.path.isabs(rel_path) else os.path.join(abs_game, rel_path)
             if os.path.exists(target):
                 active_created.append(rel_path)
 
@@ -344,7 +377,9 @@ class BackupManager:
 
         remaining_files: Dict = {}
         for rel_path, meta in files_map.items():
-            orig_path = meta.get("original_path") or os.path.join(abs_game, rel_path)
+            orig_path = meta.get("original_path") or (
+                rel_path if os.path.isabs(rel_path) else os.path.join(abs_game, rel_path)
+            )
             candidates = [meta.get("backup_path"), meta.get("internal_backup_path")]
             src = next((p for p in candidates if p and os.path.exists(p)), None)
             if not src:
@@ -357,9 +392,10 @@ class BackupManager:
 
         remaining_created: List[str] = []
         for rel_path in created_list:
-            target = os.path.join(abs_game, rel_path)
+            target = rel_path if os.path.isabs(rel_path) else os.path.join(abs_game, rel_path)
             if os.path.exists(target):
                 try:
+                    _ensure_writable_if_exists(target)
                     os.remove(target)
                     restored.append(f"حذف (مضاف): {rel_path}")
                 except OSError as exc:
@@ -531,7 +567,10 @@ class TransactionJournal:
     @classmethod
     def recover_if_interrupted_commit(cls, game_dir: str) -> Tuple[bool, List[str], List[str]]:
         abs_game = os.path.abspath(game_dir)
+        state_dir = BackupManager.get_state_dir(abs_game)
         session = cls.load_session(abs_game)
+        if not session and not os.path.isdir(state_dir):
+            return False, [], []
 
         # تنظيف أي ملفات مؤقتة عالقة خارج .arabic_translator حتى لو لم يكن هناك سجل نشط
         for root, dirs, files in os.walk(abs_game):

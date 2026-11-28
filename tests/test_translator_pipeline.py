@@ -108,6 +108,61 @@ class ProtectorTests(unittest.TestCase):
         self.assertIn("</color>", unmasked)
         self.assertTrue(unmasked.startswith("  ") and unmasked.endswith("  "))
 
+    def test_url_domain_and_email_protection(self):
+        pos_cases = [
+            ("(Itch.io)", "([[[0]]])", ["Itch.io"]),
+            ("(APP PAGE link,  Itch.io)", "(APP PAGE link,  [[[0]]])", ["Itch.io"]),
+            ("Update, Suggest, Rate on Itch.io", "Update, Suggest, Rate on [[[0]]]", ["Itch.io"]),
+            (
+                "Visit https://capericonic.itch.io/survatory!",
+                "Visit [[[0]]]!",
+                ["https://capericonic.itch.io/survatory"],
+            ),
+            (
+                "Go to www.example.com/path?a=1.",
+                "Go to [[[0]]].",
+                ["www.example.com/path?a=1"],
+            ),
+            (
+                "Contact support@example.com for help.",
+                "Contact [[[0]]] for help.",
+                ["support@example.com"],
+            ),
+            (
+                "Join discord.gg/abc123!",
+                "Join [[[0]]]!",
+                ["discord.gg/abc123"],
+            ),
+            (
+                "[url=https://example.com]Info[/url]",
+                "[[[0]]]Info[[[1]]]",
+                ["[url=https://example.com]", "[/url]"],
+            ),
+        ]
+        for orig, exp_masked, exp_ph in pos_cases:
+            masked = mask_line(orig)
+            self.assertEqual(masked.masked, exp_masked, f"Failed mask for: {orig}")
+            self.assertEqual(masked.placeholders, exp_ph, f"Failed placeholders for: {orig}")
+            unmasked, repairs = unmask_line(
+                masked.masked, masked.placeholders, masked.lead_ws, masked.trail_ws
+            )
+            self.assertEqual(repairs, 0)
+            self.assertEqual(unmasked, orig)
+
+        neg_cases = [
+            "Hello.World",
+            "Wait.Info",
+            "Done.App",
+            "Save.Game",
+            "config.com.bak",
+            "v1.0",
+        ]
+        for orig in neg_cases:
+            masked = mask_line(orig)
+            self.assertEqual(masked.placeholders, [], f"False positive domain match for: {orig}")
+            self.assertEqual(masked.masked, orig)
+
+
 
 class ShaperTests(unittest.TestCase):
     def test_shaping_lam_alef_paired_tags_and_ltr(self):
@@ -3142,7 +3197,7 @@ class UnrealEngineTests(unittest.TestCase):
             ar_locres = parse_locres_bytes(extracted[2])
             self.assertEqual(ar_locres.version, 3)
             self.assertEqual(ar_locres.namespaces[0].entries[0].text, "ابدأ المغامرة")
-            self.assertEqual(ar_locres.namespaces[0].entries[1].text, "خروج من اللعبة")
+            self.assertEqual(ar_locres.namespaces[0].entries[1].text, "الخروج من اللعبة")
             # عدم التشبيك (harfBuzz أصلي في UE) + حماية الوسوم والمتغيرات
             self.assertEqual(ar_locres.namespaces[1].entries[0].text, "<Bold>مرحباً</> {PlayerName}!")
             self.assertEqual(ar_locres.namespaces[2].entries[0].text, "/Game/UI/MainMenu")
@@ -4275,7 +4330,7 @@ class UnrealPakYamlAndGodotRootResolutionTests(unittest.TestCase):
             parsed_yaml = {k: v for _, k, v in YamlFormatHandler().load(yaml_tmp).entries}
             parsed_yml = {k: v for _, k, v in YamlFormatHandler().load(yml_tmp).entries}
             self.assertEqual(parsed_yaml["ui.start"], "ابدأ الرحلة")
-            self.assertEqual(parsed_yaml["ui.quit"], "إنهاء اللعبة")
+            self.assertEqual(parsed_yaml["ui.quit"], "الخروج من اللعبة")
             self.assertEqual(parsed_yml["quest.intro"], "تحدث إلى الحارس، {PlayerName}.")
 
             os.remove(yaml_tmp)
@@ -8252,7 +8307,7 @@ class GodotPckV3V4AndDialogicTests(unittest.TestCase):
             self.assertIn('msgid "Play"', menu_po_txt)
             self.assertIn('msgstr "لعب"', menu_po_txt)
             self.assertIn('msgid "Exit game"', menu_po_txt)
-            self.assertIn('msgstr "خروج من اللعبة"', menu_po_txt)
+            self.assertIn('msgstr "الخروج من اللعبة"', menu_po_txt)
             self.assertIn('msgid "Start now"', menu_po_txt)
             self.assertNotIn("FirstButton", menu_po_txt)
             self.assertNotIn("Empezar ahora", menu_po_txt)
@@ -10574,6 +10629,524 @@ class GamingGlossaryAndCustomDictionaryTests(unittest.TestCase):
             self.assertIn('msgstr "إدخال"', po_out2)
             self.assertIn('msgstr "اضغط باستمرار على Shift الأيسر للركض"', po_out2)
 
+    def test_survatory_glossary_and_keybind_list_protection(self) -> None:
+        from translators.glossary import GamingGlossary
+
+        glossary = GamingGlossary.load()
+
+        expected_exact = {
+            "Exit Game": "الخروج من اللعبة",
+            "Exit to Main Menu": "الخروج إلى القائمة الرئيسية",
+            "Exit to Menu": "الخروج إلى القائمة",
+            "Exit to Title": "الخروج إلى شاشة البداية",
+            "Quit to Title": "الخروج إلى شاشة البداية",
+            "External Link": "رابط خارجي",
+            "I Agree": "أوافق",
+            "I Disagree": "لا أوافق",
+            "Properties": "الخصائص",
+            "Stamina": "القدرة على التحمل",
+        }
+        for src, expected in expected_exact.items():
+            self.assertEqual(glossary.match_exact_ui(src), expected, f"Failed exact_ui for: {src}")
+
+        keybind_pos = [
+            ("F - Torch", "[[[0]]] - Torch", ["F"]),
+            ("P - Hide / Show Properties Pannel", "[[[0]]] - Hide / Show Properties Pannel", ["P"]),
+            ("E: Interact", "[[[0]]]: Interact", ["E"]),
+            ("[F] - Torch", "[[[0]]] - Torch", ["[F]"]),
+            ("<b>F</b> - Torch", "[[[0]]][[[2]]][[[1]]] - Torch", ["<b>", "</b>", "F"]),
+            ("I - Inventory", "[[[0]]] - Inventory", ["I"]),
+            ("Shift - Sprint", "[[[0]]] - Sprint", ["Shift"]),
+            ("Torch - F", "Torch - [[[0]]]", ["F"]),
+            ("Sprint: Shift", "Sprint: [[[0]]]", ["Shift"]),
+        ]
+        for text, exp_masked, exp_ph in keybind_pos:
+            m = mask_line(text)
+            applied, hit = glossary.apply_inline_terms(m)
+            self.assertTrue(hit, f"Expected keybind hit for: {text}")
+            self.assertEqual(applied.masked, exp_masked, f"Masked mismatch for: {text}")
+            self.assertEqual(applied.placeholders, exp_ph, f"Placeholders mismatch for: {text}")
+
+        keybind_neg = [
+            "I - I didn't mean to!",
+            "I - what?",
+            "A - a monster!",
+            "S - stop!",
+            "W - What?!",
+            "X-Ray scan",
+            "E-Mail address",
+            "T-Shirt",
+            "Chapter 1: Escape",
+            "Mission: Space",
+            "Home - Settings",
+            "Control - Panel",
+        ]
+        for text in keybind_neg:
+            m = mask_line(text)
+            _, hit = glossary.apply_inline_terms(m)
+            self.assertFalse(hit, f"False positive keybind match for: {text}")
+
+        # تحقق تكاملي عبر Pipeline: (Itch.io) يُترك بدون ترجمة، Exit Game من القاموس، و F/P محميان
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "SurvatoryKeybindDemo")
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "project.godot"), "w", encoding="utf-8") as f:
+                f.write('config_version=5\n[application]\nconfig/name="KeybindDemo"\n')
+            en_po = os.path.join(gdir, "en.po")
+            with open(en_po, "w", encoding="utf-8") as f:
+                f.write(
+                    'msgid ""\nmsgstr ""\n"Language: en\\n"\n\n'
+                    'msgid "M_ITCH"\nmsgstr "(Itch.io)"\n\n'
+                    'msgid "M_EXIT"\nmsgstr "Exit Game"\n\n'
+                    'msgid "M_TORCH"\nmsgstr "F - Torch"\n\n'
+                    'msgid "M_PANEL"\nmsgstr "P - Hide / Show Properties Pannel"\n\n'
+                    'msgid "M_RATE"\nmsgstr "Update, Suggest, Rate on Itch.io"\n'
+                )
+
+            sent_lines = []
+
+            def fake_ep(batch_text, ep, sl, tl):
+                lines = batch_text.splitlines()
+                sent_lines.extend(lines)
+                out = []
+                for ln in lines:
+                    out.append(
+                        ln.replace(" - Torch", " - الشعلة")
+                        .replace(" - Hide / Show Properties Pannel", " - إخفاء / إظهار لوحة الخصائص")
+                        .replace("Update, Suggest, Rate on ", "تحديث واقتراح وتقييم على ")
+                    )
+                return "\n".join(out)
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(gdir, skip_inject=True)
+            self.assertTrue(rep.success, rep.errors)
+
+            sent_joined = "\n".join(sent_lines)
+            self.assertNotIn("Itch.io", sent_joined)
+            self.assertNotIn("Exit Game", sent_joined)
+            self.assertEqual(len(sent_lines), 3)
+
+            with open(en_po, "r", encoding="utf-8") as f:
+                po_out = f.read()
+            self.assertIn('msgstr "(Itch.io)"', po_out)
+            self.assertIn('msgstr "الخروج من اللعبة"', po_out)
+            self.assertIn('msgstr "F - الشعلة"', po_out)
+            self.assertIn('msgstr "P - إخفاء / إظهار لوحة الخصائص"', po_out)
+            self.assertIn('msgstr "تحديث واقتراح وتقييم على Itch.io"', po_out)
+
+
+class LiveActivityStatusBarTests(unittest.TestCase):
+    def test_pipeline_scan_and_translate_emit_expected_status_stages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            unity_dir = os.path.join(tmp, "StatusGame")
+            managed = os.path.join(unity_dir, "MyGame_Data", "Managed")
+            lang_dir = os.path.join(unity_dir, "MyGame_Data", "StreamingAssets", "Localization")
+            os.makedirs(managed)
+            os.makedirs(lang_dir)
+
+            with open(os.path.join(unity_dir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ")
+
+            en_path = os.path.join(lang_dir, "English.json")
+            with open(en_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "Greeting": "Welcome hero to the realm",
+                        "Play": "New Game",
+                        "Options": "Options",
+                        "Audio": "Audio Settings",
+                        "Quit": "Quit",
+                    },
+                    f,
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(
+                    inter_batch_delay=0.0,
+                    endpoint_caller=lambda bt, ep, s, t: "\n".join(
+                        "مترجم:" + ln for ln in bt.splitlines()
+                    ),
+                )
+            )
+
+            scan_events = []
+            scan_rep = pipe.scan(
+                unity_dir,
+                status_cb=lambda stage, detail: scan_events.append((stage, detail)),
+            )
+            self.assertTrue(scan_rep.success)
+            self.assertEqual([st for st, _ in scan_events], ["detect", "scan", "select"])
+            self.assertTrue(all(detail for _, detail in scan_events))
+
+            tr_events = []
+            tr_rep = pipe.translate(
+                unity_dir,
+                skip_inject=True,
+                status_cb=lambda stage, detail: tr_events.append((stage, detail)),
+            )
+            self.assertTrue(tr_rep.success)
+            tr_stages = [st for st, _ in tr_events]
+            for expected in ("detect", "scan", "select", "glossary", "read", "extract", "translate", "stage", "commit"):
+                self.assertIn(expected, tr_stages)
+            self.assertTrue(any("English.json" in detail for st, detail in tr_events if st == "read"))
+            self.assertTrue(any("English.json" in detail for st, detail in tr_events if st == "extract"))
+
+    def test_gui_activity_bar_updates_stages_and_resets_determinate_mode(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"تعذر تهيئة Tkinter في هذه البيئة: {exc}")
+
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                unity_dir = os.path.join(tmp, "GuiStatusGame")
+                managed = os.path.join(unity_dir, "MyGame_Data", "Managed")
+                lang_dir = os.path.join(unity_dir, "MyGame_Data", "StreamingAssets", "Localization")
+                os.makedirs(managed)
+                os.makedirs(lang_dir)
+
+                with open(os.path.join(unity_dir, "MyGame.exe"), "wb") as f:
+                    f.write(_make_minimal_x64_pe())
+                with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                    f.write(b"MZ")
+
+                en_path = os.path.join(lang_dir, "English.json")
+                with open(en_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {
+                            "Greeting": "Welcome hero to the realm",
+                            "Play": "New Game",
+                            "Options": "Options",
+                            "Audio": "Audio Settings",
+                            "Quit": "Quit",
+                        },
+                        f,
+                    )
+
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(
+                        inter_batch_delay=0.0,
+                        endpoint_caller=lambda bt, ep, s, t: "\n".join(
+                            "عربي:" + ln for ln in bt.splitlines()
+                        ),
+                    )
+                )
+                app = TranslatorGUI(root=root, initial_game_dir="", pipeline=pipe)
+                app.inject_var.set(False)
+                self.assertEqual(app.stage_badge_var.get(), "جاهز")
+
+                seen_badges = []
+                orig_set_status = app._set_activity_status
+
+                def _spy_status(stage, detail, progress_value=None):
+                    orig_set_status(stage, detail, progress_value=progress_value)
+                    seen_badges.append((stage, app.stage_badge_var.get(), app.progress_text_var.get()))
+
+                with patch.object(app, "_set_activity_status", side_effect=_spy_status):
+                    scan_rep = app.run_scan(unity_dir)
+                    self.assertTrue(scan_rep.success)
+                    self.assertEqual(app.stage_badge_var.get(), "مكتمل")
+                    self.assertFalse(app._progress_indeterminate)
+                    self.assertEqual(str(app.progress_bar.cget("mode")), "determinate")
+
+                    seen_badges.clear()
+                    tr_rep = app.run_translate_sync(unity_dir)
+                    self.assertTrue(tr_rep.success)
+                    self.assertEqual(app.stage_badge_var.get(), "مكتمل")
+                    self.assertFalse(app._progress_indeterminate)
+                    self.assertEqual(str(app.progress_bar.cget("mode")), "determinate")
+                    self.assertEqual(float(app.progress_bar["value"]), 100.0)
+
+                    observed_stages = [st for st, _, _ in seen_badges]
+                    for expected in ("detect", "scan", "select", "read", "extract", "translate", "stage", "commit", "done"):
+                        self.assertIn(expected, observed_stages)
+        finally:
+            root.destroy()
+
+    def test_pipeline_report_to_dict_and_from_dict_roundtrip(self):
+        from core.models import CandidateFile, InjectionResult, PipelineReport, TranslationStats
+
+        cand_a = CandidateFile(
+            path="C:/Game/en.json",
+            relative_path="en.json",
+            format_name="json",
+            score=92,
+            reasons=["+30 english file", "UI keys"],
+            dll_matched=True,
+            contains_arabic=False,
+            total_entries=10,
+            translatable_entries=8,
+            skip_backup=False,
+        )
+        cand_b = CandidateFile(
+            path="C:/Game/extra.csv",
+            relative_path="extra.csv",
+            format_name="csv",
+            score=70,
+            reasons=["secondary"],
+            total_entries=4,
+            translatable_entries=3,
+        )
+        original = PipelineReport(
+            engine=EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir="C:/Game",
+                architecture="x64",
+                scripting_backend="Mono",
+                has_tmp=True,
+                unity_version="2022.3.1f1",
+                localization_systems=["Unity.Localization"],
+                risk_warnings=["warn-a"],
+            ),
+            candidates=[cand_a, cand_b],
+            selected_file=cand_a,
+            selected_files=[cand_a, cand_b],
+            dll_hints=["LanguageFiles/{0}.json"],
+            stats=TranslationStats(total_keys=14, translatable_keys=11, unique_lines=9, glossary_hits=2),
+            injection=InjectionResult(success=True, method="doorstop", compiled_dll="inj.dll", output_files=["a.dll"], message="ok"),
+            warnings=["w1"],
+            errors=[],
+            success=True,
+            interrupted=False,
+        )
+
+        payload = json.loads(json.dumps(original.to_dict(), ensure_ascii=False))
+        restored = PipelineReport.from_dict(payload)
+        self.assertEqual(restored, original)
+
+    def test_scan_worker_subprocess_streams_json_status_and_done_report(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unity_dir = os.path.join(tmp, "WorkerScanGame")
+            managed = os.path.join(unity_dir, "MyGame_Data", "Managed")
+            lang_dir = os.path.join(unity_dir, "MyGame_Data", "StreamingAssets", "Localization")
+            os.makedirs(managed)
+            os.makedirs(lang_dir)
+
+            with open(os.path.join(unity_dir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ")
+            with open(os.path.join(lang_dir, "English.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "Greeting": "Welcome hero to the realm",
+                        "Play": "New Game",
+                        "Options": "Options",
+                        "Audio": "Audio Settings",
+                        "Quit": "Quit",
+                    },
+                    f,
+                )
+
+            main_py = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "main.py")
+            )
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            proc = subprocess.run(
+                [sys.executable, main_py, "scan-worker", unity_dir],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            events = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+            stages = [ev["stage"] for ev in events if ev.get("type") == "status"]
+            self.assertEqual(stages, ["detect", "scan", "select"])
+            done_events = [ev for ev in events if ev.get("type") == "done"]
+            self.assertEqual(len(done_events), 1)
+            from core.models import PipelineReport
+
+            report = PipelineReport.from_dict(done_events[0]["report"])
+            self.assertTrue(report.success)
+            self.assertEqual(report.engine.engine_name, "Unity")
+            self.assertIsNotNone(report.selected_file)
+            self.assertIn("English.json", report.selected_file.relative_path)
+
+
+
+class PerformanceAndSafetyHardeningTests(unittest.TestCase):
+    """اختبارات التحسينات والأمان لمنع التعلّق وتسريع الفحص دون الإخلال بالدقة."""
+
+    def test_google_batch_retry_interrupts_immediately_on_cancel_event(self) -> None:
+        import io
+        import time
+        import urllib.error
+        from translators.google_batch import GoogleBatchTranslator, TranslationInterruptedError
+
+        calls = 0
+
+        def always_429(batch_text, ep, sl, tl):
+            nonlocal calls
+            calls += 1
+            raise urllib.error.HTTPError(
+                url="https://example.invalid",
+                code=429,
+                msg="Too Many Requests",
+                hdrs={},
+                fp=io.BytesIO(b""),
+            )
+
+        cancel_ev = threading.Event()
+        timer = threading.Timer(0.08, cancel_ev.set)
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            tr = GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=always_429)
+            with self.assertRaises(TranslationInterruptedError):
+                tr.translate_lines(["Hello world"], cancel_event=cancel_ev)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.7)
+        self.assertEqual(calls, 1)
+
+
+    def test_gui_async_rollback_and_translate_worker_subprocess(self) -> None:
+        import subprocess
+        import time
+        from core.models import PipelineReport
+        from ui.gui import TranslatorGUI
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"تعذر تهيئة Tkinter في هذه البيئة: {exc}")
+
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                unity_dir = os.path.join(tmp, "AsyncGuiGame")
+                managed = os.path.join(unity_dir, "MyGame_Data", "Managed")
+                loc_dir = os.path.join(unity_dir, "MyGame_Data", "StreamingAssets", "Localization")
+                os.makedirs(managed, exist_ok=True)
+                os.makedirs(loc_dir, exist_ok=True)
+                with open(os.path.join(unity_dir, "MyGame.exe"), "wb") as f:
+                    f.write(_make_minimal_x64_pe())
+                with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                    f.write(b"MZ")
+                en_path = os.path.join(loc_dir, "English.json")
+                orig_json = {
+                    "Play": "New Game",
+                    "Continue": "Continue",
+                    "Options": "Options",
+                    "Audio": "Audio Settings",
+                    "Quit": "Quit",
+                }
+                with open(en_path, "w", encoding="utf-8") as f:
+                    json.dump(orig_json, f)
+
+                def fake_ep(batch_text, ep, sl, tl):
+                    return "\n".join("ع:" + ln for ln in batch_text.splitlines())
+
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+                )
+                rep = pipe.translate(unity_dir, skip_inject=True)
+                self.assertTrue(rep.success)
+                self.assertTrue(BackupManager.get_backup_summary(unity_dir)["has_backup"])
+
+                app = TranslatorGUI(root=root, initial_game_dir="", pipeline=pipe)
+                app.game_dir_var.set(unity_dir)
+                with patch("ui.gui.messagebox.askyesno", return_value=True):
+                    app.on_rollback_click()
+
+                deadline = time.monotonic() + 5.0
+                while app._is_busy and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.02)
+                root.update()
+
+                self.assertFalse(app._is_busy)
+                self.assertFalse(BackupManager.get_backup_summary(unity_dir)["has_backup"])
+                with open(en_path, "r", encoding="utf-8") as f:
+                    self.assertEqual(json.load(f), orig_json)
+
+                # التحقق من إرسال أمر الإيقاف الآمن عبر stdin لعملية العامل الفرعية
+                import io
+                fake_stdin = io.StringIO()
+                fake_proc = type(
+                    "_FakeProc",
+                    (),
+                    {"stdin": fake_stdin, "poll": lambda self: None},
+                )()
+                app._active_worker_proc = fake_proc  # type: ignore[assignment]
+                app._is_busy = True
+                app.on_pause_click()
+                self.assertEqual(fake_stdin.getvalue(), "cancel\n")
+                app._active_worker_proc = None
+                app._is_busy = False
+
+                # التحقق من عامل translate-worker في عملية فرعية مستقلة (--dry-run)
+                main_py = os.path.abspath(
+                    os.path.join(os.path.dirname(__file__), "..", "main.py")
+                )
+                proc = subprocess.run(
+                    [sys.executable, main_py, "translate-worker", unity_dir, "--dry-run"],
+                    cwd=os.path.dirname(main_py),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                events = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+                done_ev = next((ev for ev in events if ev.get("type") == "done"), None)
+                self.assertIsNotNone(done_ev)
+                parsed_rep = PipelineReport.from_dict(done_ev["report"])
+                self.assertTrue(parsed_rep.success)
+                self.assertEqual(parsed_rep.stats.translatable_keys, 5)
+        finally:
+            root.destroy()
+
+    def test_glossary_keyboard_fast_path_matches_legacy_behavior(self) -> None:
+        from arabic.protector import mask_line, unmask_line
+        from translators.glossary import GamingGlossary
+
+        glossary = GamingGlossary(
+            inline_terms={"Atma": "أتما"},
+            protect_keyboard_context=True,
+        )
+        samples = [
+            "Hello brave warrior",
+            "Press E to open the door",
+            "Hold Shift + W/A/S/D to sprint",
+            "Press <color=#FF0>Enter</color> to continue with Atma",
+            "Hold the Space key to jump",
+            "Confirm (Tab) or cancel",
+        ]
+        results = {}
+        for s in samples:
+            m = mask_line(s)
+            out_m, hit = glossary.apply_inline_terms(m)
+            unmasked, _ = unmask_line(out_m.masked, out_m.placeholders, out_m.lead_ws, out_m.trail_ws)
+            results[s] = (hit, unmasked, out_m.placeholders)
+
+        self.assertFalse(results["Hello brave warrior"][0])
+        self.assertTrue(results["Press E to open the door"][0])
+        self.assertIn("E", results["Press E to open the door"][2])
+        self.assertTrue(results["Hold Shift + W/A/S/D to sprint"][0])
+        self.assertIn("Shift + W/A/S/D", results["Hold Shift + W/A/S/D to sprint"][2])
+        self.assertTrue(results["Press <color=#FF0>Enter</color> to continue with Atma"][0])
+        self.assertIn("Enter", results["Press <color=#FF0>Enter</color> to continue with Atma"][2])
+        self.assertIn("أتما", results["Press <color=#FF0>Enter</color> to continue with Atma"][2])
+        self.assertTrue(results["Hold the Space key to jump"][0])
+        self.assertIn("Space", results["Hold the Space key to jump"][2])
+        self.assertTrue(results["Confirm (Tab) or cancel"][0])
+        self.assertIn("Tab", results["Confirm (Tab) or cancel"][2])
 
 
 if __name__ == "__main__":

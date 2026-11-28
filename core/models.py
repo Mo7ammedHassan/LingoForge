@@ -1,8 +1,17 @@
 # -*- coding: utf-8 -*-
 """هياكل البيانات الموحدة بين جميع مراحل خط العمل والمحركات."""
 
-from dataclasses import dataclass, field
-from typing import List, Optional
+from dataclasses import asdict, dataclass, field, fields
+from typing import Any, Dict, List, Optional, Type, TypeVar
+
+
+_T = TypeVar("_T")
+
+
+def _construct_dataclass(dc_cls: Type[_T], payload: Optional[Dict[str, Any]]) -> _T:
+    valid_names = {f.name for f in fields(dc_cls)}
+    filtered = {k: v for k, v in (payload or {}).items() if k in valid_names}
+    return dc_cls(**filtered)
 
 
 @dataclass
@@ -94,3 +103,62 @@ class PipelineReport:
     errors: List[str] = field(default_factory=list)
     success: bool = False
     interrupted: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        """تحويل التقرير إلى قاموس قابل للتسلسل بصيغة JSON."""
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PipelineReport":
+        """إعادة بناء PipelineReport من قاموس ناتج عن to_dict."""
+        raw = dict(data or {})
+        eng_raw = dict(raw.get("engine") or {})
+        eng_raw.setdefault("engine_name", "unknown")
+        eng_raw.setdefault("supported", False)
+        eng_raw.setdefault("game_dir", "")
+        engine = _construct_dataclass(EngineInfo, eng_raw)
+
+        candidates = [
+            _construct_dataclass(CandidateFile, item)
+            for item in (raw.get("candidates") or [])
+            if isinstance(item, dict)
+        ]
+        selected_raw = raw.get("selected_file")
+        selected_file = (
+            _construct_dataclass(CandidateFile, selected_raw)
+            if isinstance(selected_raw, dict)
+            else None
+        )
+        selected_files = [
+            _construct_dataclass(CandidateFile, item)
+            for item in (raw.get("selected_files") or [])
+            if isinstance(item, dict)
+        ]
+        stats_raw = raw.get("stats")
+        stats = (
+            _construct_dataclass(TranslationStats, stats_raw)
+            if isinstance(stats_raw, dict)
+            else None
+        )
+        inj_raw = raw.get("injection")
+        if isinstance(inj_raw, dict):
+            inj_copy = dict(inj_raw)
+            inj_copy.setdefault("success", False)
+            inj_copy.setdefault("method", "none")
+            injection: Optional[InjectionResult] = _construct_dataclass(InjectionResult, inj_copy)
+        else:
+            injection = None
+
+        return cls(
+            engine=engine,
+            candidates=candidates,
+            selected_file=selected_file,
+            selected_files=selected_files,
+            dll_hints=list(raw.get("dll_hints") or []),
+            stats=stats,
+            injection=injection,
+            warnings=list(raw.get("warnings") or []),
+            errors=list(raw.get("errors") or []),
+            success=bool(raw.get("success", False)),
+            interrupted=bool(raw.get("interrupted", False)),
+        )

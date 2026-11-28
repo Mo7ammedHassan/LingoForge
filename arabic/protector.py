@@ -11,6 +11,10 @@ BBCODE_PARAM_TAGS = (
     "table|cell|ul|ol|wave|pulse|tornado|shake|fade|rainbow|lb|rb|p|br|hr"
 )
 
+_WEB_TLDS_LOWER = r"com|org|net|io|gg|tv|edu|gov|xyz|biz|dev|app|info|wiki|co\.uk|com\.br|co\.jp"
+_WEB_TLDS_UPPER = r"COM|ORG|NET|IO|GG|TV|EDU|GOV|XYZ|BIZ|DEV|APP|INFO|WIKI|CO\.UK|COM\.BR|CO\.JP"
+_WEB_TLDS = f"(?:{_WEB_TLDS_LOWER}|{_WEB_TLDS_UPPER})"
+
 PLACEHOLDER_RE = re.compile(
     rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
     rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}|"
@@ -20,7 +24,11 @@ PLACEHOLDER_RE = re.compile(
     rf"\[(?:[0-9A-Fa-f]{{6}}|[0-9A-Fa-f]{{8}}|-)\]|"
     rf"%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|"
     rf"\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|"
-    rf"\\(?:[A-Za-z]+\[\d+\]|[\{{}}.|!<>^$Gg])|\t|\\n|\\t"
+    rf"\\(?:[A-Za-z]+\[\d+\]|[\{{}}.|!<>^$Gg])|\t|\\n|\\t|"
+    rf"https?://[^\s<>\"'()\[\]{{}}]*[^\s<>\"'()\[\]{{}}.,;:!?]|"
+    rf"\bwww\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?:/[^\s<>\"'()\[\]{{}}]*[^\s<>\"'()\[\]{{}}.,;:!?])?|"
+    rf"\b[A-Za-z0-9._%+-]+@(?:[A-Za-z0-9-]+\.)+{_WEB_TLDS}\b|"
+    rf"(?<![A-Za-z0-9_@./-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{{0,61}}[A-Za-z0-9])?\.)+{_WEB_TLDS}(?:/[^\s<>\"'()\[\]{{}}]*[^\s<>\"'()\[\]{{}}.,;:!?])?(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
 )
 ARABIC_DIGITS_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 DIRECTIONAL_MARKS_RE = re.compile(r"[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]")

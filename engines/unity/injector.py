@@ -182,6 +182,7 @@ class UnityInjector:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             combined_out = (proc.stdout + "\n" + proc.stderr).strip()
             if proc.returncode != 0 or not os.path.isfile(tmp_dll):

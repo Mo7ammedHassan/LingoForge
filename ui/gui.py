@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """الواجهة الرسومية (GUI) لأداة التعريب التلقائية باستخدام Tkinter."""
 
+import ctypes
+import json
 import os
 import queue
 import subprocess
@@ -17,8 +19,36 @@ from core.pipeline import AutoTranslatorPipeline
 from translators.glossary import ensure_game_glossary_template
 
 
+def _lower_current_thread_priority() -> None:
+    """خفض أولوية الخيط الخلفي على ويندوز لإبقاء واجهة المستخدم سلسة."""
+    if sys.platform != "win32":
+        return
+    try:
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), -1)
+    except Exception:
+        pass
+
+
 class TranslatorGUI:
     """النافذة الرئيسية لاختيار مجلد اللعبة، الفحص، التعريب التلقائي، والاسترجاع."""
+
+    _STAGE_STYLES: Dict[str, Tuple[str, str, str, bool]] = {
+        "idle": ("جاهز", "#64748b", "#eef2f7", False),
+        "detect": ("اكتشاف المحرك", "#0284c7", "#e0f2fe", True),
+        "scan": ("فحص الملفات", "#0284c7", "#e0f2fe", True),
+        "select": ("تقييم المصادر", "#0284c7", "#e0f2fe", True),
+        "glossary": ("القاموس", "#7c3aed", "#f3e8ff", True),
+        "read": ("قراءة الملفات", "#0d9488", "#ccfbf1", True),
+        "extract": ("استخراج النصوص", "#0f766e", "#ccfbf1", True),
+        "translate": ("ترجمة", "#2563eb", "#dbeafe", False),
+        "stage": ("تجهيز الملفات", "#d97706", "#fef3c7", True),
+        "commit": ("تطبيق وحقن", "#d97706", "#fef3c7", True),
+        "font": ("تحديث الخط", "#7c3aed", "#f3e8ff", True),
+        "done": ("مكتمل", "#16a34a", "#dcfce7", False),
+        "paused": ("متوقف مؤقتاً", "#ca8a04", "#fef9c3", False),
+        "error": ("خطأ", "#dc2626", "#fee2e2", False),
+    }
 
     def __init__(
         self,
@@ -29,13 +59,16 @@ class TranslatorGUI:
         self._owns_root = root is None
         self.root = root if root is not None else tk.Tk()
         self.root.title("أداة التعريب التلقائية للألعاب والبرامج — Auto Translator")
-        self.root.geometry("840x640")
-        self.root.minsize(720, 540)
+        self.root.geometry("860x700")
+        self.root.minsize(740, 580)
 
         self._custom_pipeline = pipeline
         self._ui_queue: "queue.Queue[tuple]" = queue.Queue()
         self._is_busy = False
         self._cancel_event = threading.Event()
+        self._progress_indeterminate = False
+        self._active_scan_proc: Optional[subprocess.Popen] = None
+        self._active_worker_proc: Optional[subprocess.Popen] = None
         self.last_report: Optional[PipelineReport] = None
 
         self.game_dir_var = tk.StringVar(value=initial_game_dir)
@@ -52,17 +85,18 @@ class TranslatorGUI:
             value=getattr(pipeline, "use_glossary", True) if pipeline is not None else True
         )
         self.custom_glossary_var = tk.StringVar(
-            value=(getattr(pipeline, "glossary_path", "") or "") if pipeline is not None else ""
+            value=(getattr(pipeline, "glossary_path", None) or "") if pipeline is not None else ""
         )
+        self.stage_badge_var = tk.StringVar(value="جاهز")
         self.progress_text_var = tk.StringVar(value="جاهز — اختر مجلد اللعبة للبدء.")
 
         self._build_widgets()
         if self._owns_root:
             self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
-        self.root.after(80, self._poll_queue)
+        self.root.after(50, self._poll_queue)
 
         if initial_game_dir and os.path.isdir(initial_game_dir):
-            self.root.after(50, self.run_scan)
+            self.root.after(50, self.start_scan_async)
 
     def _build_widgets(self) -> None:
         main_frame = ttk.Frame(self.root, padding=12)
@@ -220,15 +254,40 @@ class TranslatorGUI:
         )
         self.copy_log_btn.pack(side=tk.RIGHT, padx=(0, 8))
 
-        # 5. شريط التقدم
+        # 5. شريط النشاط المباشر والتقدم
         prog_frame = ttk.Frame(main_frame)
         prog_frame.pack(fill=tk.X, pady=(0, 8))
+
+        self.activity_bar = tk.Frame(
+            prog_frame, bg="#eef2f7", bd=1, relief=tk.SOLID, padx=8, pady=5
+        )
+        self.activity_bar.pack(fill=tk.X, pady=(0, 5))
+
+        self.stage_badge_label = tk.Label(
+            self.activity_bar,
+            textvariable=self.stage_badge_var,
+            font=("Segoe UI", 9, "bold"),
+            fg="#ffffff",
+            bg="#64748b",
+            padx=8,
+            pady=2,
+        )
+        self.stage_badge_label.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.progress_status_label = tk.Label(
+            self.activity_bar,
+            textvariable=self.progress_text_var,
+            font=("Segoe UI", 9),
+            fg="#1e293b",
+            bg="#eef2f7",
+            anchor="w",
+        )
+        self.progress_status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         self.progress_bar = ttk.Progressbar(
             prog_frame, mode="determinate", maximum=100, value=0
         )
-        self.progress_bar.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(prog_frame, textvariable=self.progress_text_var).pack(anchor="w")
+        self.progress_bar.pack(fill=tk.X)
 
         # 6. السجل المباشر
         log_frame = ttk.LabelFrame(main_frame, text="4. السجل المباشر", padding=6)
@@ -282,19 +341,69 @@ class TranslatorGUI:
             btn.configure(state=state)
         self.pause_btn.configure(state=tk.NORMAL if (busy and translating) else tk.DISABLED)
 
+    def _set_indeterminate(self, active: bool, value: Optional[int] = None) -> None:
+        if active:
+            if not self._progress_indeterminate:
+                self.progress_bar.configure(mode="indeterminate")
+                self.progress_bar.start(35)
+                self._progress_indeterminate = True
+        else:
+            if self._progress_indeterminate:
+                self.progress_bar.stop()
+                self.progress_bar.configure(mode="determinate")
+                self._progress_indeterminate = False
+            if value is not None:
+                self.progress_bar.configure(value=value)
+
+    def _set_activity_status(
+        self, stage: str, detail: str, progress_value: Optional[int] = None
+    ) -> None:
+        """تحديث شريط النشاط المباشر ولون المرحلة وحالة شريط التقدم المتحرك."""
+        badge_text, badge_bg, bar_bg, indeterminate = self._STAGE_STYLES.get(
+            stage, self._STAGE_STYLES["idle"]
+        )
+        self.stage_badge_var.set(badge_text)
+        self.progress_text_var.set(detail)
+        self.activity_bar.configure(bg=bar_bg)
+        self.stage_badge_label.configure(bg=badge_bg)
+        self.progress_status_label.configure(bg=bar_bg)
+        self._set_indeterminate(indeterminate, value=progress_value)
+
     def on_pause_click(self) -> None:
         """طلب إيقاف آمن مع حفظ التقدم المحقق دون المساس بملفات اللعبة."""
         if not self._is_busy:
             return
         self._cancel_event.set()
+        wproc = self._active_worker_proc
+        if wproc is not None and wproc.poll() is None and wproc.stdin is not None:
+            try:
+                wproc.stdin.write("cancel\n")
+                wproc.stdin.flush()
+            except (OSError, ValueError):
+                pass
         self.pause_btn.configure(state=tk.DISABLED)
-        self.progress_text_var.set("جاري حفظ التقدم والإيقاف بأمان دون المساس باللعبة...")
+        self._set_activity_status(
+            "paused", "جاري حفظ التقدم والإيقاف بأمان دون المساس باللعبة..."
+        )
         self.append_log("طلب إيقاف مؤقت آمن — جاري حفظ آخر دفعة مكتملة...")
 
     def _on_window_close(self) -> None:
-        if self._is_busy:
-            self._cancel_event.set()
+        self._cancel_event.set()
+        wproc = self._active_worker_proc
+        if wproc is not None and wproc.poll() is None and wproc.stdin is not None:
+            try:
+                wproc.stdin.write("cancel\n")
+                wproc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+        proc = self._active_scan_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
         try:
+            self._set_indeterminate(False)
             self.root.destroy()
         except tk.TclError:
             pass
@@ -387,7 +496,12 @@ class TranslatorGUI:
         target = (game_dir if game_dir is not None else self.game_dir_var.get()).strip()
         if not target or not os.path.isdir(target):
             self.append_log("[خطأ] يرجى تحديد مسار مجلد لعبة صالح أولاً.")
-            self.progress_text_var.set("مسار غير صالح — يرجى اختيار مجلد لعبة موجود.")
+            if not self._is_busy:
+                self._set_activity_status(
+                    "error", "مسار غير صالح — يرجى اختيار مجلد لعبة موجود.", progress_value=0
+                )
+            else:
+                self.progress_text_var.set("مسار غير صالح — يرجى اختيار مجلد لعبة موجود.")
             return None
         if game_dir is not None and self.game_dir_var.get().strip() != target:
             self.game_dir_var.set(target)
@@ -460,7 +574,9 @@ class TranslatorGUI:
             )
         return True
 
-    def prompt_backup_decision_if_present(self, game_dir: str) -> bool:
+    def prompt_backup_decision_if_present(
+        self, game_dir: str, async_rollback: bool = False
+    ) -> bool:
         """عرض خيار استرجاع النسخة الأصلية أو إبقاء النسخة الاحتياطية عند وجود تعريب سابق."""
         summary = BackupManager.get_backup_summary(game_dir)
         if not summary.get("has_backup"):
@@ -478,8 +594,11 @@ class TranslatorGUI:
             ),
         )
         if restore_now:
-            self.run_rollback(game_dir)
-            self.run_scan(game_dir)
+            if async_rollback:
+                self.start_rollback_async(game_dir, rescan_after=True)
+            else:
+                self.run_rollback(game_dir)
+                self.run_scan(game_dir)
             return True
 
         self.append_log("تم الإبقاء على النسخة الاحتياطية الأصلية؛ يمكنك إعادة التعريب أو الاسترجاع في أي وقت.")
@@ -552,6 +671,16 @@ class TranslatorGUI:
             lines.append(
                 f"الحقن ({inj.method}): {'نجاح' if inj.success else 'فشل'} — {inj.message}"
             )
+        seen_warnings = set(report.warnings)
+        if report.dll_hints:
+            extra_hints = [h for h in report.dll_hints if h not in seen_warnings]
+            if extra_hints:
+                lines.append("ملاحظات الفحص:")
+                max_hints = 20
+                for hint in extra_hints[:max_hints]:
+                    lines.append(f"  - {hint}")
+                if len(extra_hints) > max_hints:
+                    lines.append(f"  - ... (+{len(extra_hints) - max_hints} ملاحظات إضافية)")
         for w in report.warnings:
             lines.append(f"[تحذير] {w}")
         for e in report.errors:
@@ -571,30 +700,192 @@ class TranslatorGUI:
             )
 
         if report.success and report.selected_file is not None:
-            self.progress_text_var.set(
-                f"اكتمل الفحص — جاهز للتعريب ({report.selected_file.relative_path})."
+            self._set_activity_status(
+                "done",
+                f"اكتمل الفحص — جاهز للتعريب ({report.selected_file.relative_path}).",
+                progress_value=0,
+            )
+        elif report.errors:
+            self._set_activity_status(
+                "error", "اكتمل الفحص مع وجود ملاحظات أو أخطاء.", progress_value=0
             )
         else:
-            self.progress_text_var.set("اكتمل الفحص مع وجود ملاحظات أو أخطاء.")
+            self._set_activity_status(
+                "paused", "اكتمل الفحص مع وجود ملاحظات أو أخطاء.", progress_value=0
+            )
+
+    def _build_scan_worker_cmd(self, target: str) -> List[str]:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "scan-worker", target]
+        else:
+            main_py = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "main.py")
+            )
+            cmd = [sys.executable, main_py, "scan-worker", target]
+        if not bool(self.deep_scan_var.get()):
+            cmd.append("--fast-scan")
+        return cmd
+
+    def _build_translate_worker_cmd(self, target: str) -> List[str]:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "translate-worker", target]
+        else:
+            main_py = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", "main.py")
+            )
+            cmd = [sys.executable, main_py, "translate-worker", target]
+        if not bool(self.inject_var.get()):
+            cmd.append("--skip-inject")
+        if not bool(self.shape_var.get()):
+            cmd.append("--no-shape")
+        if not bool(self.deep_scan_var.get()):
+            cmd.append("--fast-scan")
+        if not bool(self.rpgmaker_fix_var.get()):
+            cmd.append("--no-rpgmaker-text-fix")
+        if not bool(self.use_glossary_var.get()):
+            cmd.append("--no-glossary")
+        custom_glossary = self.custom_glossary_var.get().strip()
+        if custom_glossary:
+            cmd.extend(["--glossary", custom_glossary])
+        return cmd
+
+    @staticmethod
+    def _spawn_stderr_drainer(
+        stderr_pipe, tail_chunks: List[str], max_chars: int = 8192
+    ) -> Optional[threading.Thread]:
+        if stderr_pipe is None:
+            return None
+
+        def _drain() -> None:
+            total_len = 0
+            try:
+                while True:
+                    chunk = stderr_pipe.read(1024)
+                    if not chunk:
+                        break
+                    tail_chunks.append(chunk)
+                    total_len += len(chunk)
+                    while total_len > max_chars and len(tail_chunks) > 1:
+                        removed = tail_chunks.pop(0)
+                        total_len -= len(removed)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_drain, daemon=True)
+        t.start()
+        return t
 
     def start_scan_async(
         self, game_dir: Optional[str] = None, prompt_backup: bool = False
     ) -> None:
-        """تشغيل فحص اللعبة في خيط خلفي لمنع تجمّد الواجهة الرسومية."""
+        """تشغيل فحص اللعبة في عملية منفصلة لمنع تجمد حركة الشريط بسبب الـ GIL."""
         if self._is_busy:
             return
         target = self._resolve_target_dir(game_dir)
         if not target:
             return
 
+        self._cancel_event.clear()
         self._set_busy(True)
-        self.progress_bar.configure(value=0)
-        self.progress_text_var.set("جاري فحص اللعبة واكتشاف مصادر النصوص...")
-        pipeline = self._get_pipeline()
+        self._set_activity_status(
+            "scan", "جاري فحص اللعبة واكتشاف مصادر النصوص...", progress_value=0
+        )
 
         def _worker() -> None:
+            if self._custom_pipeline is None:
+                proc: Optional[subprocess.Popen] = None
+                finished = False
+                stderr_tail: List[str] = []
+                try:
+                    cmd = self._build_scan_worker_cmd(target)
+                    env = os.environ.copy()
+                    env["PYTHONIOENCODING"] = "utf-8"
+                    env["PYTHONUTF8"] = "1"
+                    env["PYTHONUNBUFFERED"] = "1"
+                    cwd = (
+                        None
+                        if getattr(sys, "frozen", False)
+                        else os.path.abspath(
+                            os.path.join(os.path.dirname(__file__), "..")
+                        )
+                    )
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        env=env,
+                        cwd=cwd,
+                    )
+                    self._active_scan_proc = proc
+                    drain_t = self._spawn_stderr_drainer(proc.stderr, stderr_tail)
+                    if proc.stdout is not None:
+                        while not self._cancel_event.is_set():
+                            raw_line = proc.stdout.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                payload = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            msg_type = payload.get("type")
+                            if msg_type == "status":
+                                self._ui_queue.put(
+                                    (
+                                        "status",
+                                        str(payload.get("stage", "scan")),
+                                        str(payload.get("detail", "")),
+                                    )
+                                )
+                            elif msg_type == "done":
+                                report = PipelineReport.from_dict(
+                                    payload.get("report") or {}
+                                )
+                                finished = True
+                                self._ui_queue.put(
+                                    ("scan_done", report, target, prompt_backup)
+                                )
+                            elif msg_type == "error":
+                                finished = True
+                                self._ui_queue.put(
+                                    (
+                                        "error",
+                                        str(payload.get("message", "فشل الفحص.")),
+                                    )
+                                )
+                    proc.wait()
+                    if drain_t is not None:
+                        drain_t.join(timeout=1.0)
+                except Exception:
+                    finished = False
+                finally:
+                    self._active_scan_proc = None
+                    if proc is not None:
+                        for stream in (proc.stdout, proc.stderr):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except OSError:
+                                    pass
+
+                if finished or self._cancel_event.is_set():
+                    return
+
+            _lower_current_thread_priority()
             try:
-                report = pipeline.scan(target)
+                pipeline = self._get_pipeline()
+                report = pipeline.scan(
+                    target,
+                    status_cb=lambda st, msg: self._ui_queue.put(("status", st, msg)),
+                )
                 self._ui_queue.put(("scan_done", report, target, prompt_backup))
             except Exception as exc:
                 self._ui_queue.put(("error", str(exc)))
@@ -607,10 +898,11 @@ class TranslatorGUI:
         if not target:
             return None
 
-        self.progress_bar.configure(value=0)
-        self.progress_text_var.set("جاري فحص اللعبة واكتشاف مصادر النصوص...")
+        self._set_activity_status(
+            "scan", "جاري فحص اللعبة واكتشاف مصادر النصوص...", progress_value=0
+        )
         pipeline = self._get_pipeline()
-        report = pipeline.scan(target)
+        report = pipeline.scan(target, status_cb=self._set_activity_status)
         self._apply_scan_completion(report, target)
         return report
 
@@ -620,12 +912,19 @@ class TranslatorGUI:
         for ln in self._format_report_log_lines(report, "تعريب"):
             self.append_log(ln)
         if report.success:
-            self.progress_bar.configure(value=100)
-            self.progress_text_var.set("اكتمل التعريب والحقن بنجاح.")
+            self._set_activity_status(
+                "done", "اكتمل التعريب والحقن بنجاح.", progress_value=100
+            )
         elif getattr(report, "interrupted", False):
-            self.progress_text_var.set("تم حفظ التقدم وإيقاف العملية بأمان — ملفات اللعبة لم تُمس.")
+            self._set_activity_status(
+                "paused",
+                "تم حفظ التقدم وإيقاف العملية بأمان — ملفات اللعبة لم تُمس.",
+                progress_value=0,
+            )
         else:
-            self.progress_text_var.set("انتهى التعريب بوجود أخطاء — راجع السجل.")
+            self._set_activity_status(
+                "error", "انتهى التعريب بوجود أخطاء — راجع السجل.", progress_value=0
+            )
 
     def run_translate_sync(
         self,
@@ -637,13 +936,15 @@ class TranslatorGUI:
         if not target:
             return None
 
-        self.progress_bar.configure(value=0)
-        self.progress_text_var.set("جاري بدء عملية التعريب...")
+        self._set_activity_status("scan", "جاري بدء عملية التعريب...", progress_value=0)
 
         def _sync_progress(cur: int, total: int) -> None:
             pct = int((cur / max(1, total)) * 100)
-            self.progress_bar.configure(value=pct)
-            self.progress_text_var.set(f"جاري الترجمة: الدفعة {cur} / {total}...")
+            self._set_activity_status(
+                "translate",
+                f"جاري الترجمة: الدفعة {cur} / {total}...",
+                progress_value=pct,
+            )
             self.append_log(f"جاري الترجمة: الدفعة {cur} / {total}...")
             if progress_cb is not None:
                 progress_cb(cur, total)
@@ -654,12 +955,13 @@ class TranslatorGUI:
             dry_run=False,
             skip_inject=not bool(self.inject_var.get()),
             progress_cb=_sync_progress,
+            status_cb=self._set_activity_status,
         )
         self._apply_translate_completion(report)
         return report
 
     def start_translate_async(self) -> None:
-        """تشغيل التعريب في خيط خلفي مع تحديث شريط التقدم والسجل لحظياً."""
+        """تشغيل التعريب في عملية منفصلة (أو خيط خلفي لمسار الاختبار) مع إبقاء الواجهة سلسة."""
         if self._is_busy:
             return
         target = self._resolve_target_dir(None)
@@ -668,27 +970,153 @@ class TranslatorGUI:
 
         shape_flag = bool(self.shape_var.get())
         inject_flag = bool(self.inject_var.get())
-        pipeline = self._get_pipeline()
+        pipeline = self._get_pipeline() if self._custom_pipeline is not None else None
 
         self._cancel_event.clear()
         self._set_busy(True, translating=True)
-        self.progress_bar.configure(value=0)
-        self.progress_text_var.set("جاري تحليل وترجمة النصوص في الخلفية...")
+        self._set_activity_status(
+            "scan", "جاري فحص وقراءة ملفات اللعبة قبل الترجمة...", progress_value=0
+        )
         self.append_log(f"بدء التعريب التلقائي للمجلد: {target}")
 
         def _worker() -> None:
+            if self._custom_pipeline is None:
+                proc: Optional[subprocess.Popen] = None
+                finished = False
+                launched = False
+                stderr_tail: List[str] = []
+                try:
+                    cmd = self._build_translate_worker_cmd(target)
+                    env = os.environ.copy()
+                    env["PYTHONIOENCODING"] = "utf-8"
+                    env["PYTHONUTF8"] = "1"
+                    env["PYTHONUNBUFFERED"] = "1"
+                    cwd = (
+                        None
+                        if getattr(sys, "frozen", False)
+                        else os.path.abspath(
+                            os.path.join(os.path.dirname(__file__), "..")
+                        )
+                    )
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        env=env,
+                        cwd=cwd,
+                    )
+                    launched = True
+                    self._active_worker_proc = proc
+                    if self._cancel_event.is_set() and proc.stdin is not None:
+                        try:
+                            proc.stdin.write("cancel\n")
+                            proc.stdin.flush()
+                        except (OSError, ValueError):
+                            pass
+                    drain_t = self._spawn_stderr_drainer(proc.stderr, stderr_tail)
+                    if proc.stdout is not None:
+                        while True:
+                            raw_line = proc.stdout.readline()
+                            if not raw_line:
+                                break
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            try:
+                                payload = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if not isinstance(payload, dict):
+                                continue
+                            msg_type = payload.get("type")
+                            if msg_type == "status":
+                                self._ui_queue.put(
+                                    (
+                                        "status",
+                                        str(payload.get("stage", "scan")),
+                                        str(payload.get("detail", "")),
+                                    )
+                                )
+                            elif msg_type == "progress":
+                                self._ui_queue.put(
+                                    (
+                                        "progress",
+                                        int(payload.get("cur", 0)),
+                                        int(payload.get("total", 0)),
+                                    )
+                                )
+                            elif msg_type == "done":
+                                report = PipelineReport.from_dict(
+                                    payload.get("report") or {}
+                                )
+                                finished = True
+                                self._ui_queue.put(("translate_done", report))
+                            elif msg_type == "error":
+                                finished = True
+                                self._ui_queue.put(
+                                    (
+                                        "error",
+                                        f"حدث خطأ غير متوقع أثناء التعريب: {payload.get('message', '')}",
+                                    )
+                                )
+                    rc = proc.wait()
+                    if drain_t is not None:
+                        drain_t.join(timeout=1.0)
+                    if not finished:
+                        err_detail = "".join(stderr_tail).strip()
+                        self._ui_queue.put(
+                            (
+                                "error",
+                                f"توقفت عملية التعريب بشكل غير متوقع (رمز الخروج: {rc})"
+                                + (f": {err_detail}" if err_detail else "."),
+                            )
+                        )
+                        finished = True
+                except OSError:
+                    if launched and not finished:
+                        finished = True
+                        self._ui_queue.put(
+                            ("error", "حدث خطأ غير متوقع أثناء التواصل مع عملية التعريب.")
+                        )
+                except Exception as exc:
+                    if launched and not finished:
+                        finished = True
+                        self._ui_queue.put(
+                            ("error", f"حدث خطأ غير متوقع أثناء التعريب: {exc}")
+                        )
+                finally:
+                    self._active_worker_proc = None
+                    if proc is not None:
+                        for stream in (proc.stdin, proc.stdout, proc.stderr):
+                            if stream is not None:
+                                try:
+                                    stream.close()
+                                except OSError:
+                                    pass
+
+                if finished:
+                    return
+
+            _lower_current_thread_priority()
             try:
-                pipeline.shape_arabic = shape_flag
+                active_pipe = pipeline if pipeline is not None else self._get_pipeline()
+                active_pipe.shape_arabic = shape_flag
 
                 def _bg_progress(cur: int, total: int) -> None:
                     self._ui_queue.put(("progress", cur, total))
 
-                report = pipeline.translate(
+                report = active_pipe.translate(
                     target,
                     dry_run=False,
                     skip_inject=not inject_flag,
                     progress_cb=_bg_progress,
                     cancel_event=self._cancel_event,
+                    status_cb=lambda st, msg: self._ui_queue.put(("status", st, msg)),
                 )
                 self._ui_queue.put(("translate_done", report))
             except Exception as exc:
@@ -712,13 +1140,42 @@ class TranslatorGUI:
             self.append_log(f"[تحذير] {w}")
 
         self._refresh_backup_status(target)
-        self.progress_bar.configure(value=0)
-        self.progress_text_var.set(
+        self._set_activity_status(
+            "done",
             f"اكتمل الاسترجاع ({len(restored)} عنصر)."
             if restored
-            else "اكتمل فحص الاسترجاع."
+            else "اكتمل فحص الاسترجاع.",
+            progress_value=0,
         )
         return restored, warnings
+
+    def start_rollback_async(
+        self, game_dir: Optional[str] = None, rescan_after: bool = False
+    ) -> None:
+        """تنفيذ استرجاع النسخة الأصلية في خيط خلفي دون تجميد الواجهة."""
+        if self._is_busy:
+            return
+        target = self._resolve_target_dir(game_dir)
+        if not target:
+            return
+
+        self._cancel_event.clear()
+        self._set_busy(True)
+        self._set_activity_status(
+            "commit", "جاري استرجاع النسخة الأصلية وحذف ملفات التعريب...", progress_value=0
+        )
+
+        def _worker() -> None:
+            _lower_current_thread_priority()
+            try:
+                restored, warnings = AutoTranslatorPipeline.rollback(target)
+                self._ui_queue.put(
+                    ("rollback_done", target, restored, warnings, rescan_after)
+                )
+            except Exception as exc:
+                self._ui_queue.put(("error", f"فشل استرجاع النسخة الأصلية: {exc}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def on_rollback_click(self) -> None:
         if self._is_busy:
@@ -731,7 +1188,7 @@ class TranslatorGUI:
             f"هل تريد استعادة النسخ الأصلية وحذف ملفات التعريب والحقن من:\n{target}؟",
         )
         if confirm:
-            self.run_rollback(target)
+            self.start_rollback_async(target, rescan_after=False)
 
     def on_update_font_click(self) -> None:
         if self._is_busy:
@@ -740,10 +1197,11 @@ class TranslatorGUI:
         if not target:
             return
         self._set_busy(True)
-        self.progress_text_var.set("جاري نشر وتحديث الخط العربي...")
+        self._set_activity_status("font", "جاري نشر وتحديث الخط العربي...", progress_value=0)
         pipeline = self._get_pipeline()
 
         def _worker() -> None:
+            _lower_current_thread_priority()
             try:
                 report = pipeline.update_font(target)
                 self._ui_queue.put(("update_font_done", report))
@@ -759,18 +1217,23 @@ class TranslatorGUI:
         if not target:
             return
         self._set_busy(True)
-        self.progress_bar.configure(value=0)
-        self.progress_text_var.set("جاري ترجمة النصوص الملتقطة وقت التشغيل...")
+        self._set_activity_status(
+            "read", "جاري قراءة وترجمة النصوص الملتقطة وقت التشغيل...", progress_value=0
+        )
         pipeline = self._get_pipeline()
         skip_inject = not bool(self.inject_var.get())
 
         def _worker() -> None:
+            _lower_current_thread_priority()
             def _bg_progress(cur: int, total: int) -> None:
                 self._ui_queue.put(("progress", cur, total))
 
             try:
                 report = pipeline.translate_captured_texts(
-                    target, skip_inject=skip_inject, progress_cb=_bg_progress
+                    target,
+                    skip_inject=skip_inject,
+                    progress_cb=_bg_progress,
+                    status_cb=lambda st, msg: self._ui_queue.put(("status", st, msg)),
                 )
                 self._ui_queue.put(("captured_done", report))
             except Exception as exc:
@@ -779,59 +1242,117 @@ class TranslatorGUI:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        pending_status: Optional[Tuple[str, str]] = None
+        processed = 0
         try:
-            while True:
+            while processed < 64:
                 item = self._ui_queue.get_nowait()
+                processed += 1
                 kind = item[0]
-                if kind == "progress":
+                if kind == "status":
+                    pending_status = (item[1], item[2])
+                elif kind == "progress":
+                    pending_status = None
                     cur, total = item[1], item[2]
                     pct = int((cur / max(1, total)) * 100)
-                    self.progress_bar.configure(value=pct)
-                    self.progress_text_var.set(f"جاري الترجمة: الدفعة {cur} / {total}...")
+                    self._set_activity_status(
+                        "translate",
+                        f"جاري الترجمة: الدفعة {cur} / {total}...",
+                        progress_value=pct,
+                    )
                     self.append_log(f"جاري الترجمة: الدفعة {cur} / {total}...")
                 elif kind == "log":
                     self.append_log(item[1])
                 elif kind == "scan_done":
+                    pending_status = None
                     self._set_busy(False)
                     report, target, prompt_backup = item[1], item[2], item[3]
                     self._apply_scan_completion(report, target)
                     if prompt_backup:
                         if not self.prompt_interrupted_session_if_present(target):
-                            self.prompt_backup_decision_if_present(target)
+                            self.prompt_backup_decision_if_present(
+                                target, async_rollback=True
+                            )
+                elif kind == "rollback_done":
+                    pending_status = None
+                    self._set_busy(False)
+                    target, restored, warnings, rescan_after = (
+                        item[1],
+                        item[2],
+                        item[3],
+                        item[4],
+                    )
+                    self.append_log(
+                        f"=== [استرجاع Rollback] الملفات المسترجعة/المحذوفة ({len(restored)}) ==="
+                    )
+                    for r_item in restored:
+                        self.append_log(f"  ✓ {r_item}")
+                    for w in warnings:
+                        self.append_log(f"[تحذير] {w}")
+                    self._refresh_backup_status(target)
+                    self._set_activity_status(
+                        "done",
+                        f"اكتمل الاسترجاع ({len(restored)} عنصر)."
+                        if restored
+                        else "اكتمل فحص الاسترجاع.",
+                        progress_value=0,
+                    )
+                    if rescan_after:
+                        self.start_scan_async(target, prompt_backup=False)
                 elif kind == "update_font_done":
+                    pending_status = None
                     self._set_busy(False)
                     report = item[1]
                     if report.injection:
                         self.append_log(f"=== [تحديث الخط العربي] {report.injection.message} ===")
                     for err in report.errors:
                         self.append_log(f"[خطأ] {err}")
-                    self.progress_text_var.set(
-                        "تم تحديث الخط العربي بنجاح." if report.success else "فشل تحديث الخط العربي."
-                    )
+                    if report.success:
+                        self._set_activity_status(
+                            "done", "تم تحديث الخط العربي بنجاح.", progress_value=100
+                        )
+                    else:
+                        self._set_activity_status(
+                            "error", "فشل تحديث الخط العربي.", progress_value=0
+                        )
                 elif kind == "translate_done":
+                    pending_status = None
                     self._set_busy(False)
                     self._apply_translate_completion(item[1])
                 elif kind == "captured_done":
+                    pending_status = None
                     self._set_busy(False)
                     report = item[1]
                     for line in self._format_report_log_lines(report, "ترجمة الملتقطات"):
                         self.append_log(line)
-                    self.progress_bar.configure(value=100 if report.success else 0)
-                    self.progress_text_var.set(
-                        "تمت ترجمة النصوص الملتقطة ودمجها في ArabicOverride.json بنجاح."
-                        if report.success
-                        else "تعذر ترجمة النصوص الملتقطة — راجع السجل."
-                    )
+                    if report.success:
+                        self._set_activity_status(
+                            "done",
+                            "تمت ترجمة النصوص الملتقطة ودمجها في ArabicOverride.json بنجاح.",
+                            progress_value=100,
+                        )
+                    else:
+                        self._set_activity_status(
+                            "error",
+                            "تعذر ترجمة النصوص الملتقطة — راجع السجل.",
+                            progress_value=0,
+                        )
                 elif kind == "error":
+                    pending_status = None
                     self._set_busy(False)
-                    self.progress_text_var.set("فشل التنفيذ — راجع السجل.")
+                    self._set_activity_status(
+                        "error", "فشل التنفيذ — راجع السجل.", progress_value=0
+                    )
                     self.append_log(f"[خطأ] {item[1]}")
         except queue.Empty:
             pass
 
+        if pending_status is not None:
+            self._set_activity_status(pending_status[0], pending_status[1])
+
         try:
             if self.root.winfo_exists():
-                self.root.after(80, self._poll_queue)
+                self.root.after(50, self._poll_queue)
         except tk.TclError:
             pass
 

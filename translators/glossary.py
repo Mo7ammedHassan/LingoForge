@@ -203,8 +203,36 @@ _AMBIGUOUS_COMBO_LOWER_WORDS = frozenset(
 _CONTEXT_PLUS_KEY_RE = re.compile(
     rf"\x01\s*\+\s*(?P<key>{_CONTEXT_KEY_TOKEN_RE})(?![A-Za-z0-9_'])"
 )
+_KEYBIND_LABEL_NAMED_KEYS: Tuple[str, ...] = (
+    "Shift",
+    "Space",
+    "Tab",
+    "Alt",
+    "Enter",
+    "Escape",
+    "Del",
+    "Ins",
+)
+_KEYBIND_TRAIL_NAMED_KEYS = frozenset({"shift", "tab", "alt", "del", "ins"})
+_KEYBIND_LABEL_KEY_RE = rf"(?:(?i:{'|'.join(_KEYBIND_LABEL_NAMED_KEYS)})|[A-Z])"
+_CONTEXT_KEYBIND_LEAD_RE = re.compile(
+    rf"^\s*(?:(?P<open>[\[(])\s*)?(?P<key>{_KEYBIND_LABEL_KEY_RE})(?:\s*(?P<close>[\])]))?"
+    rf"(?P<sep>\s+[-–—]\s+|\s*[:=→]\s+|(?<=[\])])\s*[-–—]\s*)(?P<rest>.+?)\s*$"
+)
+_CONTEXT_KEYBIND_TRAIL_RE = re.compile(
+    rf"^(?P<head>.+?)(?P<sep>\s+[-–—]\s+|\s*[:=→]\s+)"
+    rf"(?:(?P<open>[\[(])\s*)?(?P<key>{_KEYBIND_LABEL_KEY_RE})(?:\s*(?P<close>[\])]))?\s*$"
+)
+_KEYBIND_SEP_FAST_RE = re.compile(r"(?:\s[-–—]\s|\]\s*[-–—]|[:=→])")
 _CHAIN_STEP_RE = re.compile(
     rf"\s*(?:,|/|or|and|\+)\s*(?:['\"(]\s*)?{_CONTEXT_CHAIN_ITEM_RE}(?:\s*['\")])?"
+)
+_KEYBOARD_CTX_FAST_RE = re.compile(
+    r"(?:press|hold|tap|hit|release|push|key|\(|\+|\s[-–—]\s|\]\s*[-–—]|[:=→])",
+    re.IGNORECASE,
+)
+_KEYBOARD_ACTION_FAST_RE = re.compile(
+    r"(?:press|hold|tap|hit|release|push)", re.IGNORECASE
 )
 _SAFE_SINGLE_LETTER_FOLLOWERS = frozenset(
     {
@@ -674,6 +702,56 @@ class GamingGlossary:
                 return nxt in _SAFE_SINGLE_LETTER_FOLLOWERS
         return True
 
+    @staticmethod
+    def _has_balanced_keybind_brackets(
+        open_ch: Optional[str], close_ch: Optional[str]
+    ) -> Optional[bool]:
+        if open_ch is None and close_ch is None:
+            return False
+        if (open_ch == "[" and close_ch == "]") or (open_ch == "(" and close_ch == ")"):
+            return True
+        return None
+
+    @classmethod
+    def _is_valid_keybind_lead_match(cls, m: re.Match) -> bool:
+        has_brackets = cls._has_balanced_keybind_brackets(m.group("open"), m.group("close"))
+        if has_brackets is None:
+            return False
+        rest = m.group("rest").strip()
+        if not re.search(r"[A-Za-z]{2,}", rest):
+            return False
+        key = m.group("key")
+        sep_char = m.group("sep").strip()
+        if len(key) == 1 and not has_brackets and sep_char in ("-", "–", "—"):
+            if key == "I":
+                if (
+                    re.match(r"^I(?:\s|'|$)", rest)
+                    or not re.match(r"^[A-Z][a-z]", rest)
+                    or rest.endswith(("!", "?", "..."))
+                ):
+                    return False
+            elif key == "A":
+                if not re.match(r"^[A-Z][a-z]", rest) or rest.endswith(("!", "?", "...")):
+                    return False
+            elif rest[0] == key.lower() or (
+                rest[0].lower() == key.lower() and rest.endswith(("!", "?", "..."))
+            ):
+                return False
+        return True
+
+    @classmethod
+    def _is_valid_keybind_trail_match(cls, m: re.Match) -> bool:
+        has_brackets = cls._has_balanced_keybind_brackets(m.group("open"), m.group("close"))
+        if has_brackets is None:
+            return False
+        head = m.group("head").strip()
+        if not re.search(r"[A-Za-z]{2,}", head):
+            return False
+        key = m.group("key")
+        if len(key) > 1 and not has_brackets and key.lower() not in _KEYBIND_TRAIL_NAMED_KEYS:
+            return False
+        return True
+
     def _collect_keyboard_context_spans(
         self,
         segments: List[str],
@@ -703,32 +781,45 @@ class GamingGlossary:
                     coords.append((idx, c_pos))
 
         virtual_text = "".join(vchars)
-        if not virtual_text:
+        if not virtual_text or _KEYBOARD_CTX_FAST_RE.search(virtual_text) is None:
             return {}
 
         raw_spans: List[Tuple[int, int, bool]] = []
-        for m in _CONTEXT_ACTION_RE.finditer(virtual_text):
-            has_the = bool(m.group("the"))
-            ks, ke = m.span("key")
-            raw_spans.append((ks, ke, has_the))
-            chain = m.group("chain")
-            if chain:
-                chain_base = m.start("chain")
-                for cm in _CHAIN_STEP_RE.finditer(chain):
-                    if cm.group("next") is not None:
-                        ns, ne = cm.span("next")
-                        raw_spans.append((chain_base + ns, chain_base + ne, False))
+        if _KEYBOARD_ACTION_FAST_RE.search(virtual_text) is not None:
+            for m in _CONTEXT_ACTION_RE.finditer(virtual_text):
+                has_the = bool(m.group("the"))
+                ks, ke = m.span("key")
+                raw_spans.append((ks, ke, has_the))
+                chain = m.group("chain")
+                if chain:
+                    chain_base = m.start("chain")
+                    for cm in _CHAIN_STEP_RE.finditer(chain):
+                        if cm.group("next") is not None:
+                            ns, ne = cm.span("next")
+                            raw_spans.append((chain_base + ns, chain_base + ne, False))
 
-        for pat in (
-            _CONTEXT_THE_KEY_RE,
-            _CONTEXT_KEY_WORD_RE,
-            _CONTEXT_PARENS_KEY_RE,
-            _CONTEXT_PLUS_KEY_RE,
-        ):
+        v_lower = virtual_text.lower()
+        ctx_patterns = []
+        if "key" in v_lower:
+            ctx_patterns.extend((_CONTEXT_THE_KEY_RE, _CONTEXT_KEY_WORD_RE))
+        if "(" in virtual_text and ")" in virtual_text:
+            ctx_patterns.append(_CONTEXT_PARENS_KEY_RE)
+        if "\x01" in virtual_text and "+" in virtual_text:
+            ctx_patterns.append(_CONTEXT_PLUS_KEY_RE)
+
+        for pat in ctx_patterns:
             has_the = pat is _CONTEXT_THE_KEY_RE
             for m in pat.finditer(virtual_text):
                 ks, ke = m.span("key")
                 raw_spans.append((ks, ke, has_the))
+
+        if _KEYBIND_SEP_FAST_RE.search(virtual_text) is not None:
+            m_lead = _CONTEXT_KEYBIND_LEAD_RE.match(virtual_text)
+            if m_lead is not None and self._is_valid_keybind_lead_match(m_lead):
+                raw_spans.append((m_lead.start("key"), m_lead.end("key"), False))
+            m_trail = _CONTEXT_KEYBIND_TRAIL_RE.match(virtual_text)
+            if m_trail is not None and self._is_valid_keybind_trail_match(m_trail):
+                raw_spans.append((m_trail.start("key"), m_trail.end("key"), False))
 
         by_seg: Dict[int, List[Tuple[int, int, str]]] = {}
         seen_coords = set()
@@ -772,7 +863,7 @@ class GamingGlossary:
             if idx % 2 == 1 or not seg:
                 continue
             cur_seg = seg
-            if self._protect_keyboard_context:
+            if self._protect_keyboard_context and ("+" in cur_seg or "/" in cur_seg):
                 combo_spans = [
                     (m.start(1), m.end(1), m.group(1))
                     for m in _KEYBOARD_COMBO_RE.finditer(cur_seg)
@@ -815,8 +906,9 @@ class GamingGlossary:
             segments[idx] = cur_seg
 
         # المرحلة 2: حماية أزرار وحروف لوحة المفاتيح السياقية (مثل Press E / Hold Shift / Press <color>Enter</color>)
-        if self._protect_keyboard_context:
-            segments = _TOKEN_SPLIT_RE.split("".join(segments))
+        joined_segments = "".join(segments)
+        if self._protect_keyboard_context and _KEYBOARD_CTX_FAST_RE.search(joined_segments) is not None:
+            segments = _TOKEN_SPLIT_RE.split(joined_segments)
             ctx_by_seg = self._collect_keyboard_context_spans(segments, new_placeholders)
             for seg_idx, spans in ctx_by_seg.items():
                 out_seg, changed = self._replace_spans_in_segment(
@@ -825,6 +917,8 @@ class GamingGlossary:
                 if changed:
                     segments[seg_idx] = out_seg
                     matched_any = True
+            if matched_any:
+                joined_segments = "".join(segments)
 
         if not matched_any:
             return masked_line, False
@@ -832,7 +926,7 @@ class GamingGlossary:
         return (
             MaskedLine(
                 lead_ws=masked_line.lead_ws,
-                masked="".join(segments),
+                masked=joined_segments,
                 trail_ws=masked_line.trail_ws,
                 placeholders=new_placeholders,
             ),

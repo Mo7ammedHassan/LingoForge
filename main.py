@@ -2,8 +2,10 @@
 """نقطة الدخول الرسمية لأداة التعريب التلقائية للألعاب والبرامج."""
 
 import argparse
+import json
 import os
 import sys
+import threading
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -89,19 +91,29 @@ def main(argv=None) -> int:
         help="Unity: تعطيل الفحص العميق وإيقاف البحث عند وجود ملف لغة خارجي قوي",
     )
 
-    p_tr = sub.add_parser("translate", help="تشغيل التعريب والحقن التلقائي الكامل")
-    p_tr.add_argument("game_dir", help="مسار مجلد اللعبة")
-    p_tr.add_argument("--dry-run", action="store_true", help="معاينة الإحصائيات بدون ترجمة أو تعديل")
-    p_tr.add_argument("--skip-inject", action="store_true", help="ترجمة النصوص فقط بدون بناء/حقن الخط")
-    p_tr.add_argument("--no-shape", action="store_true", help="عدم تشبيك الحروف وعكس الاتجاه")
-    p_tr.add_argument(
+    p_sw = sub.add_parser("scan-worker", help=argparse.SUPPRESS)
+    p_sw.add_argument("game_dir", help="مسار مجلد اللعبة")
+    p_sw.add_argument(
         "--fast-scan",
         "--no-deep-scan",
         action="store_true",
         dest="fast_scan",
-        help="Unity: تعطيل الفحص العميق وإيقاف البحث عند وجود ملف لغة خارجي قوي",
     )
-    for sp in (p_tr,):
+
+    p_tr = sub.add_parser("translate", help="تشغيل التعريب والحقن التلقائي الكامل")
+    p_tw = sub.add_parser("translate-worker", help=argparse.SUPPRESS)
+    for sp in (p_tr, p_tw):
+        sp.add_argument("game_dir", help="مسار مجلد اللعبة")
+        sp.add_argument("--dry-run", action="store_true", help="معاينة الإحصائيات بدون ترجمة أو تعديل")
+        sp.add_argument("--skip-inject", action="store_true", help="ترجمة النصوص فقط بدون بناء/حقن الخط")
+        sp.add_argument("--no-shape", action="store_true", help="عدم تشبيك الحروف وعكس الاتجاه")
+        sp.add_argument(
+            "--fast-scan",
+            "--no-deep-scan",
+            action="store_true",
+            dest="fast_scan",
+            help="Unity: تعطيل الفحص العميق وإيقاف البحث عند وجود ملف لغة خارجي قوي",
+        )
         sp.add_argument(
             "--no-rpgmaker-text-fix",
             action="store_true",
@@ -141,7 +153,7 @@ def main(argv=None) -> int:
     p_cap.add_argument("--skip-inject", action="store_true", help="تحديث ArabicOverride.json فقط دون إعادة الحقن")
     p_cap.add_argument("--no-shape", action="store_true", help="عدم تشبيك الحروف وعكس الاتجاه")
 
-    for sp in (p_tr, p_cap):
+    for sp in (p_tr, p_cap, p_tw):
         sp.add_argument(
             "--glossary",
             default=None,
@@ -175,6 +187,78 @@ def main(argv=None) -> int:
         report = pipeline.scan(args.game_dir)
         _print_scan_report(report)
         return 0 if report.success else 1
+
+    if args.command == "scan-worker":
+        def _emit(stage: str, detail: str) -> None:
+            print(
+                json.dumps(
+                    {"type": "status", "stage": stage, "detail": detail},
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+
+        try:
+            report = pipeline.scan(args.game_dir, status_cb=_emit)
+            print(
+                json.dumps(
+                    {"type": "done", "report": report.to_dict()},
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return 0
+        except Exception as exc:
+            print(
+                json.dumps(
+                    {"type": "error", "message": str(exc)},
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return 1
+
+    if args.command == "translate-worker":
+        cancel_ev = threading.Event()
+        emit_lock = threading.Lock()
+
+        def _emit_json(payload: dict) -> None:
+            with emit_lock:
+                print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+        def _emit_status(stage: str, detail: str) -> None:
+            _emit_json({"type": "status", "stage": stage, "detail": detail})
+
+        def _emit_progress(cur: int, total: int) -> None:
+            _emit_json({"type": "progress", "cur": cur, "total": total})
+
+        def _watch_stdin() -> None:
+            try:
+                for raw_ln in sys.stdin:
+                    if raw_ln.strip().lower() == "cancel":
+                        cancel_ev.set()
+                        break
+            except Exception:
+                pass
+
+        threading.Thread(target=_watch_stdin, daemon=True).start()
+
+        try:
+            report = pipeline.translate(
+                args.game_dir,
+                dry_run=args.dry_run,
+                skip_inject=args.skip_inject,
+                progress_cb=_emit_progress,
+                cancel_event=cancel_ev,
+                status_cb=_emit_status,
+            )
+            _emit_json({"type": "done", "report": report.to_dict()})
+            if getattr(report, "interrupted", False):
+                return 130
+            return 0 if report.success else 1
+        except Exception as exc:
+            _emit_json({"type": "error", "message": str(exc)})
+            return 1
 
     if args.command == "translate":
         def _progress(cur: int, total: int) -> None:

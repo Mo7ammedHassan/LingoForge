@@ -259,10 +259,14 @@ def detect_il2cpp_ui_frameworks_from_files(
         return has_tmp, has_ugui
 
     scan_targets: List[Tuple[str, int]] = []
+    if data_dir and os.path.isdir(data_dir):
+        sa_path = os.path.join(data_dir, "ScriptingAssemblies.json")
+        if os.path.isfile(sa_path):
+            scan_targets.append((sa_path, 8 * 1024 * 1024))
     if metadata_path and os.path.isfile(metadata_path):
         scan_targets.append((metadata_path, 16 * 1024 * 1024))
     if data_dir and os.path.isdir(data_dir):
-        for fname in ("ScriptingAssemblies.json", "globalgamemanagers", "resources.assets", "data.unity3d"):
+        for fname in ("globalgamemanagers", "resources.assets", "data.unity3d"):
             candidate = os.path.join(data_dir, fname)
             if os.path.isfile(candidate):
                 scan_targets.append((candidate, 8 * 1024 * 1024))

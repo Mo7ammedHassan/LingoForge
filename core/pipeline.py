@@ -106,8 +106,22 @@ class AutoTranslatorPipeline:
         self._configure_adapter(adapter)
         return adapter, engine
 
-    def scan(self, game_dir: str) -> PipelineReport:
+    @staticmethod
+    def _emit_status(
+        status_cb: Optional[Callable[[str, str], None]],
+        stage: str,
+        detail: str,
+    ) -> None:
+        if status_cb is not None:
+            status_cb(stage, detail)
+
+    def scan(
+        self,
+        game_dir: str,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+    ) -> PipelineReport:
         """فحص مجلد اللعبة واكتشاف المحرك وملفات اللغة المرشحة بدون تعديل أي ملف."""
+        self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
         adapter, engine = self._resolve_adapter(game_dir)
         report = PipelineReport(engine=engine)
         for rw in getattr(engine, "risk_warnings", []):
@@ -129,9 +143,19 @@ class AutoTranslatorPipeline:
             report.errors.append(engine.unsupported_reason)
             return report
 
+        self._emit_status(
+            status_cb,
+            "scan",
+            f"جاري فحص ملفات {engine.engine_name} والبحث عن مصادر النصوص...",
+        )
         candidates, dll_hints = adapter.scan_language_files(engine)
         report.candidates = candidates
         report.dll_hints = dll_hints
+        self._emit_status(
+            status_cb,
+            "select",
+            f"جاري تقييم وترتيب الملفات المرشحة ({len(candidates)} ملف)...",
+        )
         selected_files = adapter.select_language_files(
             engine, candidates, min_score=self.MIN_CANDIDATE_SCORE
         )
@@ -140,6 +164,9 @@ class AutoTranslatorPipeline:
             report.selected_file = selected_files[0]
             report.success = True
         else:
+            for hint in dll_hints:
+                if hint.startswith(("تحذير", "تنبيه")) and hint not in report.warnings:
+                    report.warnings.append(hint)
             report.warnings.append(
                 "لم يُعثر على ملف لغة بدرجة ثقة كافية (>= 45)؛ قد تكون النصوص مدمجة داخل ملفات اللعبة أو الكود."
             )
@@ -149,7 +176,10 @@ class AutoTranslatorPipeline:
         self, candidate: CandidateFile, warnings: List[str]
     ) -> Tuple[Optional[str], Optional[str]]:
         """تحديد ملف المصدر النظيف للقراءة مع حماية النسخة الإنجليزية لو كان الملف الحالي معرباً."""
-        if candidate.skip_backup or candidate.format_name in ("unity_assets", "unity_code"):
+        if candidate.skip_backup or candidate.format_name in (
+            "unity_assets",
+            "unity_code",
+        ):
             return candidate.path, None
 
         bak_path = candidate.path + ".bak"
@@ -172,6 +202,7 @@ class AutoTranslatorPipeline:
         skip_inject: bool = False,
         progress_cb: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
+        status_cb: Optional[Callable[[str, str], None]] = None,
     ) -> PipelineReport:
         """تشغيل دورة التعريب بنظام الالتزام الآمن على مرحلتين لحماية اللعبة عند انقطاع الكهرباء."""
         pre_warnings: List[str] = []
@@ -184,7 +215,7 @@ class AutoTranslatorPipeline:
             pre_warnings.extend(rec_warns)
 
         # المرحلة 0: الفحص والقراءة فقط دون لمس ملفات اللعبة
-        report = self.scan(game_dir)
+        report = self.scan(game_dir, status_cb=status_cb)
         if pre_warnings:
             report.warnings = pre_warnings + report.warnings
         if not report.engine.supported:
@@ -205,11 +236,12 @@ class AutoTranslatorPipeline:
         stats = TranslationStats()
         unique_lines: List[str] = []
         seen_lines = set()
+        self._emit_status(status_cb, "glossary", "جاري تحميل قاموس المصطلحات...")
         glossary = self._resolve_glossary(game_dir, report.warnings)
         glossary_direct_seen: set = set()
         glossary_inline_seen: set = set()
 
-        for selected in targets:
+        for idx, selected in enumerate(targets, start=1):
             handler = get_format_handler(selected.format_name)
             if handler is None:
                 report.errors.append(
@@ -225,6 +257,11 @@ class AutoTranslatorPipeline:
                 report.success = False
                 return report
 
+            self._emit_status(
+                status_cb,
+                "read",
+                f"جاري قراءة الملف ({idx}/{len(targets)}): {selected.relative_path}...",
+            )
             doc = handler.load(source_read_path)
             if doc.game_dir is None:
                 doc.game_dir = os.path.abspath(game_dir)
@@ -232,6 +269,11 @@ class AutoTranslatorPipeline:
             stats.total_keys += len(flat_items)
             parsed_entries: List[Tuple[PathTuple, str, list]] = []
 
+            self._emit_status(
+                status_cb,
+                "extract",
+                f"جاري استخراج النصوص ({idx}/{len(targets)}): {selected.relative_path} ({len(flat_items)} عنصر)...",
+            )
             for path_tuple, flat_key, orig_val in flat_items:
                 if not adapter.is_translatable_entry(doc, path_tuple, flat_key, orig_val):
                     continue
@@ -313,6 +355,11 @@ class AutoTranslatorPipeline:
 
         try:
             if unique_lines:
+                self._emit_status(
+                    status_cb,
+                    "translate",
+                    f"جاري ترجمة {len(unique_lines)} سطراً فريداً...",
+                )
                 translated_map, batches_sent, cached_count = self.translator.translate_lines(
                     unique_lines, **tr_kwargs
                 )
@@ -357,6 +404,11 @@ class AutoTranslatorPipeline:
             return report
 
         # المرحلة 2: التحضير والتحقق في مجلد معزول (staging/) — اللعبة لا تزال سليمة 100%
+        self._emit_status(
+            status_cb,
+            "stage",
+            "جاري تجهيز وتجميع الملفات المترجمة في المنطقة المعزولة...",
+        )
         session_state["status"] = "staging"
         session_state["completed_lines"] = len(unique_lines)
         TransactionJournal.save_session(game_dir, session_state)
@@ -375,7 +427,7 @@ class AutoTranslatorPipeline:
             for selected, handler, doc, parsed_entries in prepared_files:
                 replacements: Dict[PathTuple, str] = {}
                 for path_tuple, orig_val, line_records in parsed_entries:
-                    replacements[path_tuple] = self._assemble_line_records(
+                    assembled_val = self._assemble_line_records(
                         orig_val,
                         line_records,
                         translated_map,
@@ -384,6 +436,7 @@ class AutoTranslatorPipeline:
                         report.warnings,
                         key_label=".".join(map(str, path_tuple)),
                     )
+                    replacements[path_tuple] = assembled_val
 
                 is_overlay = selected.skip_backup or selected.format_name in (
                     "unity_assets",
@@ -422,6 +475,11 @@ class AutoTranslatorPipeline:
 
         session_state["staged_files"] = staged_files_meta
         # المرحلة 3: الالتزام الذري السريع (نسخ احتياطي أولاً -> استبدال ذري -> تطبيق overlays -> حقن)
+        self._emit_status(
+            status_cb,
+            "commit",
+            "جاري حفظ النسخة الاحتياطية وتطبيق الملفات وحقن الخط...",
+        )
         session_state["status"] = "committing"
         TransactionJournal.save_session(game_dir, session_state)
 
@@ -550,8 +608,10 @@ class AutoTranslatorPipeline:
         game_dir: str,
         skip_inject: bool = False,
         progress_cb: Optional[Callable[[int, int], None]] = None,
+        status_cb: Optional[Callable[[str, str], None]] = None,
     ) -> PipelineReport:
         """استيراد وترجمة النصوص الملتقطة وقت التشغيل (arabic_captured_texts.txt) ودمجها في ArabicOverride.json."""
+        self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
         adapter, engine = self._resolve_adapter(game_dir)
         report = PipelineReport(engine=engine, success=False)
         if not engine.supported:
@@ -567,6 +627,11 @@ class AutoTranslatorPipeline:
             )
             return report
 
+        self._emit_status(
+            status_cb,
+            "read",
+            f"جاري قراءة النصوص الملتقطة من {CAPTURED_TEXTS_FILENAME}...",
+        )
         raw_captured = load_captured_texts_file(captured_path)
         stats = TranslationStats(total_keys=len(raw_captured))
         unique_lines: List[str] = []
@@ -576,6 +641,11 @@ class AutoTranslatorPipeline:
         glossary_direct_seen: set = set()
         glossary_inline_seen: set = set()
 
+        self._emit_status(
+            status_cb,
+            "extract",
+            f"جاري استخراج وتجهيز النصوص الملتقطة ({len(raw_captured)} سطر)...",
+        )
         for text in raw_captured:
             if not adapter.is_translatable_value("captured", text):
                 continue
@@ -603,6 +673,11 @@ class AutoTranslatorPipeline:
             BackupManager.get_state_dir(abs_dir), "translation_cache.json"
         )
         if unique_lines:
+            self._emit_status(
+                status_cb,
+                "translate",
+                f"جاري ترجمة {len(unique_lines)} نصاً ملتقطاً...",
+            )
             translated_map, batches_sent, cached_count = self.translator.translate_lines(
                 unique_lines,
                 source_lang="en",
@@ -614,7 +689,7 @@ class AutoTranslatorPipeline:
             translated_map, batches_sent, cached_count = {}, 0, 0
         stats.batches_sent = batches_sent
         stats.cached_lines = cached_count
-        stats.translated_lines = len(translated_map) + len(glossary_direct_seen) + len(glossary_direct_seen)
+        stats.translated_lines = len(translated_map) + len(glossary_direct_seen)
         report.stats = stats
 
         should_shape = self.shape_arabic and adapter.requires_arabic_shaping(engine)
@@ -630,6 +705,11 @@ class AutoTranslatorPipeline:
                 key_label=f"captured_{idx}",
             )
 
+        self._emit_status(
+            status_cb,
+            "commit",
+            "جاري دمج الترجمات في ArabicOverride.json...",
+        )
         override_path = merge_translations_into_override(
             abs_dir,
             new_by_source=new_by_source,
