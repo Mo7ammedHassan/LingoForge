@@ -8,6 +8,7 @@ import tempfile
 from typing import List, Optional, Tuple
 
 from core.backup import BackupManager, atomic_copy_file, atomic_write_text
+from core.fonts import get_default_arabic_font_filename, resolve_arabic_font_path
 from core.models import EngineInfo, InjectionResult
 
 
@@ -21,28 +22,6 @@ def find_csc_compiler() -> Optional[str]:
         if os.path.isfile(path):
             return path
     return shutil.which("csc")
-
-
-def resolve_arabic_font_path(custom_font_path: Optional[str] = None) -> Optional[str]:
-    """تحديد مسار الخط العربي الافتراضي (IBM Plex Sans Arabic) أو خط مخصص."""
-    if custom_font_path:
-        abs_custom = os.path.abspath(custom_font_path)
-        if os.path.isfile(abs_custom) and os.path.getsize(abs_custom) > 1024:
-            return abs_custom
-
-    translator_root = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "..")
-    )
-    parent_root = os.path.dirname(translator_root)
-    candidates = [
-        os.path.join(translator_root, "assets", "fonts", "IBMPlexSansArabic-Regular.ttf"),
-        os.path.join(parent_root, "IBM_Plex_Sans_Arabic", "IBMPlexSansArabic-Regular.ttf"),
-        os.path.join(translator_root, "assets", "fonts", "ArabicFont.ttf"),
-    ]
-    for path in candidates:
-        if os.path.isfile(path) and os.path.getsize(path) > 1024:
-            return path
-    return None
 
 
 def find_coreclr_runtime(
@@ -446,10 +425,10 @@ class UnityInjector:
             return InjectionResult(
                 success=False,
                 method="font_not_found",
-                message="تعذر العثور على ملف الخط العربي (IBMPlexSansArabic-Regular.ttf).",
+                message=f"تعذر العثور على ملف الخط العربي ({get_default_arabic_font_filename()}).",
             )
 
-        res = self.inject(engine, skip_runtime_font=False)
+        res = self.inject(engine, skip_runtime_font=False, custom_font_path=custom_font_path)
         if res.success:
             if font_dst not in res.output_files:
                 res.output_files.append(font_dst)
@@ -459,7 +438,12 @@ class UnityInjector:
             )
         return res
 
-    def inject(self, engine: EngineInfo, skip_runtime_font: bool = False) -> InjectionResult:
+    def inject(
+        self,
+        engine: EngineInfo,
+        skip_runtime_font: bool = False,
+        custom_font_path: Optional[str] = None,
+    ) -> InjectionResult:
         """تنفيذ الحقن المناسب للعبة Unity حسب نوع البناء والملفات المتوفرة."""
         if skip_runtime_font:
             return InjectionResult(
@@ -468,7 +452,7 @@ class UnityInjector:
                 message="تم تخطي حقن الخط العربي وقت التشغيل بناءً على طلب المستخدم.",
             )
 
-        deployed_font = self.deploy_arabic_font(engine.game_dir)
+        deployed_font = self.deploy_arabic_font(engine.game_dir, custom_font_path=custom_font_path)
 
         if engine.scripting_backend == "IL2CPP":
             res = self._inject_il2cpp(engine)

@@ -54,6 +54,7 @@ class AutoTranslatorPipeline:
         use_glossary: bool = True,
         glossary_path: Optional[str] = None,
         glossary: Optional[GamingGlossary] = None,
+        font_path: Optional[str] = None,
     ) -> None:
         self._fixed_adapter = adapter
         self._adapters = list(adapters) if adapters is not None else None
@@ -64,6 +65,10 @@ class AutoTranslatorPipeline:
         self.use_glossary = use_glossary
         self.glossary_path = glossary_path
         self._explicit_glossary = glossary
+        raw_font = font_path if font_path is not None else self.engine_options.get("font_path")
+        self.font_path: Optional[str] = str(raw_font).strip() if raw_font else None
+        if self.font_path:
+            self.engine_options["font_path"] = self.font_path
 
     def _resolve_glossary(self, game_dir: str, warnings: List[str]) -> GamingGlossary:
         """تحميل القاموس المناسب وفق إعدادات الخط وسلسلة الأولوية."""
@@ -92,7 +97,10 @@ class AutoTranslatorPipeline:
     def _configure_adapter(self, adapter: GameEngineAdapter) -> None:
         configure = getattr(adapter, "configure", None)
         if callable(configure):
-            configure(self.engine_options)
+            opts = dict(self.engine_options)
+            if self.font_path:
+                opts["font_path"] = self.font_path
+            configure(opts)
 
     def _resolve_adapter(self, game_dir: str) -> Tuple[GameEngineAdapter, EngineInfo]:
         """تحديد محوّل المحرك المناسب لمجلد اللعبة وتحديث self.adapter."""
@@ -728,13 +736,14 @@ class AutoTranslatorPipeline:
         return report
 
     def update_font(self, game_dir: str, font_path: Optional[str] = None) -> PipelineReport:
-        """إضافة أو تحديث الخط العربي الافتراضي على لعبة معرّبة مسبقاً دون تعديل نصوصها."""
+        """إضافة أو تحديث الخط العربي الافتراضي أو المختار على لعبة معرّبة مسبقاً دون تعديل نصوصها."""
         adapter, engine = self._resolve_adapter(game_dir)
         report = PipelineReport(engine=engine, success=False)
         if not engine.supported:
             report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
             return report
-        injection = adapter.update_font(engine, custom_font_path=font_path)
+        chosen_font = font_path if font_path is not None else self.font_path
+        injection = adapter.update_font(engine, custom_font_path=chosen_font)
         report.injection = injection
         report.success = injection.success
         if not injection.success:

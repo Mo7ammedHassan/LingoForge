@@ -90,6 +90,11 @@ def main(argv=None) -> int:
         dest="fast_scan",
         help="Unity: تعطيل الفحص العميق وإيقاف البحث عند وجود ملف لغة خارجي قوي",
     )
+    p_scan.add_argument(
+        "--aes-key",
+        default=None,
+        help="Unreal: مفتاح فك تشفير حزم .pak (Hex 64 خانة أو Base64)",
+    )
 
     p_sw = sub.add_parser("scan-worker", help=argparse.SUPPRESS)
     p_sw.add_argument("game_dir", help="مسار مجلد اللعبة")
@@ -99,6 +104,7 @@ def main(argv=None) -> int:
         action="store_true",
         dest="fast_scan",
     )
+    p_sw.add_argument("--aes-key", default=None)
 
     p_tr = sub.add_parser("translate", help="تشغيل التعريب والحقن التلقائي الكامل")
     p_tw = sub.add_parser("translate-worker", help=argparse.SUPPRESS)
@@ -115,6 +121,11 @@ def main(argv=None) -> int:
             help="Unity: تعطيل الفحص العميق وإيقاف البحث عند وجود ملف لغة خارجي قوي",
         )
         sp.add_argument(
+            "--aes-key",
+            default=None,
+            help="Unreal: مفتاح فك تشفير حزم .pak (Hex 64 خانة أو Base64)",
+        )
+        sp.add_argument(
             "--no-rpgmaker-text-fix",
             action="store_true",
             help="RPG Maker: عدم نشر إضافة رسم الحوار العربي متصلاً (AutoTranslator_ArabicText.js)",
@@ -124,6 +135,11 @@ def main(argv=None) -> int:
             choices=("word", "line"),
             default="word",
             help="RPG Maker: رسم الحوار كلمةً كلمة (word، افتراضي) أو المقطع كاملاً (line)",
+        )
+        sp.add_argument(
+            "--font",
+            default=None,
+            help="معرّف خط مدمج (noto_kufi, noto_sans, vazirmatn, amiri, ibm_plex) أو مسار خط TTF/OTF",
         )
 
     p_rb = sub.add_parser("rollback", help="استرجاع النسخة الأصلية للملفات المعدّلة")
@@ -175,12 +191,14 @@ def main(argv=None) -> int:
         "rpgmaker_text_fix": not getattr(args, "no_rpgmaker_text_fix", False),
         "rpgmaker_text_fix_mode": getattr(args, "rpgmaker_text_mode", "word"),
         "deep_scan": not getattr(args, "fast_scan", False),
+        "unreal_aes_key": getattr(args, "aes_key", None),
     }
     pipeline = AutoTranslatorPipeline(
         shape_arabic=not getattr(args, "no_shape", False),
         engine_options=engine_options,
         use_glossary=not getattr(args, "no_glossary", False),
         glossary_path=getattr(args, "glossary", None),
+        font_path=getattr(args, "font", None),
     )
 
     if args.command == "scan":

@@ -30,11 +30,14 @@ class UnityAdapter(GameEngineAdapter):
         self.scanner = UnityLanguageScanner()
         self.injector = UnityInjector()
         self.deep_scan: bool = True
+        self._font_path: Optional[str] = None
         self.options: Dict[str, Any] = {}
 
     def configure(self, options: Optional[Dict[str, Any]] = None) -> None:
         super().configure(options)
         self.deep_scan = bool(self.options.get("deep_scan", True))
+        raw_font = self.options.get("font_path")
+        self._font_path = str(raw_font).strip() if raw_font else None
 
     def detect(self, game_dir: str) -> EngineInfo:
         return self.detector.detect(game_dir)
@@ -292,7 +295,9 @@ class UnityAdapter(GameEngineAdapter):
         language_file: Optional[CandidateFile],
         skip_runtime_font: bool = False,
     ) -> InjectionResult:
-        return self.injector.inject(engine, skip_runtime_font=skip_runtime_font)
+        return self.injector.inject(
+            engine, skip_runtime_font=skip_runtime_font, custom_font_path=self._font_path
+        )
 
     def update_font(
         self,

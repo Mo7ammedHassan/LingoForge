@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """محوّل محرك Unreal Engine (UE4 / UE5) الكامل عبر GameEngineAdapter."""
 
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.models import CandidateFile, EngineInfo, InjectionResult
 from engines.base import GameEngineAdapter
@@ -15,9 +15,16 @@ class UnrealAdapter(GameEngineAdapter):
 
     def __init__(self, requires_arabic_shaping: Optional[bool] = None) -> None:
         self._shaping_override = requires_arabic_shaping
+        self._font_path: Optional[str] = None
+        self.options: Dict[str, Any] = {}
         self.detector = UnrealDetector()
         self.scanner = UnrealLanguageScanner()
         self.injector = UnrealInjector()
+
+    def configure(self, options: Optional[Dict[str, Any]] = None) -> None:
+        super().configure(options)
+        raw_font = self.options.get("font_path")
+        self._font_path = str(raw_font).strip() if raw_font else None
 
     def detect(self, game_dir: str) -> EngineInfo:
         info = self.detector.detect(game_dir)
@@ -56,7 +63,9 @@ class UnrealAdapter(GameEngineAdapter):
         language_file: Optional[CandidateFile],
         skip_runtime_font: bool = False,
     ) -> InjectionResult:
-        return self.injector.inject(engine, skip_runtime_font=skip_runtime_font)
+        return self.injector.inject(
+            engine, skip_runtime_font=skip_runtime_font, custom_font_path=self._font_path
+        )
 
     def update_font(
         self,

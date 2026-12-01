@@ -1829,11 +1829,11 @@ class CompressedAndLocalizationTableTests(unittest.TestCase):
 
 
 class DefaultArabicFontAndUpdateTests(unittest.TestCase):
-    def test_resolve_default_ibm_plex_sans_arabic_and_invalid_custom_fallback(self):
+    def test_resolve_default_noto_kufi_arabic_and_invalid_custom_fallback(self):
         default_font = resolve_arabic_font_path()
         self.assertIsNotNone(default_font)
         self.assertTrue(os.path.isfile(default_font))
-        self.assertIn("IBMPlexSansArabic", os.path.basename(default_font))
+        self.assertIn("NotoKufiArabic", os.path.basename(default_font))
 
         with tempfile.TemporaryDirectory() as tmp:
             bad_font = os.path.join(tmp, "tiny.ttf")
@@ -2246,11 +2246,11 @@ class RpgMakerMvMzTests(unittest.TestCase):
             self.assertEqual(ev_list[10]["parameters"][0]["name"], "Town_Night")
 
             # التحقق من حقن الخط و CSS
-            font_dst = os.path.join(mv_fonts, "IBMPlexSansArabic-Regular.ttf")
+            font_dst = os.path.join(mv_fonts, "NotoKufiArabic-Regular.ttf")
             self.assertTrue(os.path.isfile(font_dst))
             with open(css_path, "r", encoding="utf-8") as f:
                 new_css = f.read()
-            self.assertIn("IBMPlexSansArabic-Regular.ttf", new_css)
+            self.assertIn("NotoKufiArabic-Regular.ttf", new_css)
             self.assertIn("direction: rtl;", new_css)
 
             # التحقق من Rollback الكامل
@@ -2344,13 +2344,13 @@ class RpgMakerMvMzTests(unittest.TestCase):
             self.assertEqual(ev_mz[3]["parameters"][0], "VisuMZ_Message")
             self.assertEqual(ev_mz[3]["parameters"][2], "Open Log")
 
-            font_dst = os.path.join(mz_fonts, "IBMPlexSansArabic-Regular.ttf")
+            font_dst = os.path.join(mz_fonts, "NotoKufiArabic-Regular.ttf")
             css_path = os.path.join(mz_fonts, "gamefont.css")
             self.assertTrue(os.path.isfile(font_dst))
             self.assertTrue(os.path.isfile(css_path))
             with open(game_css_path, "r", encoding="utf-8") as f:
                 game_css_txt = f.read()
-            self.assertIn("../fonts/IBMPlexSansArabic-Regular.ttf", game_css_txt)
+            self.assertIn("../fonts/NotoKufiArabic-Regular.ttf", game_css_txt)
             self.assertIn("direction: rtl;", game_css_txt)
 
             # اختبار update_font المستقل بدون تكرار كتلة CSS
@@ -2569,7 +2569,7 @@ class Godot3And4Tests(unittest.TestCase):
             self.assertRegex(po_text, r"[\uFE70-\uFEFF]")
 
             # التحقق من الخط و .tres و override.cfg و arabic_patch.pck
-            font_dst = os.path.join(tmp, "arabic_l10n", "IBMPlexSansArabic-Regular.ttf")
+            font_dst = os.path.join(tmp, "arabic_l10n", "NotoKufiArabic-Regular.ttf")
             tres_dst = os.path.join(tmp, "arabic_l10n", "arabic_font.tres")
             patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
             self.assertTrue(os.path.isfile(font_dst))
@@ -2731,7 +2731,7 @@ class Godot3And4Tests(unittest.TestCase):
             self.assertIn("locale/translations=PackedStringArray(", cfg_txt)
             self.assertIn("res://arabic_l10n/translations/ui.ar.po", cfg_txt)
             self.assertIn(
-                'theme/custom_font="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf"',
+                'theme/custom_font="res://arabic_l10n/NotoKufiArabic-Regular.ttf"',
                 cfg_txt,
             )
             self.assertNotIn("[autoload]", cfg_txt)
@@ -3181,7 +3181,7 @@ class UnrealEngineTests(unittest.TestCase):
 
             mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
             font_disk = os.path.join(
-                tmp, "StarOdyssey", "Content", "Localization", "ArabicFonts", "IBMPlexSansArabic-Regular.ttf"
+                tmp, "StarOdyssey", "Content", "Localization", "ArabicFonts", "NotoKufiArabic-Regular.ttf"
             )
             ini_disk = os.path.join(tmp, "StarOdyssey", "Config", "DefaultEngine.ini")
             self.assertTrue(os.path.isfile(mod_pak))
@@ -3844,7 +3844,7 @@ class GodotSmazAndThemeMergeTests(unittest.TestCase):
             self.assertIn("bg_color = Color(0.1, 0.1, 0.2, 1)", merged_txt)
             self.assertIn("Button/colors/font_color = Color(1, 0.9, 0.2, 1)", merged_txt)
             self.assertIn('Button/styles/normal = SubResource("StyleBoxFlat_1")', merged_txt)
-            self.assertIn('path="res://arabic_l10n/IBMPlexSansArabic-Regular.ttf"', merged_txt)
+            self.assertIn('path="res://arabic_l10n/NotoKufiArabic-Regular.ttf"', merged_txt)
             self.assertIn('default_font = ExtResource("99_ar")', merged_txt)
             self.assertIn('Button/fonts/font = ExtResource("99_ar")', merged_txt)
 
@@ -8031,7 +8031,7 @@ class GodotPckV3V4AndDialogicTests(unittest.TestCase):
             patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
             autoload_gd = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
             override_cfg = os.path.join(tmp, "override.cfg")
-            font_ttf = os.path.join(tmp, "arabic_l10n", "IBMPlexSansArabic-Regular.ttf")
+            font_ttf = os.path.join(tmp, "arabic_l10n", "NotoKufiArabic-Regular.ttf")
             for expected_path in (patch_pck, autoload_gd, override_cfg, font_ttf):
                 self.assertTrue(os.path.isfile(expected_path), f"Missing output: {expected_path}")
 
@@ -11147,6 +11147,161 @@ class PerformanceAndSafetyHardeningTests(unittest.TestCase):
         self.assertIn("Space", results["Hold the Space key to jump"][2])
         self.assertTrue(results["Confirm (Tab) or cancel"][0])
         self.assertIn("Tab", results["Confirm (Tab) or cancel"][2])
+
+
+class BundledArabicFontsAndSwitcherTests(unittest.TestCase):
+    @staticmethod
+    def _extract_sfnt_tables_and_codepoints(ttf_bytes: bytes):
+        num_tables = struct.unpack_from(">H", ttf_bytes, 4)[0]
+        tables = {}
+        for i in range(num_tables):
+            off = 12 + i * 16
+            tag = ttf_bytes[off : off + 4]
+            t_off, t_len = struct.unpack_from(">II", ttf_bytes, off + 8)
+            tables[tag] = (t_off, t_len)
+        covered = set()
+        cmap_off, _ = tables[b"cmap"]
+        num_sub = struct.unpack_from(">H", ttf_bytes, cmap_off + 2)[0]
+        for i in range(num_sub):
+            pid, eid, rel_off = struct.unpack_from(">HHI", ttf_bytes, cmap_off + 4 + i * 8)
+            if (pid, eid) not in ((3, 1), (3, 10), (0, 3), (0, 4)):
+                continue
+            sub_off = cmap_off + rel_off
+            fmt = struct.unpack_from(">H", ttf_bytes, sub_off)[0]
+            if fmt == 4:
+                seg_count = struct.unpack_from(">H", ttf_bytes, sub_off + 6)[0] // 2
+                ends_off = sub_off + 14
+                starts_off = ends_off + seg_count * 2 + 2
+                deltas_off = starts_off + seg_count * 2
+                ranges_off = deltas_off + seg_count * 2
+                for s_idx in range(seg_count):
+                    end_c = struct.unpack_from(">H", ttf_bytes, ends_off + s_idx * 2)[0]
+                    start_c = struct.unpack_from(">H", ttf_bytes, starts_off + s_idx * 2)[0]
+                    delta = struct.unpack_from(">h", ttf_bytes, deltas_off + s_idx * 2)[0]
+                    id_range_off = struct.unpack_from(">H", ttf_bytes, ranges_off + s_idx * 2)[0]
+                    if start_c == 0xFFFF:
+                        continue
+                    for cp in range(start_c, end_c + 1):
+                        if id_range_off == 0:
+                            gid = (cp + delta) & 0xFFFF
+                        else:
+                            gptr = ranges_off + s_idx * 2 + id_range_off + 2 * (cp - start_c)
+                            raw_g = struct.unpack_from(">H", ttf_bytes, gptr)[0]
+                            gid = ((raw_g + delta) & 0xFFFF) if raw_g else 0
+                        if gid != 0:
+                            covered.add(cp)
+            elif fmt == 12:
+                n_groups = struct.unpack_from(">I", ttf_bytes, sub_off + 12)[0]
+                for g_idx in range(n_groups):
+                    sc, ec, sg = struct.unpack_from(">III", ttf_bytes, sub_off + 16 + g_idx * 12)
+                    if ec - sc <= 4096:
+                        for cp in range(sc, ec + 1):
+                            covered.add(cp)
+        return tables, covered
+
+    def test_all_five_bundled_fonts_exist_valid_and_support_presentation_forms_b(self):
+        from core.fonts import (
+            DEFAULT_FONT_ID,
+            list_available_arabic_fonts,
+            resolve_arabic_font_path,
+            resolve_arabic_font_weights,
+        )
+
+        fonts = list_available_arabic_fonts()
+        ids = [f["id"] for f in fonts]
+        self.assertEqual(
+            ids,
+            ["noto_kufi", "noto_sans", "vazirmatn", "amiri", "ibm_plex"],
+        )
+        self.assertEqual(DEFAULT_FONT_ID, "noto_kufi")
+        self.assertEqual(
+            os.path.basename(resolve_arabic_font_path() or ""),
+            "NotoKufiArabic-Regular.ttf",
+        )
+
+        required_probes = (
+            ord("A"), ord("a"), ord("0"),
+            0x0627, 0x0628, 0x0644, 0x064A, 0x064B, 0x0651,
+            0xFE8D, 0xFE8E, 0xFE8F, 0xFEB1, 0xFEDD, 0xFEE1, 0xFEFB, 0xFEFC,
+        )
+        for spec in fonts:
+            resolved = resolve_arabic_font_path(spec["id"])
+            self.assertEqual(resolved, spec["path"])
+            with open(resolved, "rb") as f:
+                data = f.read()
+            tables, covered = self._extract_sfnt_tables_and_codepoints(data)
+            self.assertNotIn(b"fvar", tables, spec["id"])
+            for cp in required_probes:
+                self.assertIn(cp, covered, f"{spec['id']} missing U+{cp:04X}")
+
+        vaz_weights = resolve_arabic_font_weights("Vazirmatn-Regular.ttf", custom_font_path="vazirmatn")
+        self.assertTrue((vaz_weights["bold"] or "").endswith("Vazirmatn-Bold.ttf"))
+        self.assertTrue((vaz_weights["light"] or "").endswith("Vazirmatn-Light.ttf"))
+
+        amiri_weights = resolve_arabic_font_weights("Amiri-Regular.ttf", custom_font_path="amiri")
+        self.assertTrue((amiri_weights["bold"] or "").endswith("Amiri-Bold.ttf"))
+        self.assertIsNone(amiri_weights["light"])
+
+    def test_pipeline_and_gui_font_switcher_propagates_selected_font(self):
+        import tkinter as tk
+        from ui.gui import TranslatorGUI
+
+        with tempfile.TemporaryDirectory() as tmp:
+            www_dir = os.path.join(tmp, "www")
+            data_dir = os.path.join(www_dir, "data")
+            fonts_dir = os.path.join(www_dir, "fonts")
+            os.makedirs(data_dir)
+            os.makedirs(fonts_dir)
+            with open(os.path.join(tmp, "Game.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(www_dir, "index.html"), "w", encoding="utf-8") as f:
+                f.write("<html><body></body></html>")
+            with open(os.path.join(fonts_dir, "gamefont.css"), "w", encoding="utf-8") as f:
+                f.write("@font-face { font-family: GameFont; src: url('mplus-1m-regular.ttf'); }\n")
+            with open(os.path.join(data_dir, "System.json"), "w", encoding="utf-8") as f:
+                json.dump({"gameTitle": "Font Switch Quest", "terms": {"basic": ["Level", "LV"]}}, f)
+
+            def fake_ep(ep, text, src, tgt):
+                return "مهمة تبديل الخط" if "Font Switch" in text else text
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                font_path="vazirmatn",
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertTrue(os.path.isfile(os.path.join(fonts_dir, "Vazirmatn-Regular.ttf")))
+            self.assertFalse(os.path.exists(os.path.join(fonts_dir, "NotoKufiArabic-Regular.ttf")))
+
+            # التبديل لخط Amiri عبر update_font
+            uf = pipe.update_font(tmp, font_path="amiri")
+            self.assertTrue(uf.success, uf.errors)
+            self.assertTrue(os.path.isfile(os.path.join(fonts_dir, "Amiri-Regular.ttf")))
+
+            _, warns = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(warns, [])
+
+            try:
+                root = tk.Tk()
+                root.withdraw()
+            except tk.TclError as exc:
+                self.skipTest(f"Tk unavailable: {exc}")
+            try:
+                app = TranslatorGUI(root=root, initial_game_dir=tmp)
+                self.assertEqual(app.get_selected_font_path(), "noto_kufi")
+                self.assertIn("Noto Kufi Arabic (الافتراضي)", list(app.font_combo["values"]))
+                self.assertIn("Vazirmatn", list(app.font_combo["values"]))
+                app.font_choice_var.set("Vazirmatn")
+                app._on_font_combo_selected()
+                self.assertEqual(app.get_selected_font_path(), "vazirmatn")
+                self.assertEqual(app._get_pipeline().font_path, "vazirmatn")
+                cmd = app._build_translate_worker_cmd(tmp)
+                self.assertIn("--font", cmd)
+                self.assertEqual(cmd[cmd.index("--font") + 1], "vazirmatn")
+            finally:
+                root.destroy()
+
+
 
 
 if __name__ == "__main__":

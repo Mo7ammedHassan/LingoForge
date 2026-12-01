@@ -21,6 +21,7 @@ class RPGMakerAdapter(GameEngineAdapter):
         self.detector = RPGMakerDetector()
         self.scanner = RPGMakerLanguageScanner()
         self.injector = RPGMakerInjector()
+        self._font_path: Optional[str] = None
 
     def configure(self, options=None) -> None:
         super().configure(options)
@@ -28,6 +29,8 @@ class RPGMakerAdapter(GameEngineAdapter):
         self.injector.enable_text_fix = bool(opts.get("rpgmaker_text_fix", True))
         mode = str(opts.get("rpgmaker_text_fix_mode", "word")).lower()
         self.injector.text_fix_mode = "line" if mode == "line" else "word"
+        raw_font = opts.get("font_path")
+        self._font_path = str(raw_font).strip() if raw_font else None
 
     def detect(self, game_dir: str) -> EngineInfo:
         return self.detector.detect(game_dir)
@@ -66,7 +69,9 @@ class RPGMakerAdapter(GameEngineAdapter):
         language_file: Optional[CandidateFile],
         skip_runtime_font: bool = False,
     ) -> InjectionResult:
-        return self.injector.inject(engine, skip_runtime_font=skip_runtime_font)
+        return self.injector.inject(
+            engine, skip_runtime_font=skip_runtime_font, custom_font_path=self._font_path
+        )
 
     def update_font(
         self,

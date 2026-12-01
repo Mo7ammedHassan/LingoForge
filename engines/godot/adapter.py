@@ -2,7 +2,7 @@
 """محوّل محرك Godot (3.x / 4.x) الكامل عبر GameEngineAdapter."""
 
 import os
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.models import CandidateFile, EngineInfo, InjectionResult
 from engines.base import GameEngineAdapter
@@ -18,6 +18,13 @@ class GodotAdapter(GameEngineAdapter):
         self.detector = GodotDetector()
         self.scanner = GodotLanguageScanner()
         self.injector = GodotInjector()
+        self._font_path: Optional[str] = None
+        self.options: Dict[str, Any] = {}
+
+    def configure(self, options: Optional[Dict[str, Any]] = None) -> None:
+        super().configure(options)
+        raw_font = self.options.get("font_path")
+        self._font_path = str(raw_font).strip() if raw_font else None
 
     def detect(self, game_dir: str) -> EngineInfo:
         return self.detector.detect(game_dir)
@@ -53,7 +60,9 @@ class GodotAdapter(GameEngineAdapter):
         language_file: Optional[CandidateFile],
         skip_runtime_font: bool = False,
     ) -> InjectionResult:
-        return self.injector.inject(engine, skip_runtime_font=skip_runtime_font)
+        return self.injector.inject(
+            engine, skip_runtime_font=skip_runtime_font, custom_font_path=self._font_path
+        )
 
     def update_font(
         self,

@@ -14,6 +14,7 @@ from tkinter.scrolledtext import ScrolledText
 from typing import Callable, Dict, List, Optional, Tuple
 
 from core.backup import BackupManager, TransactionJournal
+from core.fonts import list_available_arabic_fonts
 from core.models import PipelineReport
 from core.pipeline import AutoTranslatorPipeline
 from translators.glossary import ensure_game_glossary_template
@@ -50,6 +51,8 @@ class TranslatorGUI:
         "error": ("خطأ", "#dc2626", "#fee2e2", False),
     }
 
+    _CUSTOM_FONT_LABEL = "خط مخصص من الجهاز..."
+
     def __init__(
         self,
         root: Optional[tk.Tk] = None,
@@ -59,8 +62,8 @@ class TranslatorGUI:
         self._owns_root = root is None
         self.root = root if root is not None else tk.Tk()
         self.root.title("أداة التعريب التلقائية للألعاب والبرامج — Auto Translator")
-        self.root.geometry("860x700")
-        self.root.minsize(740, 580)
+        self.root.geometry("860x730")
+        self.root.minsize(740, 600)
 
         self._custom_pipeline = pipeline
         self._ui_queue: "queue.Queue[tuple]" = queue.Queue()
@@ -87,6 +90,41 @@ class TranslatorGUI:
         self.custom_glossary_var = tk.StringVar(
             value=(getattr(pipeline, "glossary_path", None) or "") if pipeline is not None else ""
         )
+        self._font_options = list_available_arabic_fonts()
+        default_font_label = (
+            self._font_options[0]["display_name"]
+            if self._font_options
+            else self._CUSTOM_FONT_LABEL
+        )
+        default_font_desc = (
+            self._font_options[0]["description"] if self._font_options else ""
+        )
+        self.font_choice_var = tk.StringVar(value=default_font_label)
+        self.custom_font_path_var = tk.StringVar(value="")
+        self.font_desc_var = tk.StringVar(value=default_font_desc)
+        init_font = getattr(pipeline, "font_path", None) if pipeline is not None else None
+        if init_font:
+            matched = next(
+                (
+                    opt
+                    for opt in self._font_options
+                    if init_font.lower()
+                    in (
+                        opt["id"].lower(),
+                        opt["display_name"].lower(),
+                        opt["filename"].lower(),
+                        opt["path"].lower(),
+                    )
+                ),
+                None,
+            )
+            if matched is not None:
+                self.font_choice_var.set(matched["display_name"])
+                self.font_desc_var.set(matched["description"])
+            else:
+                self.font_choice_var.set(self._CUSTOM_FONT_LABEL)
+                self.custom_font_path_var.set(init_font)
+                self.font_desc_var.set(os.path.basename(init_font))
         self.stage_badge_var = tk.StringVar(value="جاهز")
         self.progress_text_var = tk.StringVar(value="جاهز — اختر مجلد اللعبة للبدء.")
 
@@ -179,6 +217,30 @@ class TranslatorGUI:
             variable=self.use_glossary_var,
         )
         self.glossary_chk.pack(anchor="w", pady=2)
+
+        font_row = ttk.Frame(opts_frame)
+        font_row.pack(fill=tk.X, pady=(4, 2))
+        ttk.Label(font_row, text="الخط العربي:").pack(side=tk.LEFT, padx=(0, 6))
+        font_values = [opt["display_name"] for opt in self._font_options] + [
+            self._CUSTOM_FONT_LABEL
+        ]
+        self.font_combo = ttk.Combobox(
+            font_row,
+            textvariable=self.font_choice_var,
+            values=font_values,
+            state="readonly",
+            width=30,
+        )
+        self.font_combo.pack(side=tk.LEFT, padx=(0, 6))
+        self.font_combo.bind("<<ComboboxSelected>>", self._on_font_combo_selected)
+        self.browse_font_btn = ttk.Button(
+            font_row, text="اختيار ملف خط...", command=self.browse_custom_font
+        )
+        self.browse_font_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.font_desc_label = ttk.Label(
+            font_row, textvariable=self.font_desc_var, anchor="w"
+        )
+        self.font_desc_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         glossary_row = ttk.Frame(opts_frame)
         glossary_row.pack(fill=tk.X, pady=(4, 2))
@@ -302,18 +364,70 @@ class TranslatorGUI:
         )
         self.log_text.pack(fill=tk.BOTH, expand=True)
 
+    def get_selected_font_path(self) -> Optional[str]:
+        """إرجاع معرّف الخط المدمج المختار أو مسار ملف الخط المخصص."""
+        choice = self.font_choice_var.get().strip()
+        if choice == self._CUSTOM_FONT_LABEL:
+            custom_p = self.custom_font_path_var.get().strip()
+            return custom_p or None
+        for opt in self._font_options:
+            if opt["display_name"] == choice:
+                return opt["id"]
+        return None
+
+    def _on_font_combo_selected(self, _event=None) -> None:
+        choice = self.font_choice_var.get().strip()
+        if choice == self._CUSTOM_FONT_LABEL:
+            if not self.custom_font_path_var.get().strip():
+                chosen = self.browse_custom_font()
+                if not chosen and self._font_options:
+                    self.font_choice_var.set(self._font_options[0]["display_name"])
+                    self.font_desc_var.set(self._font_options[0]["description"])
+            else:
+                self.font_desc_var.set(
+                    os.path.basename(self.custom_font_path_var.get().strip())
+                )
+            return
+        self.custom_font_path_var.set("")
+        for opt in self._font_options:
+            if opt["display_name"] == choice:
+                self.font_desc_var.set(opt["description"])
+                self.append_log(f"[الخط] تم اختيار الخط: {opt['display_name']}")
+                break
+
+    def browse_custom_font(self) -> Optional[str]:
+        """اختيار ملف خط عربي مخصص (TTF/OTF) من جهاز المستخدم."""
+        current = self.custom_font_path_var.get().strip()
+        initial_dir = os.path.dirname(current) if current and os.path.exists(current) else None
+        chosen = filedialog.askopenfilename(
+            title="اختر ملف الخط العربي (TTF / OTF)",
+            initialdir=initial_dir,
+            filetypes=[("Font Files", "*.ttf *.otf"), ("All Files", "*.*")],
+        )
+        if chosen:
+            self.custom_font_path_var.set(chosen)
+            self.font_choice_var.set(self._CUSTOM_FONT_LABEL)
+            self.font_desc_var.set(os.path.basename(chosen))
+            self.append_log(f"[الخط] تم اختيار خط مخصص: {chosen}")
+            return chosen
+        return None
+
     def _get_pipeline(self) -> AutoTranslatorPipeline:
         shape_flag = bool(self.shape_var.get())
         use_glossary = bool(self.use_glossary_var.get())
         custom_glossary = self.custom_glossary_var.get().strip() or None
+        selected_font = self.get_selected_font_path()
         engine_options = {
             "rpgmaker_text_fix": bool(self.rpgmaker_fix_var.get()),
             "deep_scan": bool(self.deep_scan_var.get()),
         }
+        if selected_font:
+            engine_options["font_path"] = selected_font
         if self._custom_pipeline is not None:
             self._custom_pipeline.shape_arabic = shape_flag
             self._custom_pipeline.use_glossary = use_glossary
             self._custom_pipeline.glossary_path = custom_glossary
+            self._custom_pipeline.font_path = selected_font
             if isinstance(getattr(self._custom_pipeline, "engine_options", None), dict):
                 self._custom_pipeline.engine_options.update(engine_options)
             return self._custom_pipeline
@@ -322,6 +436,7 @@ class TranslatorGUI:
             engine_options=engine_options,
             use_glossary=use_glossary,
             glossary_path=custom_glossary,
+            font_path=selected_font,
         )
 
     def _set_busy(self, busy: bool, translating: bool = False) -> None:
@@ -337,8 +452,10 @@ class TranslatorGUI:
             self.browse_glossary_btn,
             self.clear_glossary_btn,
             self.open_game_glossary_btn,
+            self.browse_font_btn,
         ):
             btn.configure(state=state)
+        self.font_combo.configure(state="disabled" if busy else "readonly")
         self.pause_btn.configure(state=tk.NORMAL if (busy and translating) else tk.DISABLED)
 
     def _set_indeterminate(self, active: bool, value: Optional[int] = None) -> None:
@@ -747,6 +864,9 @@ class TranslatorGUI:
         custom_glossary = self.custom_glossary_var.get().strip()
         if custom_glossary:
             cmd.extend(["--glossary", custom_glossary])
+        selected_font = self.get_selected_font_path()
+        if selected_font:
+            cmd.extend(["--font", selected_font])
         return cmd
 
     @staticmethod
@@ -1198,12 +1318,13 @@ class TranslatorGUI:
             return
         self._set_busy(True)
         self._set_activity_status("font", "جاري نشر وتحديث الخط العربي...", progress_value=0)
+        selected_font = self.get_selected_font_path()
         pipeline = self._get_pipeline()
 
         def _worker() -> None:
             _lower_current_thread_priority()
             try:
-                report = pipeline.update_font(target)
+                report = pipeline.update_font(target, font_path=selected_font)
                 self._ui_queue.put(("update_font_done", report))
             except Exception as exc:
                 self._ui_queue.put(("error", str(exc)))
