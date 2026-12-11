@@ -11,7 +11,10 @@ from formats.base import (
     ParsedDocument,
     PathTuple,
     read_text_file_with_encoding,
+    read_text_file_with_encoding_meta,
     resolve_output_encoding,
+    split_physical_lines,
+    write_text_atomic_and_verify,
 )
 
 
@@ -70,10 +73,12 @@ def _unquote_key(raw_key: str) -> str:
     return s
 
 
-def _parse_yaml_scalar(raw_val: str) -> Optional[Tuple[str, str, str]]:
-    """تحليل قيمة YAML أحادية السطر إلى (decoded_value, quote_char, trailing_suffix)."""
+def _parse_yaml_scalar_with_state(
+    raw_val: str,
+) -> Tuple[Optional[Tuple[str, str, str]], bool]:
+    """تحليل قيمة YAML أحادية/متعددة الأسطر إلى ((decoded, quote, suffix), is_closed)."""
     if not raw_val:
-        return None
+        return None, True
     if raw_val[0] == '"':
         out: List[str] = []
         i = 1
@@ -98,10 +103,10 @@ def _parse_yaml_scalar(raw_val: str) -> Optional[Tuple[str, str, str]]:
                 i += 2
                 continue
             if ch == '"':
-                return "".join(out), '"', raw_val[i + 1 :]
+                return ("".join(out), '"', raw_val[i + 1 :]), True
             out.append(ch)
             i += 1
-        return raw_val[1:], '"', ""
+        return (raw_val[1:], '"', ""), False
 
     if raw_val[0] == "'":
         out_sq: List[str] = []
@@ -114,10 +119,10 @@ def _parse_yaml_scalar(raw_val: str) -> Optional[Tuple[str, str, str]]:
                 i += 2
                 continue
             if ch == "'":
-                return "".join(out_sq), "'", raw_val[i + 1 :]
+                return ("".join(out_sq), "'", raw_val[i + 1 :]), True
             out_sq.append(ch)
             i += 1
-        return raw_val[1:], "'", ""
+        return (raw_val[1:], "'", ""), False
 
     # غير مقتبس: فصل التعليق المضمن (#) والفراغات الطرفية
     comment_match = re.search(r"([ \t]+#.*)$", raw_val)
@@ -130,10 +135,129 @@ def _parse_yaml_scalar(raw_val: str) -> Optional[Tuple[str, str, str]]:
         val_core = stripped_right
 
     if not val_core:
-        return None
+        return None, True
     if val_core.startswith(("{", "[")) or _YAML_NON_STRING_RE.match(val_core):
-        return None
-    return val_core, "", suffix
+        return None, True
+    return (val_core, "", suffix), True
+
+
+def _parse_yaml_scalar(raw_val: str) -> Optional[Tuple[str, str, str]]:
+    """تحليل قيمة YAML أحادية السطر إلى (decoded_value, quote_char, trailing_suffix)."""
+    parsed, _ = _parse_yaml_scalar_with_state(raw_val)
+    return parsed
+
+
+def _collect_multiline_quoted_scalar(
+    lines: List[str], start_idx: int, first_raw: str, quote_ch: str
+) -> Optional[Tuple[str, str, str, int, str]]:
+    """جمع سلسلة YAML مقتبسة متعددة الأسطر وإرجاع (decoded, quote, suffix, end_idx, end_eol)."""
+    parts: List[str] = []
+    cur = first_raw[1:]
+    idx = start_idx
+    n_lines = len(lines)
+
+    while idx < n_lines:
+        _b, eol = _split_line_eol(lines[idx])
+        if idx > start_idx:
+            cur = _b.lstrip(" \t")
+            if not cur and idx + 1 < n_lines:
+                parts.append("\n")
+                idx += 1
+                continue
+
+        i = 0
+        m = len(cur)
+        if quote_ch == '"':
+            line_escaped_break = False
+            out_seg: List[str] = []
+            while i < m:
+                ch = cur[i]
+                if ch == "\\":
+                    if i + 1 == m:
+                        line_escaped_break = True
+                        break
+                    nxt = cur[i + 1]
+                    esc_map = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t", "/": "/"}
+                    if nxt in esc_map:
+                        out_seg.append(esc_map[nxt])
+                    elif nxt == "u" and i + 5 < m:
+                        try:
+                            out_seg.append(chr(int(cur[i + 2 : i + 6], 16)))
+                            i += 6
+                            continue
+                        except ValueError:
+                            out_seg.append("\\u")
+                    else:
+                        out_seg.append("\\" + nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    parts.append("".join(out_seg))
+                    return "".join(parts), '"', cur[i + 1 :], idx, eol
+                out_seg.append(ch)
+                i += 1
+            parts.append("".join(out_seg) if line_escaped_break else "".join(out_seg).rstrip(" \t"))
+            if not line_escaped_break and idx + 1 < n_lines:
+                nxt_body, _ = _split_line_eol(lines[idx + 1])
+                if nxt_body.strip():
+                    parts.append(" ")
+        else:
+            out_sq: List[str] = []
+            while i < m:
+                ch = cur[i]
+                if ch == "'" and i + 1 < m and cur[i + 1] == "'":
+                    out_sq.append("'")
+                    i += 2
+                    continue
+                if ch == "'":
+                    parts.append("".join(out_sq))
+                    return "".join(parts), "'", cur[i + 1 :], idx, eol
+                out_sq.append(ch)
+                i += 1
+            parts.append("".join(out_sq).rstrip(" \t"))
+            if idx + 1 < n_lines:
+                nxt_body, _ = _split_line_eol(lines[idx + 1])
+                if nxt_body.strip():
+                    parts.append(" ")
+        idx += 1
+
+    return None
+
+
+def _collect_multiline_plain_scalar(
+    lines: List[str], start_idx: int, min_indent: int, first_val: str
+) -> Tuple[str, int]:
+    """جمع أسطر الامتداد لقيمة نصية غير مقتبسة حسب المسافة البادئة في YAML."""
+    chunks: List[str] = [first_val]
+    last_used = start_idx
+    pending_blanks = 0
+    idx = start_idx + 1
+    n_lines = len(lines)
+
+    while idx < n_lines:
+        body, _ = _split_line_eol(lines[idx])
+        stripped = body.strip()
+        if not stripped:
+            pending_blanks += 1
+            idx += 1
+            continue
+        if stripped.startswith("#") or stripped in ("---", "..."):
+            break
+        cur_ind = _count_indent(body)
+        if cur_ind <= min_indent:
+            break
+        content = body[cur_ind:]
+        if content == "-" or content.startswith(("- ", "-\t")):
+            break
+        if _split_yaml_key_value(content) is not None:
+            break
+        chunks.append("\n" * pending_blanks if pending_blanks > 0 else " ")
+        chunks.append(content)
+        pending_blanks = 0
+        last_used = idx
+        idx += 1
+
+    return "".join(chunks), last_used
 
 
 def _needs_yaml_quoting(val: str) -> bool:
@@ -178,8 +302,8 @@ class YamlFormatHandler(FormatHandler):
     format_names = ("yaml", "yml")
 
     def load(self, file_path: str) -> ParsedDocument:
-        raw_text, detected_enc = read_text_file_with_encoding(file_path)
-        lines = raw_text.splitlines(keepends=True)
+        raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        lines = split_physical_lines(raw_text)
 
         entries: List[Tuple[PathTuple, str, str]] = []
         meta: Dict[PathTuple, Dict[str, object]] = {}
@@ -187,6 +311,62 @@ class YamlFormatHandler(FormatHandler):
         scope_stack: List[Tuple[int, Union[str, int], str]] = []
         seq_counters: Dict[Tuple[Union[str, int], ...], int] = {}
         seen_paths: set = set()
+        unparsed_lines = 0
+
+        def _record_scalar_entry(
+            path_tuple: PathTuple,
+            flat_key: str,
+            val_raw: str,
+            full_prefix: str,
+            line_idx: int,
+            min_indent: int,
+            eol: str,
+        ) -> int:
+            parsed, is_closed = _parse_yaml_scalar_with_state(val_raw)
+            if parsed is None:
+                return line_idx + 1
+            decoded_val, quote_ch, suffix = parsed
+            if not is_closed and quote_ch in ('"', "'"):
+                ml_q = _collect_multiline_quoted_scalar(lines, line_idx, val_raw, quote_ch)
+                if ml_q is not None:
+                    q_val, q_ch, q_suffix, end_idx, end_eol = ml_q
+                    meta[path_tuple] = {
+                        "kind": "multiline_scalar",
+                        "start_line": line_idx,
+                        "end_line": end_idx,
+                        "prefix": full_prefix,
+                        "quote": q_ch,
+                        "suffix": q_suffix,
+                        "eol": end_eol or eol,
+                    }
+                    entries.append((path_tuple, flat_key, q_val))
+                    return end_idx + 1
+            if quote_ch == "" and not suffix.lstrip().startswith("#"):
+                plain_val, end_idx = _collect_multiline_plain_scalar(
+                    lines, line_idx, min_indent, decoded_val
+                )
+                if end_idx > line_idx:
+                    meta[path_tuple] = {
+                        "kind": "multiline_scalar",
+                        "start_line": line_idx,
+                        "end_line": end_idx,
+                        "prefix": full_prefix,
+                        "quote": "",
+                        "suffix": "",
+                        "eol": eol,
+                    }
+                    entries.append((path_tuple, flat_key, plain_val))
+                    return end_idx + 1
+            meta[path_tuple] = {
+                "kind": "scalar",
+                "line_idx": line_idx,
+                "prefix": full_prefix,
+                "quote": quote_ch,
+                "suffix": suffix,
+                "eol": eol,
+            }
+            entries.append((path_tuple, flat_key, decoded_val))
+            return line_idx + 1
 
         def _unique_path(base: PathTuple) -> PathTuple:
             if base not in seen_paths:
@@ -313,19 +493,9 @@ class YamlFormatHandler(FormatHandler):
                             entries.append((path_tuple, flat_key, block_text))
                             i = end_idx + 1
                             continue
-                    scalar = _parse_yaml_scalar(val_raw)
-                    if scalar is not None:
-                        decoded_val, quote_ch, suffix = scalar
-                        meta[path_tuple] = {
-                            "kind": "scalar",
-                            "line_idx": i,
-                            "prefix": full_prefix,
-                            "quote": quote_ch,
-                            "suffix": suffix,
-                            "eol": eol,
-                        }
-                        entries.append((path_tuple, flat_key, decoded_val))
-                    i += 1
+                    i = _record_scalar_entry(
+                        path_tuple, flat_key, val_raw, full_prefix, i, eff_col, eol
+                    )
                     continue
 
                 # عنصر قائمة نصي مباشر (- "Potion")
@@ -347,23 +517,14 @@ class YamlFormatHandler(FormatHandler):
                         i = end_idx + 1
                         continue
 
-                scalar = _parse_yaml_scalar(after_dash)
-                if scalar is not None:
-                    decoded_val, quote_ch, suffix = scalar
-                    meta[path_tuple] = {
-                        "kind": "scalar",
-                        "line_idx": i,
-                        "prefix": prefix_to_val,
-                        "quote": quote_ch,
-                        "suffix": suffix,
-                        "eol": eol,
-                    }
-                    entries.append((path_tuple, flat_key, decoded_val))
-                i += 1
+                i = _record_scalar_entry(
+                    path_tuple, flat_key, after_dash, prefix_to_val, i, indent, eol
+                )
                 continue
 
             kv = _split_yaml_key_value(content)
             if kv is None:
+                unparsed_lines += 1
                 i += 1
                 continue
 
@@ -396,24 +557,22 @@ class YamlFormatHandler(FormatHandler):
                     i = end_idx + 1
                     continue
 
-            scalar = _parse_yaml_scalar(val_raw)
-            if scalar is not None:
-                decoded_val, quote_ch, suffix = scalar
-                meta[path_tuple] = {
-                    "kind": "scalar",
-                    "line_idx": i,
-                    "prefix": full_prefix,
-                    "quote": quote_ch,
-                    "suffix": suffix,
-                    "eol": eol,
-                }
-                entries.append((path_tuple, flat_key, decoded_val))
-            i += 1
+            i = _record_scalar_entry(
+                path_tuple, flat_key, val_raw, full_prefix, i, indent, eol
+            )
 
         return ParsedDocument(
             format_name="yaml",
-            raw_data={"lines": lines, "meta": meta, "encoding": detected_enc},
+            raw_data={
+                "lines": lines,
+                "meta": meta,
+                "encoding": detected_enc,
+                "has_bom": has_bom,
+                "unparsed_lines": unparsed_lines,
+            },
             entries=entries,
+            encoding=detected_enc,
+            has_bom=has_bom,
         )
 
     def save(
@@ -424,7 +583,9 @@ class YamlFormatHandler(FormatHandler):
     ) -> None:
         orig_lines: List[str] = list(doc.raw_data["lines"])
         meta: Dict[PathTuple, Dict[str, object]] = doc.raw_data["meta"]
-        out_enc = resolve_output_encoding(str(doc.raw_data.get("encoding") or "utf-8"))
+        out_enc = resolve_output_encoding(str(doc.raw_data.get("encoding") or getattr(doc, "encoding", "utf-8")))
+        has_bom = bool(doc.raw_data.get("has_bom", getattr(doc, "has_bom", False)))
+        expected_unparsed = int(doc.raw_data.get("unparsed_lines") or 0)
 
         # تطبيق التعديلات (بما فيها الكتل متعددة الأسطر) من الأسفل للأعلى لتفادي إزاحة الأسطر
         block_edits: List[Tuple[int, int, List[str]]] = []
@@ -440,6 +601,14 @@ class YamlFormatHandler(FormatHandler):
                 orig_lines[line_idx] = (
                     f"{info['prefix']}{formatted}{info['suffix']}{info['eol']}"
                 )
+            elif info["kind"] == "multiline_scalar":
+                start_line = int(info["start_line"])
+                end_line = int(info["end_line"])
+                formatted = _format_yaml_scalar(new_val, str(info["quote"]))
+                replacement_line = (
+                    f"{info['prefix']}{formatted}{info['suffix']}{info['eol']}"
+                )
+                block_edits.append((start_line, end_line, [replacement_line]))
             elif info["kind"] == "block":
                 start_line = int(info["start_line"])
                 end_line = int(info["end_line"])
@@ -447,9 +616,14 @@ class YamlFormatHandler(FormatHandler):
                 eol = str(info["eol"] or "\n")
                 clean_block = strip_directional_marks(new_val).replace("\r\n", "\n").replace("\r", "")
                 hdr_line = str(info["header_line"])
-                # تحويل > إلى | عند الكتابة للحفاظ الدقيق على الأسطر العربية دون إعادة التفاف
+                # تحويل > إلى | عند الكتابة مع الحفاظ على مؤشر القص (- / +) ودعم عناصر القائمة (- >)
                 hdr_body, hdr_eol = _split_line_eol(hdr_line)
-                hdr_fixed = re.sub(r":\s*>[+-]?", ": |", hdr_body, count=1) + (hdr_eol or eol)
+                hdr_fixed = re.sub(
+                    r"((?::|-)\s*)>([+-]?)(?=\s*(?:#.*)?$)",
+                    r"\1|\2",
+                    hdr_body,
+                    count=1,
+                ) + (hdr_eol or eol)
                 pad = " " * b_ind
                 body_lines = [
                     (f"{pad}{ln}{eol}" if ln else eol)
@@ -460,20 +634,24 @@ class YamlFormatHandler(FormatHandler):
         for start_line, end_line, replacement_lines in sorted(block_edits, key=lambda x: x[0], reverse=True):
             orig_lines[start_line : end_line + 1] = replacement_lines
 
-        parent = os.path.dirname(os.path.abspath(file_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = file_path + ".tmp"
+        serialized = "".join(orig_lines)
 
-        with open(tmp_path, "w", encoding=out_enc, newline="") as f:
-            f.write("".join(orig_lines))
-            f.flush()
-            os.fsync(f.fileno())
+        def _verify(tmp_path: str) -> None:
+            reloaded = self.load(tmp_path)
+            if len(reloaded.entries) != len(doc.entries):
+                raise ValueError(
+                    f"فشل التحقق من سلامة YAML بعد الكتابة: عدد المدخلات ({len(reloaded.entries)} != {len(doc.entries)})."
+                )
+            reloaded_unparsed = int(reloaded.raw_data.get("unparsed_lines") or 0)
+            if reloaded_unparsed > expected_unparsed:
+                raise ValueError(
+                    f"فشل التحقق من سلامة YAML بعد الكتابة: ظهور أسطر معلقة غير محللة ({reloaded_unparsed} > {expected_unparsed})."
+                )
 
-        reloaded = self.load(tmp_path)
-        if len(reloaded.entries) != len(doc.entries):
-            raise ValueError(
-                f"فشل التحقق من سلامة YAML بعد الكتابة: عدد المدخلات ({len(reloaded.entries)} != {len(doc.entries)})."
-            )
-
-        os.replace(tmp_path, file_path)
+        write_text_atomic_and_verify(
+            file_path,
+            serialized,
+            encoding=out_enc,
+            has_bom=has_bom,
+            verify_fn=_verify,
+        )

@@ -163,7 +163,6 @@ class ProtectorTests(unittest.TestCase):
             self.assertEqual(masked.masked, orig)
 
 
-
 class ShaperTests(unittest.TestCase):
     def test_shaping_lam_alef_paired_tags_and_ltr(self):
         sample = "<color=#FFFF00><b>لا تضغط Seatruck ({0})</b></color>"
@@ -3150,7 +3149,13 @@ class UnrealEngineTests(unittest.TestCase):
             with open(base_pak, "wb") as f:
                 f.write(
                     build_unreal_pak_blob(
-                        {"StarOdyssey/Content/Localization/Game/en/Game.locres": locres_blob},
+                        {
+                            "StarOdyssey/Content/Localization/Game/en/Game.locres": locres_blob,
+                            "StarOdyssey/Config/DefaultEngine.ini": (
+                                b"[/Script/EngineSettings.GameMapsSettings]\n"
+                                b"GameDefaultMap=/Game/Maps/Main\n"
+                            ),
+                        },
                         mount_point="../../../",
                         version=8,
                     )
@@ -3187,6 +3192,10 @@ class UnrealEngineTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(mod_pak))
             self.assertTrue(os.path.isfile(font_disk))
             self.assertTrue(os.path.isfile(ini_disk))
+            with open(ini_disk, "r", encoding="utf-8") as f:
+                ini_txt = f.read()
+            self.assertIn("GameDefaultMap=/Game/Maps/Main", ini_txt)
+            self.assertNotIn("ArabicFontPath", ini_txt)
 
             mod_info = parse_pak_header_and_entries(mod_pak)
             self.assertIsNotNone(mod_info)
@@ -3196,10 +3205,10 @@ class UnrealEngineTests(unittest.TestCase):
             self.assertIsNotNone(extracted)
             ar_locres = parse_locres_bytes(extracted[2])
             self.assertEqual(ar_locres.version, 3)
-            self.assertEqual(ar_locres.namespaces[0].entries[0].text, "ابدأ المغامرة")
-            self.assertEqual(ar_locres.namespaces[0].entries[1].text, "الخروج من اللعبة")
-            # عدم التشبيك (harfBuzz أصلي في UE) + حماية الوسوم والمتغيرات
-            self.assertEqual(ar_locres.namespaces[1].entries[0].text, "<Bold>مرحباً</> {PlayerName}!")
+            self.assertEqual(ar_locres.namespaces[0].entries[0].text, "\u200e\u202bابدأ المغامرة\u202c")
+            self.assertEqual(ar_locres.namespaces[0].entries[1].text, "\u200e\u202bالخروج من اللعبة\u202c")
+            # عدم التشبيك (harfBuzz أصلي في UE) + تثبيت BiDi + حماية الوسوم والمتغيرات
+            self.assertEqual(ar_locres.namespaces[1].entries[0].text, "\u200e\u202b<Bold>مرحباً</> {PlayerName}!\u202c")
             self.assertEqual(ar_locres.namespaces[2].entries[0].text, "/Game/UI/MainMenu")
 
             # اختبار update_font يحافظ على النصوص المترجمة داخل ~mods
@@ -3211,7 +3220,7 @@ class UnrealEngineTests(unittest.TestCase):
             self.assertIsNotNone(extracted_after)
             self.assertEqual(
                 parse_locres_bytes(extracted_after[2]).namespaces[0].entries[0].text,
-                "ابدأ المغامرة",
+                "\u200e\u202bابدأ المغامرة\u202c",
             )
 
             # الاسترجاع الكامل
@@ -3263,7 +3272,7 @@ class UnrealEngineTests(unittest.TestCase):
             with open(en_locres, "rb") as f:
                 self.assertEqual(
                     parse_locres_bytes(f.read()).namespaces[0].entries[0].text,
-                    "لعبة جديدة",
+                    "\u200e\u202bلعبة جديدة\u202c",
                 )
             self.assertEqual(compute_sha256(fr_locres), fr_sha_orig)
 
@@ -3312,6 +3321,7 @@ class UnrealEngineTests(unittest.TestCase):
                             "Content/Localization/Game/Game.locmeta": locmeta_blob,
                             "Content/Localization/Game/en-US/Game.locres": locres_blob,
                             "Content/Dialogue/en/Story.json": dialogue_json,
+                            "Config/DefaultEngine.ini": b"[/Script/Engine.Engine]\nNetClientTicksPerSecond=200\n",
                         },
                         mount_point="../../../Echoes/",
                         version=8,
@@ -3348,7 +3358,7 @@ class UnrealEngineTests(unittest.TestCase):
 
             extracted_json = extract_pak_entry_by_path(mod_pak, "Echoes/Content/Dialogue/en/Story.json")
             self.assertIsNotNone(extracted_json)
-            self.assertEqual(json.loads(extracted_json[2].decode("utf-8"))["intro_1"], "أهلاً أيها المسافر")
+            self.assertEqual(json.loads(extracted_json[2].decode("utf-8"))["intro_1"], "\u200e\u202bأهلاً أيها المسافر\u202c")
 
             ini_path = os.path.join(tmp, "Echoes", "Config", "DefaultEngine.ini")
             with open(ini_path, "r", encoding="utf-8") as f:
@@ -3398,7 +3408,7 @@ class UnrealEngineTests(unittest.TestCase):
             self.assertTrue(raw_out.startswith((b"\xff\xfe", b"\xfe\xff")))
             decoded = raw_out.decode("utf-16")
             self.assertTrue(decoded.startswith("---,Title,Description"))
-            self.assertIn("Q_01,الخطوات الأولى,تحدث إلى الحكيم", decoded)
+            self.assertIn("Q_01,\u200e\u202bالخطوات الأولى\u202c,\u200e\u202bتحدث إلى الحكيم\u202c", decoded)
 
 
 class CrossEngineHardeningTests(unittest.TestCase):
@@ -10306,7 +10316,7 @@ class GamingGlossaryAndCustomDictionaryTests(unittest.TestCase):
             with open(loc_path, "rb") as f:
                 parsed_loc = parse_locres_bytes(f.read())
             ue_texts = [e.text for e in parsed_loc.namespaces[0].entries]
-            self.assertEqual(ue_texts, ["استئناف", "المزامنة العمودية"])
+            self.assertEqual(ue_texts, ["\u200e\u202bاستئناف\u202c", "\u200e\u202bالمزامنة العمودية\u202c"])
             for txt in ue_texts:
                 self.assertNotRegex(txt, r"[\uFE70-\uFEFF]")
 
@@ -10736,6 +10746,80 @@ class GamingGlossaryAndCustomDictionaryTests(unittest.TestCase):
             self.assertIn('msgstr "P - إخفاء / إظهار لوحة الخصائص"', po_out)
             self.assertIn('msgstr "تحديث واقتراح وتقييم على Itch.io"', po_out)
 
+    def test_checkpoint_phrases_override_literal_translations_on_unreal(self) -> None:
+        from formats.locres_handler import build_locres_bytes, parse_locres_bytes
+        from translators.glossary import GamingGlossary
+
+        glossary = GamingGlossary.load()
+        expected_cases = {
+            "Checkpoint": "نقطة حفظ",
+            "Restart from checkpoint": "إعادة التشغيل من نقطة الحفظ",
+            "Restart from Last Checkpoint": "إعادة التشغيل من آخر نقطة حفظ",
+            "Start from checkpoint": "البدء من نقطة الحفظ",
+            "Load Last Checkpoint": "تحميل آخر نقطة حفظ",
+            "Checkpoint Reached": "تم الوصول إلى نقطة الحفظ",
+            "Are you sure you want to restart from the last checkpoint?": (
+                "هل أنت متأكد أنك تريد إعادة التشغيل من آخر نقطة حفظ؟"
+            ),
+            "Progress since the last checkpoint will be lost.": (
+                "سيتم فقدان التقدم منذ آخر نقطة حفظ."
+            ),
+        }
+        for src, expected in expected_cases.items():
+            self.assertEqual(glossary.match_exact_ui(src), expected, f"Failed for: {src}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ue_dir = os.path.join(tmp, "CheckpointUeGame")
+            ue_loc = os.path.join(ue_dir, "CheckpointUeGame", "Content", "Localization", "Game", "en")
+            os.makedirs(ue_loc)
+            with open(os.path.join(ue_dir, "CheckpointUeGame.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"EngineAssociation": "4.27"}, f)
+            loc_path = os.path.join(ue_loc, "Game.locres")
+            with open(loc_path, "wb") as f:
+                f.write(
+                    build_locres_bytes(
+                        [
+                            ("PauseMenu", "RESUME", "Resume"),
+                            ("PauseMenu", "RESTART_CP", "Restart from checkpoint"),
+                            ("PauseMenu", "SETTINGS", "Settings"),
+                            ("PauseMenu", "QUIT_MENU", "Quit to Main Menu"),
+                            ("PauseMenu", "QUIT_DESKTOP", "Quit to Desktop"),
+                        ],
+                        version=3,
+                    )
+                )
+
+            cache_path = os.path.join(BackupManager.get_state_dir(ue_dir), "translation_cache.json")
+            GoogleBatchTranslator._save_cache_atomic(
+                cache_path,
+                {"Restart from checkpoint": "إعادة التشغيل من نقطة التفتيش"},
+            )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(
+                    inter_batch_delay=0.0,
+                    endpoint_caller=lambda bt, ep, s, t: self.fail("Should resolve all via glossary"),
+                )
+            )
+            rep = pipe.translate(ue_dir, skip_inject=True)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertEqual(rep.stats.glossary_hits, 5)
+            self.assertEqual(rep.stats.batches_sent, 0)
+
+            with open(loc_path, "rb") as f:
+                parsed = parse_locres_bytes(f.read())
+            texts = [e.text for e in parsed.namespaces[0].entries]
+            self.assertEqual(
+                texts,
+                [
+                    "\u200e\u202bاستئناف\u202c",
+                    "\u200e\u202bإعادة التشغيل من نقطة الحفظ\u202c",
+                    "\u200e\u202bالإعدادات\u202c",
+                    "\u200e\u202bالخروج إلى القائمة الرئيسية\u202c",
+                    "\u200e\u202bالخروج إلى سطح المكتب\u202c",
+                ],
+            )
+
 
 class LiveActivityStatusBarTests(unittest.TestCase):
     def test_pipeline_scan_and_translate_emit_expected_status_stages(self):
@@ -10976,6 +11060,2040 @@ class LiveActivityStatusBarTests(unittest.TestCase):
             self.assertIn("English.json", report.selected_file.relative_path)
 
 
+class UnrealEncryptedPakAndUniversalSelectionTests(unittest.TestCase):
+    @staticmethod
+    def _build_pe64_with_text(text_code: bytes) -> bytes:
+        hdr_size = 0x400
+        text_rsize = ((max(len(text_code), 1) + 511) // 512) * 512
+        rdata_rsize = 512
+        buf = bytearray(hdr_size + text_rsize + rdata_rsize)
+        buf[0:2] = b"MZ"
+        e_lfanew = 0x80
+        struct.pack_into("<I", buf, 0x3C, e_lfanew)
+        buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+        struct.pack_into("<HH", buf, e_lfanew + 4, 0x8664, 2)
+        opt_size = 240
+        struct.pack_into("<H", buf, e_lfanew + 20, opt_size)
+        struct.pack_into("<H", buf, e_lfanew + 24, 0x020B)  # PE32+
+        sec_off = e_lfanew + 24 + opt_size
+        # .text
+        buf[sec_off : sec_off + 8] = b".text\x00\x00\x00"
+        struct.pack_into("<IIII", buf, sec_off + 8, len(text_code), 0x1000, text_rsize, hdr_size)
+        # .rdata
+        rdata_va = 0x1000 + ((text_rsize + 0xFFF) // 0x1000) * 0x1000
+        buf[sec_off + 40 : sec_off + 48] = b".rdata\x00\x00"
+        struct.pack_into("<IIII", buf, sec_off + 48, 64, rdata_va, rdata_rsize, hdr_size + text_rsize)
+        buf[hdr_size : hdr_size + len(text_code)] = text_code
+        return bytes(buf)
+
+    @staticmethod
+    def _pad16(blob: bytes) -> bytes:
+        rem = len(blob) % 16
+        return blob if rem == 0 else blob + b"\x00" * (16 - rem)
+
+    @classmethod
+    def _build_encrypted_pak_v11(
+        cls,
+        entries_spec: list,
+        aes_key: bytes,
+        mount_point: str = "../../../",
+    ) -> bytes:
+        import hashlib
+        import zlib
+        from engines.unreal.aes_finder import aes256_ecb_encrypt
+        from formats.locres_handler import write_fstring
+
+        data_chunks = []
+        cursor = 0
+        encoded_chunks = []
+        encoded_offset = 0
+        dir_map = {}
+
+        for rel_path, payload, use_zlib, enc_entry, use_0x3f in entries_spec:
+            entry_offset = cursor
+            if use_zlib:
+                comp_blob = zlib.compress(payload)
+                hdr_len = 28 + 20 + 4 + 16 + 5
+                on_disk = (
+                    aes256_ecb_encrypt(cls._pad16(comp_blob), aes_key)
+                    if enc_entry
+                    else comp_blob
+                )
+                sha1 = hashlib.sha1(on_disk).digest()
+                local_hdr = (
+                    struct.pack("<qqqI", 0, len(comp_blob), len(payload), 1)
+                    + sha1
+                    + struct.pack("<I", 1)
+                    + struct.pack("<qq", hdr_len, hdr_len + len(comp_blob))
+                    + struct.pack("<BI", 1 if enc_entry else 0, len(payload))
+                )
+                blk_bits = 0x3F if use_0x3f else max(1, (len(payload) + 2047) // 2048)
+                flags = (
+                    (1 << 31)
+                    | (1 << 30)
+                    | (1 << 29)
+                    | (1 << 23)
+                    | ((1 << 22) if enc_entry else 0)
+                    | (1 << 6)
+                    | (blk_bits & 0x3F)
+                )
+                if use_0x3f:
+                    enc_rec = struct.pack(
+                        "<IIIII", flags, len(payload), entry_offset, len(payload), len(comp_blob)
+                    )
+                else:
+                    enc_rec = struct.pack(
+                        "<IIII", flags, entry_offset, len(payload), len(comp_blob)
+                    )
+            else:
+                on_disk = (
+                    aes256_ecb_encrypt(cls._pad16(payload), aes_key)
+                    if enc_entry
+                    else payload
+                )
+                sha1 = hashlib.sha1(on_disk).digest()
+                local_hdr = (
+                    struct.pack("<qqqI", 0, len(payload), len(payload), 0)
+                    + sha1
+                    + struct.pack("<BI", 1 if enc_entry else 0, 0)
+                )
+                flags = (1 << 31) | (1 << 30) | ((1 << 22) if enc_entry else 0)
+                enc_rec = struct.pack("<III", flags, entry_offset, len(payload))
+
+            data_chunks.append(local_hdr)
+            data_chunks.append(on_disk)
+            cursor += len(local_hdr) + len(on_disk)
+
+            clean_rel = rel_path.replace("\\", "/").lstrip("/")
+            dir_part = os.path.dirname(clean_rel)
+            dir_key = f"/{dir_part}/" if dir_part else "/"
+            dir_map.setdefault(dir_key, []).append((os.path.basename(clean_rel), encoded_offset))
+            encoded_chunks.append(enc_rec)
+            encoded_offset += len(enc_rec)
+
+        data_section = b"".join(data_chunks)
+        encoded_bytes = b"".join(encoded_chunks)
+
+        fd_parts = [struct.pack("<I", len(dir_map))]
+        for dname, files in dir_map.items():
+            fd_parts.append(write_fstring(dname))
+            fd_parts.append(struct.pack("<I", len(files)))
+            for fname, eloc in files:
+                fd_parts.append(write_fstring(fname))
+                fd_parts.append(struct.pack("<i", eloc))
+        fd_dec = cls._pad16(b"".join(fd_parts))
+        fd_hash = hashlib.sha1(fd_dec).digest()
+        fd_enc = aes256_ecb_encrypt(fd_dec, aes_key)
+        fd_offset = len(data_section)
+
+        index_offset = fd_offset + len(fd_enc)
+        index_raw = (
+            write_fstring(mount_point)
+            + struct.pack("<iQ", len(entries_spec), 0x123456789ABCDEF0)
+            + struct.pack("<i", 0)  # bHasPathHashIndex = 0
+            + struct.pack("<i", 1)  # bHasFullDirectoryIndex = 1
+            + struct.pack("<qq", fd_offset, len(fd_enc))
+            + fd_hash
+            + struct.pack("<i", len(encoded_bytes))
+            + encoded_bytes
+            + struct.pack("<i", 0)
+        )
+        index_dec = cls._pad16(index_raw)
+        index_hash = hashlib.sha1(index_dec).digest()
+        index_enc = aes256_ecb_encrypt(index_dec, aes_key)
+
+        methods_slots = b"Zlib".ljust(32, b"\x00") + b"\x00" * (4 * 32)
+        footer = (
+            b"\x00" * 16
+            + b"\x01"  # bEncryptedIndex = 1
+            + struct.pack("<IIqq", 0x5A6F12E1, 11, index_offset, len(index_enc))
+            + index_hash
+            + methods_slots
+        )
+        return data_section + fd_enc + index_enc + footer
+
+    def test_unreal_aes256_ecb_and_encrypted_pak_v11_auto_key_discovery_and_selection(self):
+        from engines.unreal.aes_finder import (
+            _pure_aes256_ecb_decrypt,
+            _pure_aes256_ecb_encrypt,
+            aes256_ecb_decrypt,
+            aes256_ecb_encrypt,
+            parse_aes_key_text,
+        )
+        from engines.unreal.pak_parser import extract_pak_entry_by_path, parse_pak_header_and_entries
+        from formats.locres_handler import LOCMETA_MAGIC, build_locres_bytes, parse_locres_bytes, write_fstring
+
+        # 1. التحقق من متجه NIST FIPS-197 (bcrypt والبديل البرمجي الخالص) وتحليل نص المفتاح
+        nist_key = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        nist_pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+        nist_ct = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+        self.assertEqual(aes256_ecb_encrypt(nist_pt, nist_key), nist_ct)
+        self.assertEqual(aes256_ecb_decrypt(nist_ct, nist_key), nist_pt)
+        self.assertEqual(_pure_aes256_ecb_encrypt(nist_pt, nist_key), nist_ct)
+        self.assertEqual(_pure_aes256_ecb_decrypt(nist_ct, nist_key), nist_pt)
+
+        aes_key = bytes.fromhex("3b644efcef387a760b33b54cc8f63ee61f16e755fad17e11a7f56ff571241371")
+        self.assertEqual(parse_aes_key_text("0x" + aes_key.hex()), aes_key)
+        self.assertEqual(parse_aes_key_text(base64.b64encode(aes_key).decode("ascii")), aes_key)
+        self.assertIsNone(parse_aes_key_text("not_a_key"))
+
+        # 2. تضمين المفتاح في .text عبر تعليمات x64: C7 45 <disp8> <imm32>
+        c7_code = bytearray(b"\x90" * 16)
+        for i in range(8):
+            disp8 = struct.pack("<b", -48 + i * 4)
+            c7_code.extend(b"\xc7\x45" + disp8 + aes_key[i * 4 : (i + 1) * 4])
+        c7_code.extend(b"\x90" * 16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "MyGame", "Binaries", "Win64")
+            paks_dir = os.path.join(tmp, "MyGame", "Content", "Paks")
+            os.makedirs(bin_dir)
+            os.makedirs(paks_dir)
+            exe_path = os.path.join(bin_dir, "MyGame-Win64-Shipping.exe")
+            with open(exe_path, "wb") as f:
+                f.write(self._build_pe64_with_text(bytes(c7_code)))
+
+            locmeta_blob = (
+                LOCMETA_MAGIC
+                + struct.pack("<B", 1)
+                + write_fstring("en")
+                + write_fstring("en/Game.locres")
+                + struct.pack("<I", 4)
+                + write_fstring("en")
+                + write_fstring("ms")
+                + write_fstring("fil")
+                + write_fstring("hi")
+            )
+            game_en_locres = build_locres_bytes(
+                [("Menu", "Play", "Start Journey"), ("Menu", "Exit", "Exit Realm")],
+                version=3,
+            )
+            game_ms_locres = build_locres_bytes([("Menu", "Play", "Mulakan")], version=3)
+            game_fil_locres = build_locres_bytes([("Menu", "Play", "Simulan")], version=3)
+            game_en_po = b'msgid "Start Journey"\nmsgstr "Start Journey"\n'
+            engine_en_locres = build_locres_bytes(
+                [(f"EngineNS{i}", f"Key{i}", f"Internal Engine Text {i}") for i in range(6)],
+                version=3,
+            )
+            enc_ini = b"[/Script/Engine.Engine]\nDefaultFontName=Roboto\n"
+
+            pak_path = os.path.join(paks_dir, "MyGame-WindowsNoEditor.pak")
+            pak_blob = self._build_encrypted_pak_v11(
+                [
+                    ("MyGame/Content/Localization/Game/Game.locmeta", locmeta_blob, False, False, False),
+                    # استخدام 0x3F لقياس الكتلة الصريح مع ضغط Zlib
+                    ("MyGame/Content/Localization/Game/en/Game.locres", game_en_locres, True, False, True),
+                    ("MyGame/Content/Localization/Game/ms/Game.locres", game_ms_locres, True, False, True),
+                    ("MyGame/Content/Localization/Game/fil/Game.locres", game_fil_locres, True, False, True),
+                    ("MyGame/Content/Localization/Game/en/Game.po", game_en_po, True, False, True),
+                    ("Engine/Content/Localization/Engine/en/Engine.locres", engine_en_locres, True, False, True),
+                    ("MyGame/Config/DefaultEngine.ini", enc_ini, True, True, True),
+                ],
+                aes_key=aes_key,
+            )
+            with open(pak_path, "wb") as f:
+                f.write(pak_blob)
+            pak_sha_before = compute_sha256(pak_path)
+
+            # التحقق من فك التشفير التلقائي وفك ضغط المدخل المشفر DefaultEngine.ini
+            pak_info = parse_pak_header_and_entries(pak_path, exe_path=exe_path)
+            self.assertIsNotNone(pak_info)
+            self.assertTrue(pak_info.index_decrypted)
+            self.assertEqual(pak_info.aes_key, aes_key)
+            ext_ini = extract_pak_entry_by_path(pak_path, "MyGame/Config/DefaultEngine.ini")
+            self.assertIsNotNone(ext_ini)
+            self.assertEqual(ext_ini[2], enc_ini)
+
+            # الفحص عبر Pipeline دون لمس مجلد اللعبة
+            scan_rep = AutoTranslatorPipeline().scan(tmp)
+            self.assertTrue(scan_rep.success)
+            self.assertTrue(any("AES-256" in h for h in scan_rep.dll_hints))
+            self.assertTrue(any("Cultures=[en, ms, fil, hi]" in h for h in scan_rep.dll_hints))
+            self.assertEqual(len(scan_rep.selected_files), 1)
+            self.assertTrue(
+                scan_rep.selected_files[0].relative_path.endswith("MyGame/Content/Localization/Game/en/Game.locres")
+            )
+            self.assertFalse(os.path.exists(os.path.join(tmp, ".arabic_translator")))
+
+            # الترجمة الكاملة + بناء ~mods + الاسترجاع
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Start Journey", "ابدأ الرحلة").replace("Exit Realm", "غادر العالم")
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            tr_rep = pipe.translate(tmp)
+            self.assertTrue(tr_rep.success, tr_rep.errors)
+            self.assertEqual(compute_sha256(pak_path), pak_sha_before)
+
+            mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+            self.assertTrue(os.path.isfile(mod_pak))
+            ext_ar = extract_pak_entry_by_path(mod_pak, "MyGame/Content/Localization/Game/en/Game.locres")
+            self.assertIsNotNone(ext_ar)
+            parsed_ar = parse_locres_bytes(ext_ar[2])
+            self.assertEqual(parsed_ar.namespaces[0].entries[0].text, "\u200e\u202bابدأ الرحلة\u202c")
+            self.assertEqual(parsed_ar.namespaces[0].entries[1].text, "\u200e\u202bغادر العالم\u202c")
+
+            _, rb_warns = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(rb_warns, [])
+            self.assertFalse(os.path.exists(mod_pak))
+            self.assertEqual(compute_sha256(pak_path), pak_sha_before)
+
+    def test_unreal_explicit_aes_key_option_and_gui_hints_visibility(self):
+        from engines.unreal.pak_parser import extract_pak_entry_by_path
+        from formats.locres_handler import build_locres_bytes, parse_locres_bytes
+        from core.models import EngineInfo, PipelineReport
+        from ui.gui import TranslatorGUI
+
+        aes_key = bytes.fromhex("7a112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+        with tempfile.TemporaryDirectory() as tmp:
+            paks_dir = os.path.join(tmp, "VaultGame", "Content", "Paks")
+            os.makedirs(paks_dir)
+            en_locres = build_locres_bytes([("UI", "Confirm", "Confirm Action")], version=2)
+            pak_path = os.path.join(paks_dir, "VaultGame-WindowsNoEditor.pak")
+            with open(pak_path, "wb") as f:
+                f.write(
+                    self._build_encrypted_pak_v11(
+                        [("VaultGame/Content/Localization/Game/en/Game.locres", en_locres, True, True, True)],
+                        aes_key=aes_key,
+                    )
+                )
+
+            # بدون مفتاح: يجب أن يفشل الفحص مع نقل تحذير AES إلى warnings
+            no_key_rep = AutoTranslatorPipeline().scan(tmp)
+            self.assertFalse(no_key_rep.success)
+            self.assertTrue(any("AES" in w for w in no_key_rep.warnings))
+
+            # التحقق من ظهور dll_hints في تنسيق سجل الواجهة دون تكرار warnings
+            log_lines = TranslatorGUI._format_report_log_lines(no_key_rep, "فحص")
+            self.assertTrue(any("ملاحظات الفحص:" in ln for ln in log_lines))
+            self.assertEqual(sum(1 for ln in log_lines if "مشفّر بـ AES" in ln), 1)
+
+            # بتمرير المفتاح صراحةً عبر engine_options: ينجح الفحص والترجمة الكاملة
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Confirm Action", "تأكيد الإجراء")
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                engine_options={"unreal_aes_key": aes_key.hex()},
+            )
+            tr_rep = pipe.translate(tmp)
+            self.assertTrue(tr_rep.success, tr_rep.errors)
+            mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+            ext_ar = extract_pak_entry_by_path(mod_pak, "VaultGame/Content/Localization/Game/en/Game.locres")
+            self.assertIsNotNone(ext_ar)
+            self.assertEqual(parse_locres_bytes(ext_ar[2]).namespaces[0].entries[0].text, "\u200e\u202bتأكيد الإجراء\u202c")
+
+            AutoTranslatorPipeline.rollback(tmp)
+
+    def test_unreal_loose_localization_override_saved_game_ini_and_cross_path_rollback(self):
+        from formats.locres_handler import (
+            LOCRES_MAGIC,
+            build_locres_bytes,
+            parse_locmeta_bytes,
+            parse_locres_bytes,
+            serialize_locres_bytes,
+            write_fstring,
+        )
+
+        # 1. التحقق من الحفاظ الدقيق على نطاق فارغ مرمّز كـ len=1 (\x00) في .locres v3
+        v3_body = (
+            struct.pack("<II", 1, 1)
+            + struct.pack("<I", 0)
+            + struct.pack("<i", 1)
+            + b"\x00"  # empty namespace encoded as length=1 null byte
+            + struct.pack("<II", 1, 0x11223344)
+            + write_fstring("Key1")
+            + struct.pack("<Ii", 0x55667788, 0)
+        )
+        v3_str_off = 25 + len(v3_body)
+        v3_raw = (
+            LOCRES_MAGIC
+            + struct.pack("<Bq", 3, v3_str_off)
+            + v3_body
+            + struct.pack("<I", 1)
+            + write_fstring("Open The Secret Door")
+            + struct.pack("<i", 1)
+        )
+        self.assertEqual(serialize_locres_bytes(parse_locres_bytes(v3_raw), {}), v3_raw)
+
+        # 2. اختبار التجاوز المباشر ArabicOverride + Saved/Config/.../Game.ini في LOCALAPPDATA مع حزمة موقّعة (.sig)
+        aes_key = bytes.fromhex("3b644efcef387a760b33b54cc8f63ee61f16e755fad17e11a7f56ff571241371")
+        with tempfile.TemporaryDirectory() as tmp_game, tempfile.TemporaryDirectory() as tmp_local:
+            paks_dir = os.path.join(tmp_game, "ShadowGame", "Content", "Paks")
+            bin_dir = os.path.join(tmp_game, "ShadowGame", "Binaries", "Win64")
+            os.makedirs(paks_dir)
+            os.makedirs(bin_dir)
+            with open(os.path.join(bin_dir, "ShadowGame-Win64-Shipping.exe"), "wb") as f:
+                f.write(self._build_pe64_with_text(b"\x90" * 16))
+
+            pak_path = os.path.join(paks_dir, "ShadowGame-WindowsNoEditor.pak")
+            with open(pak_path, "wb") as f:
+                f.write(
+                    self._build_encrypted_pak_v11(
+                        [("ShadowGame/Content/Localization/Game/en/Game.locres", v3_raw, True, False, True)],
+                        aes_key=aes_key,
+                    )
+                )
+            with open(os.path.join(paks_dir, "ShadowGame-WindowsNoEditor.sig"), "wb") as f:
+                f.write(b"\xaa\x2d\x83\x73" + b"\x00" * 60)
+
+            user_ini_dir = os.path.join(tmp_local, "ShadowGame", "Saved", "Config", "WindowsNoEditor")
+            os.makedirs(user_ini_dir)
+            user_game_ini = os.path.join(user_ini_dir, "Game.ini")
+            orig_ini_text = "[MyUserSection]\nCustomKey=1\n"
+            with open(user_game_ini, "w", encoding="utf-8") as f:
+                f.write(orig_ini_text)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Open The Secret Door", "افتح الباب السري")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                    engine_options={"unreal_aes_key": aes_key.hex()},
+                )
+                rep = pipe.translate(tmp_game)
+                self.assertTrue(rep.success, rep.errors)
+                self.assertIn("ArabicOverride", rep.injection.message)
+
+                ov_dir = os.path.join(tmp_game, "ShadowGame", "Content", "Localization", "ArabicOverride")
+                locmeta_path = os.path.join(ov_dir, "ArabicOverride.locmeta")
+                en_ov_path = os.path.join(ov_dir, "en", "ArabicOverride.locres")
+                ar_ov_path = os.path.join(ov_dir, "ar", "ArabicOverride.locres")
+                self.assertTrue(os.path.isfile(locmeta_path))
+                self.assertTrue(os.path.isfile(en_ov_path))
+                self.assertTrue(os.path.isfile(ar_ov_path))
+
+                with open(locmeta_path, "rb") as f:
+                    lm = parse_locmeta_bytes(f.read())
+                self.assertEqual(lm.native_culture, "en")
+                self.assertEqual(lm.compiled_cultures, ["en", "ar"])
+
+                for lp in (en_ov_path, ar_ov_path):
+                    with open(lp, "rb") as f:
+                        self.assertEqual(
+                            parse_locres_bytes(f.read()).namespaces[0].entries[0].text,
+                            "\u200e\u202bافتح الباب السري\u202c",
+                        )
+
+                with open(user_game_ini, "r", encoding="utf-8") as f:
+                    updated_ini = f.read()
+                self.assertIn("[MyUserSection]\nCustomKey=1", updated_ini)
+                self.assertIn(
+                    "[Internationalization]\n+LocalizationPaths=%GAMEDIR%Content/Localization/ArabicOverride",
+                    updated_ini,
+                )
+                self.assertFalse(os.path.exists(user_game_ini + ".bak"))
+
+                _, rb_warns = AutoTranslatorPipeline.rollback(tmp_game)
+                self.assertEqual(rb_warns, [])
+                self.assertFalse(os.path.exists(locmeta_path))
+                self.assertFalse(os.path.exists(en_ov_path))
+                self.assertFalse(os.path.exists(ar_ov_path))
+                with open(user_game_ini, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), orig_ini_text)
+
+    def _run_synthetic_ufontface_scenario(self, with_sig: bool) -> None:
+        from engines.unreal.font_patcher import (
+            ARABIC_FONTS_PACKAGE_PREFIX,
+            check_ttf_glyph_coverage,
+            parse_uasset_summary_and_names,
+            ue_fname_hashes,
+        )
+        from engines.unreal.pak_parser import (
+            UASSET_MAGIC,
+            UASSET_MAGIC_BYTES,
+            build_unreal_pak_blob,
+            extract_pak_entry_by_path,
+        )
+        from formats.locres_handler import build_locmeta_bytes, build_locres_bytes, write_fstring
+
+        def _build_sfnt(ranges):
+            segments = sorted(ranges) + [(0xFFFF, 0xFFFF)]
+            seg_count = len(segments)
+            end_counts = b"".join(struct.pack(">H", e) for _, e in segments)
+            start_counts = b"".join(struct.pack(">H", s) for s, _ in segments)
+            deltas = b"".join(
+                struct.pack(">H", (1 - s) & 0xFFFF if s != 0xFFFF else 1)
+                for s, _ in segments
+            )
+            range_offs = b"\x00\x00" * seg_count
+            sub_body = end_counts + b"\x00\x00" + start_counts + deltas + range_offs
+            sub_len = 14 + len(sub_body)
+            sub_hdr = struct.pack(">HHHHHHH", 4, sub_len, 0, seg_count * 2, 2, 0, 0)
+            cmap_tbl = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + sub_hdr + sub_body
+            sfnt_hdr = (
+                b"\x00\x01\x00\x00"
+                + struct.pack(">HHHH", 1, 16, 0, 0)
+                + b"cmap"
+                + struct.pack(">III", 0, 28, len(cmap_tbl))
+            )
+            return sfnt_hdr + cmap_tbl
+
+        def _build_ufontface(pkg_path, obj_name, ufont_src):
+            names = [
+                pkg_path,
+                "/Script/CoreUObject",
+                "/Script/Engine",
+                "Class",
+                obj_name,
+                "Default__FontFace",
+                "FontFace",
+                "None",
+                "Package",
+                "SourceFilename",
+                "StrProperty",
+            ]
+            name_map = b"".join(
+                write_fstring(s) + struct.pack("<HH", *ue_fname_hashes(s))
+                for s in names
+            )
+            src_fstr = write_fstring(ufont_src)
+            uexp = (
+                struct.pack("<ii", 9, 0)
+                + struct.pack("<ii", 10, 0)
+                + struct.pack("<ii", len(src_fstr), 0)
+                + b"\x00"
+                + src_fstr
+                + struct.pack("<ii", 7, 0)
+                + (b"\x00" * 8)
+                + UASSET_MAGIC_BYTES
+            )
+            imp0 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 1, 0)
+            imp1 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 2, 0)
+            imp2 = struct.pack("<iiiiiii", 1, 0, 3, 0, -2, 6, 0)
+            imports_bytes = imp0 + imp1 + imp2
+
+            name_offset = 193
+            imp_offset = name_offset + len(name_map)
+            exp_offset = imp_offset + len(imports_bytes)
+            depends_offset = exp_offset + 104
+            asset_reg_offset = depends_offset + 4
+            preload_offset = asset_reg_offset + 4
+            total_header_size = preload_offset + 8
+
+            export_buf = bytearray(104)
+            struct.pack_into(
+                "<iiiiiiIqq",
+                export_buf,
+                0,
+                -3,
+                0,
+                0,
+                0,
+                4,
+                0,
+                0,
+                len(uexp) - 4,
+                total_header_size,
+            )
+
+            pre_sum = (
+                struct.pack("<Iiiiiii", UASSET_MAGIC, -7, 0, 0, 0, 0, total_header_size)
+                + write_fstring("None")
+                + struct.pack("<Iii", 0x80000000, len(names), name_offset)
+            )
+            summary = bytearray(193)
+            summary[: len(pre_sum)] = pre_sum
+            struct.pack_into("<iiiiiii", summary, 49, 0, 0, 1, exp_offset, 3, imp_offset, depends_offset)
+            struct.pack_into("<ii", summary, 109, 1, 1)
+            struct.pack_into("<iii", summary, 165, asset_reg_offset, 0, 0)
+            struct.pack_into("<q", summary, 169, total_header_size + len(uexp) - 4)
+            struct.pack_into("<ii", summary, 185, 2, preload_offset)
+
+            return (
+                bytes(summary)
+                + name_map
+                + imports_bytes
+                + bytes(export_buf)
+                + struct.pack("<iii", 0, 0, 0)
+                + b"\x00" * 4
+            ), uexp
+
+        latin_ufont = _build_sfnt([(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A)])
+        arabic_ufont = _build_sfnt([(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A), (0x0620, 0x064A)])
+        self.assertEqual(check_ttf_glyph_coverage(latin_ufont), (True, False))
+        self.assertEqual(check_ttf_glyph_coverage(arabic_ufont), (True, True))
+
+        roboto_uasset, roboto_uexp = _build_ufontface(
+            "/Engine/EngineFonts/Faces/RobotoRegular",
+            "RobotoRegular",
+            "../../../Engine/Content/EngineFonts/Faces/RobotoRegular.ufont",
+        )
+        custom_uasset, custom_uexp = _build_ufontface(
+            "/Game/UI/Fonts/CustomFontFace",
+            "CustomFontFace",
+            "../../../FontGame/Content/UI/Fonts/CustomFontFace.ufont",
+        )
+        already_ar_uasset, already_ar_uexp = _build_ufontface(
+            "/Game/UI/Fonts/ExistingArabicFace",
+            "ExistingArabicFace",
+            "../../../FontGame/Content/UI/Fonts/ExistingArabicFace.ufont",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            tmp_game = os.path.join(tmp_root, "GameDir")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            paks_dir = os.path.join(tmp_game, "FontGame", "Content", "Paks")
+            bin_dir = os.path.join(tmp_game, "FontGame", "Binaries", "Win64")
+            os.makedirs(paks_dir, exist_ok=True)
+            os.makedirs(bin_dir, exist_ok=True)
+
+            exe_path = os.path.join(bin_dir, "FontGame-Win64-Shipping.exe")
+            with open(exe_path, "wb") as f:
+                f.write(b"MZ" + b"\x00" * 256)
+
+            locmeta_bytes = build_locmeta_bytes("en", "en/Game.locres", ["en"], version=1)
+            locres_bytes = build_locres_bytes([("UI", "Start", "Start New Game")])
+            base_engine_ini = (
+                b"[CoreRedirects]\n"
+                b'+PackageRedirects=(OldName="/Engine/OldPkg",NewName="/Engine/NewPkg")\n'
+            )
+
+            pak_bytes = build_unreal_pak_blob(
+                {
+                    "Engine/Config/BaseEngine.ini": base_engine_ini,
+                    "Engine/Content/EngineFonts/Faces/RobotoRegular.uasset": roboto_uasset,
+                    "Engine/Content/EngineFonts/Faces/RobotoRegular.uexp": roboto_uexp,
+                    "Engine/Content/EngineFonts/Faces/RobotoRegular.ufont": latin_ufont,
+                    "FontGame/Content/UI/Fonts/CustomFontFace.uasset": custom_uasset,
+                    "FontGame/Content/UI/Fonts/CustomFontFace.uexp": custom_uexp,
+                    "FontGame/Content/UI/Fonts/CustomFontFace.ufont": latin_ufont,
+                    "FontGame/Content/UI/Fonts/ExistingArabicFace.uasset": already_ar_uasset,
+                    "FontGame/Content/UI/Fonts/ExistingArabicFace.uexp": already_ar_uexp,
+                    "FontGame/Content/UI/Fonts/ExistingArabicFace.ufont": arabic_ufont,
+                    "FontGame/Content/Localization/Game/Game.locmeta": locmeta_bytes,
+                    "FontGame/Content/Localization/Game/en/Game.locres": locres_bytes,
+                },
+                mount_point="../../../",
+                version=8,
+            )
+            with open(os.path.join(paks_dir, "FontGame-WindowsNoEditor.pak"), "wb") as f:
+                f.write(pak_bytes)
+            if with_sig:
+                with open(os.path.join(paks_dir, "FontGame-WindowsNoEditor.sig"), "wb") as f:
+                    f.write(b"\x00" * 64)
+
+            user_engine_ini = os.path.join(
+                tmp_local, "FontGame", "Saved", "Config", "WindowsNoEditor", "Engine.ini"
+            )
+            os.makedirs(os.path.dirname(user_engine_ini), exist_ok=True)
+            orig_engine_text = "[Audio]\nVolume=0.8\n"
+            with open(user_engine_ini, "w", encoding="utf-8", newline="\n") as f:
+                f.write(orig_engine_text)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Start New Game", "بدء لعبة جديدة")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                )
+                rep = pipe.translate(tmp_game)
+                self.assertTrue(rep.success, rep.errors)
+
+                font_dir = os.path.join(tmp_game, "FontGame", "Content", "Localization", "ArabicFonts")
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                cloned_paths = []
+                for obj_name in ("RobotoRegular", "CustomFontFace"):
+                    for ext in ("uasset", "uexp", "ufont"):
+                        self.assertIsNotNone(
+                            extract_pak_entry_by_path(
+                                mod_pak, f"FontGame/Content/Localization/ArabicFonts/{obj_name}.{ext}"
+                            )
+                        )
+                    c_uasset_p = os.path.join(font_dir, f"{obj_name}.uasset")
+                    c_uexp_p = os.path.join(font_dir, f"{obj_name}.uexp")
+                    c_ufont_p = os.path.join(font_dir, f"{obj_name}.ufont")
+                    if with_sig:
+                        for p in (c_uasset_p, c_uexp_p, c_ufont_p):
+                            self.assertFalse(os.path.exists(p), f"Loose file must not exist when .sig present: {p}")
+                        continue
+
+                    for p in (c_uasset_p, c_uexp_p, c_ufont_p):
+                        self.assertTrue(os.path.isfile(p), f"Missing cloned asset: {p}")
+                    cloned_paths.extend((c_uasset_p, c_uexp_p, c_ufont_p))
+
+                    with open(c_uasset_p, "rb") as f:
+                        c_uasset = f.read()
+                    with open(c_uexp_p, "rb") as f:
+                        c_uexp = f.read()
+
+                    parsed_cloned = parse_uasset_summary_and_names(c_uasset)
+                    self.assertIsNotNone(parsed_cloned)
+                    self.assertEqual(parsed_cloned["exports"][0]["object_name"], obj_name)
+                    cloned_names = [n["name"] for n in parsed_cloned["names"]]
+                    self.assertIn(f"{ARABIC_FONTS_PACKAGE_PREFIX}/{obj_name}", cloned_names)
+                    self.assertIn(obj_name, cloned_names)
+                    for n in parsed_cloned["names"]:
+                        self.assertEqual(ue_fname_hashes(n["name"]), (n["non_case_hash"], n["case_hash"]))
+                    self.assertIn(
+                        f"../../../FontGame/Content/Localization/ArabicFonts/{obj_name}.ufont".encode("ascii"),
+                        c_uexp,
+                    )
+
+                with open(user_engine_ini, "r", encoding="utf-8") as f:
+                    eng_text = f.read()
+                if with_sig:
+                    self.assertEqual(eng_text, orig_engine_text)
+                    self.assertNotIn("[CoreRedirects]", eng_text)
+                    self.assertIn("EXCLUDE_NONPAK_UE_EXTENSIONS", rep.injection.message)
+                else:
+                    self.assertIn("[Audio]\nVolume=0.8", eng_text)
+                    self.assertIn("[CoreRedirects]", eng_text)
+                    self.assertNotIn("+PackageRedirects=", eng_text)
+                    self.assertNotIn("+ObjectRedirects=", eng_text)
+                    self.assertIn('PackageRedirects=(OldName="/Engine/OldPkg",NewName="/Engine/NewPkg")', eng_text)
+                    self.assertIn(
+                        f'PackageRedirects=(OldName="/Engine/EngineFonts/Faces/RobotoRegular",NewName="{ARABIC_FONTS_PACKAGE_PREFIX}/RobotoRegular")',
+                        eng_text,
+                    )
+                    self.assertIn(
+                        f'PackageRedirects=(OldName="/Game/UI/Fonts/CustomFontFace",NewName="{ARABIC_FONTS_PACKAGE_PREFIX}/CustomFontFace")',
+                        eng_text,
+                    )
+                    self.assertNotIn("ObjectRedirects=(OldName=\"/Game/UI/Fonts/CustomFontFace", eng_text)
+                    self.assertNotIn("ExistingArabicFace", eng_text)
+
+                _, rb_warns = AutoTranslatorPipeline.rollback(tmp_game)
+                self.assertEqual(rb_warns, [])
+                for p in cloned_paths:
+                    self.assertFalse(os.path.exists(p), f"Rollback failed to remove {p}")
+                with open(user_engine_ini, "r", encoding="utf-8") as f:
+                    self.assertEqual(f.read(), orig_engine_text)
+
+    def test_unreal_ufontface_cloning_core_redirects_and_rollback(self):
+        self._run_synthetic_ufontface_scenario(with_sig=False)
+
+    def test_unreal_signed_pak_skips_engine_ini_font_redirects(self):
+        self._run_synthetic_ufontface_scenario(with_sig=True)
+
+    @staticmethod
+    def _build_synthetic_pe64_with_freetype(
+        path: str,
+        imported_dlls: tuple = ("version.dll", "WINHTTP.dll", "dwmapi.dll"),
+        time_date_stamp: int = 0x64ABCDEF,
+        ambiguous_decoy: bool = False,
+        include_lazy_marker: bool = False,
+    ) -> dict:
+        # تخطيط أقسام PE64:
+        # 0x0000..0x0400: PE Headers
+        # .text  rptr=0x0400, vrva=0x1000, size=0x1000
+        # .rdata rptr=0x1400, vrva=0x2000, size=0x1000
+        # .pdata rptr=0x2400, vrva=0x3000, size=0x1000
+        text_rptr, text_vrva = 0x0400, 0x1000
+        rdata_rptr, rdata_vrva = 0x1400, 0x2000
+        pdata_rptr, pdata_vrva = 0x2400, 0x3000
+        size_of_image = 0x4000
+
+        text_buf = bytearray(0x1000)
+        rdata_buf = bytearray(0x1000)
+        pdata_buf = bytearray(0x1000)
+
+        # جدول الاستيراد في .rdata (بدءاً من rdata+0x000)
+        imp_desc_off = 0
+        str_off = (len(imported_dlls) + 1) * 20
+        for idx, dll in enumerate(imported_dlls):
+            name_rva = rdata_vrva + str_off
+            struct.pack_into("<IIIII", rdata_buf, imp_desc_off + idx * 20, 0, 0, 0, name_rva, 0)
+            b_name = dll.encode("ascii") + b"\x00"
+            rdata_buf[str_off : str_off + len(b_name)] = b_name
+            str_off += len(b_name)
+        imp_sz = (len(imported_dlls) + 1) * 20
+
+        marker_rva = 0
+        if include_lazy_marker:
+            str_off = (str_off + 3) & ~3
+            marker_bytes = "Took %f seconds to synchronously load lazily loaded font".encode("utf-16-le") + b"\x00\x00"
+            rdata_buf[str_off : str_off + len(marker_bytes)] = marker_bytes
+            marker_rva = rdata_vrva + str_off
+            str_off += len(marker_bytes)
+
+        # الدوال داخل .text:
+        # 1) lazy_loader (0x1000..0x1080) -> LEA marker_rva, CALL ft_new_memory_face
+        # 2) ft_new_memory_face (0x1100..0x1150) -> يحتوي 48 85 d2 و 8d 42 06 و 01 00 00 00 و CALL ft_open_face_internal
+        # 3) ft_open_face (0x1180..0x1194) -> غلاف 20 بايت يستدعي ft_open_face_internal
+        # 4) ft_open_face_internal (0x1200..0x1400) -> 512 بايت
+        # 5) decoy (اختياري 0x1500..0x1550 -> 0x1600..0x1800) لإجبار التحول إلى lazy_font_fallback
+        ft_internal_rva = text_vrva + 0x200
+        ft_internal_end = ft_internal_rva + 0x200
+
+        ft_new_rva = text_vrva + 0x100
+        ft_new_end = ft_new_rva + 0x50
+        ft_new_call_site = ft_new_rva + 0x30
+        text_buf[0x100:0x112] = (
+            b"\x48\x85\xd2"
+            + b"\x8d\x42\x06"
+            + b"\xc7\x44\x24\x30\x01\x00\x00\x00"
+            + b"\x90\x90\x90\x90"
+        )
+        disp_new = ft_internal_rva - (ft_new_call_site + 5)
+        text_buf[0x130:0x135] = b"\xe8" + struct.pack("<i", disp_new)
+        text_buf[0x14F] = 0xC3
+
+        ft_open_rva = text_vrva + 0x180
+        ft_open_end = ft_open_rva + 0x14
+        ft_open_call_site = ft_open_rva + 0x09
+        disp_open = ft_internal_rva - (ft_open_call_site + 5)
+        text_buf[0x189:0x18E] = b"\xe8" + struct.pack("<i", disp_open)
+        text_buf[0x193] = 0xC3
+
+        pdata_entries = [
+            (ft_new_rva, ft_new_end),
+            (ft_open_rva, ft_open_end),
+            (ft_internal_rva, ft_internal_end),
+        ]
+
+        if include_lazy_marker:
+            lazy_rva = text_vrva + 0x000
+            lazy_end = lazy_rva + 0x80
+            # LEA rdx, [rip + disp] at +0x10 (bytes 48 8d 15 disp)
+            lea_off = 0x10
+            disp_lea = marker_rva - (lazy_rva + lea_off + 7)
+            text_buf[lea_off : lea_off + 7] = b"\x48\x8d\x15" + struct.pack("<i", disp_lea)
+            # CALL ft_new_memory_face at +0x40
+            call_lazy_off = 0x40
+            disp_call_new = ft_new_rva - (lazy_rva + call_lazy_off + 5)
+            text_buf[call_lazy_off : call_lazy_off + 5] = b"\xe8" + struct.pack("<i", disp_call_new)
+            text_buf[0x7F] = 0xC3
+            pdata_entries.append((lazy_rva, lazy_end))
+
+        if ambiguous_decoy:
+            decoy_rva = text_vrva + 0x500
+            decoy_end = decoy_rva + 0x50
+            decoy_target_rva = text_vrva + 0x600
+            decoy_target_end = decoy_target_rva + 0x200
+            text_buf[0x500:0x50E] = b"\x48\x85\xd2\x8d\x42\x06\xc7\x44\x24\x30\x01\x00\x00\x00"
+            text_buf[0x530:0x535] = b"\xe8" + struct.pack("<i", decoy_target_rva - (decoy_rva + 0x35))
+            text_buf[0x54F] = 0xC3
+            pdata_entries.extend([(decoy_rva, decoy_end), (decoy_target_rva, decoy_target_end)])
+
+        pdata_entries.sort(key=lambda x: x[0])
+        for idx, (b, e) in enumerate(pdata_entries):
+            struct.pack_into("<III", pdata_buf, idx * 12, b, e, 0)
+        exc_sz = len(pdata_entries) * 12
+
+        hdr = bytearray(0x400)
+        hdr[0:2] = b"MZ"
+        pe_off = 0x80
+        struct.pack_into("<I", hdr, 0x3C, pe_off)
+        hdr[pe_off : pe_off + 4] = b"PE\x00\x00"
+        opt_size = 240
+        # FileHeader: Machine=0x8664, NumberOfSections=3, TimeDateStamp, SizeOfOptionalHeader=240
+        struct.pack_into("<HHIIIHH", hdr, pe_off + 4, 0x8664, 3, time_date_stamp, 0, 0, opt_size, 0x0022)
+        opt_off = pe_off + 24
+        struct.pack_into("<H", hdr, opt_off, 0x020B)
+        struct.pack_into("<I", hdr, opt_off + 56, size_of_image)
+        struct.pack_into("<I", hdr, opt_off + 108, 16)
+        dd_off = opt_off + 112
+        struct.pack_into("<II", hdr, dd_off + 8, rdata_vrva, imp_sz)  # IMPORT
+        struct.pack_into("<II", hdr, dd_off + 24, pdata_vrva, exc_sz)  # EXCEPTION
+
+        sec_off = opt_off + opt_size
+        for idx, (sname, vrva, rptr) in enumerate(
+            ((b".text\x00\x00\x00", text_vrva, text_rptr), (b".rdata\x00\x00", rdata_vrva, rdata_rptr), (b".pdata\x00\x00", pdata_vrva, pdata_rptr))
+        ):
+            s = sec_off + idx * 40
+            hdr[s : s + 8] = sname
+            struct.pack_into("<IIII", hdr, s + 8, 0x1000, vrva, 0x1000, rptr)
+
+        with open(path, "wb") as f:
+            f.write(bytes(hdr) + bytes(text_buf) + bytes(rdata_buf) + bytes(pdata_buf))
+
+        return {
+            "time_date_stamp": time_date_stamp,
+            "size_of_image": size_of_image,
+            "target_rva": ft_internal_rva,
+            "call_sites": [ft_new_call_site, ft_open_call_site],
+        }
+
+    def test_unreal_runtime_font_proxy_pe_analysis_and_fallback(self):
+        from engines.unreal.runtime_font_proxy import inspect_unreal_exe_for_font_proxy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "MyGame", "Binaries", "Win64")
+            os.makedirs(bin_dir, exist_ok=True)
+            exe_path = os.path.join(bin_dir, "MyGame-Win64-Shipping.exe")
+
+            # 1. مسح بنيوي عبر .pdata واختيار version.dll
+            meta = self._build_synthetic_pe64_with_freetype(exe_path)
+            info = inspect_unreal_exe_for_font_proxy(exe_path, tmp)
+            self.assertEqual(info.arch, "x64")
+            self.assertFalse(info.anti_cheat_detected)
+            self.assertEqual(info.chosen_proxy_dll, "version.dll")
+            self.assertEqual(info.discovery_method, "pdata_structural")
+            self.assertEqual(info.hook_target_rva, meta["target_rva"])
+            self.assertEqual(info.hook_call_sites, meta["call_sites"])
+
+            # 2. عند وجود version.dll ثم winhttp.dll غير مُتتبّعين، يتراجع الترتيب إلى winhttp.dll ثم dwmapi.dll
+            with open(os.path.join(bin_dir, "version.dll"), "wb") as f:
+                f.write(b"MZ")
+            info_fb1 = inspect_unreal_exe_for_font_proxy(exe_path, tmp)
+            self.assertEqual(info_fb1.chosen_proxy_dll, "winhttp.dll")
+            with open(os.path.join(bin_dir, "winhttp.dll"), "wb") as f:
+                f.write(b"MZ")
+            info_fb2 = inspect_unreal_exe_for_font_proxy(exe_path, tmp)
+            self.assertEqual(info_fb2.chosen_proxy_dll, "dwmapi.dll")
+            os.remove(os.path.join(bin_dir, "winhttp.dll"))
+            os.remove(os.path.join(bin_dir, "version.dll"))
+
+            # 3. تعدد المرشحين يحفّز استراتيجية تتبّع الخط الكسول lazy_font_fallback
+            meta2 = self._build_synthetic_pe64_with_freetype(
+                exe_path, ambiguous_decoy=True, include_lazy_marker=True
+            )
+            info_lazy = inspect_unreal_exe_for_font_proxy(exe_path, tmp)
+            self.assertEqual(info_lazy.discovery_method, "lazy_font_fallback")
+            self.assertEqual(info_lazy.hook_target_rva, meta2["target_rva"])
+            self.assertEqual(info_lazy.hook_call_sites, meta2["call_sites"])
+
+            # 4. اكتشاف نظام مكافحة الغش يوقف الحقن بأمان
+            eac_path = os.path.join(bin_dir, "EasyAntiCheat_x64.dll")
+            with open(eac_path, "wb") as f:
+                f.write(b"")
+            info_ac = inspect_unreal_exe_for_font_proxy(exe_path, tmp)
+            self.assertTrue(info_ac.anti_cheat_detected)
+            self.assertIn("EasyAntiCheat", info_ac.anti_cheat_reason or "")
+            self.assertIsNone(info_ac.chosen_proxy_dll)
+
+    def test_unreal_signed_pak_runtime_proxy_end_to_end_update_and_rollback(self):
+        from engines.unreal.pak_parser import build_unreal_pak_blob
+        from formats.locres_handler import build_locmeta_bytes, build_locres_bytes
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            tmp_game = os.path.join(tmp_root, "SignedGame")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            bin_dir = os.path.join(tmp_game, "SignedGame", "Binaries", "Win64")
+            paks_dir = os.path.join(tmp_game, "SignedGame", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            exe_path = os.path.join(bin_dir, "SignedGame-Win64-Shipping.exe")
+            pe_meta = self._build_synthetic_pe64_with_freetype(exe_path)
+
+            locmeta_bytes = build_locmeta_bytes("en", "en/Game.locres", ["en"], version=1)
+            locres_bytes = build_locres_bytes([("UI", "Start", "Start New Game")])
+            pak_bytes = build_unreal_pak_blob(
+                {
+                    "SignedGame/Content/Localization/Game/Game.locmeta": locmeta_bytes,
+                    "SignedGame/Content/Localization/Game/en/Game.locres": locres_bytes,
+                },
+                mount_point="../../../",
+                version=8,
+            )
+            with open(os.path.join(paks_dir, "SignedGame-WindowsNoEditor.pak"), "wb") as f:
+                f.write(pak_bytes)
+            with open(os.path.join(paks_dir, "SignedGame-WindowsNoEditor.sig"), "wb") as f:
+                f.write(b"\x00" * 64)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Start New Game", "بدء لعبة جديدة")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+                )
+                rep = pipe.translate(tmp_game)
+                self.assertTrue(rep.success, rep.errors)
+                self.assertIn("version.dll", rep.injection.message)
+
+                proxy_dll = os.path.join(bin_dir, "version.dll")
+                proxy_ini = os.path.join(bin_dir, "arabic_ue_font.ini")
+                proxy_log = os.path.join(bin_dir, "arabic_ue_font.log")
+                fonts_dir = os.path.join(tmp_game, "SignedGame", "Content", "Localization", "ArabicFonts")
+                reg_font = os.path.join(fonts_dir, "NotoKufiArabic-Regular.ttf")
+                bold_font = os.path.join(fonts_dir, "NotoKufiArabic-Bold.ttf")
+                light_font = os.path.join(fonts_dir, "NotoKufiArabic-Light.ttf")
+
+                for p in (proxy_dll, proxy_ini, reg_font, bold_font, light_font):
+                    self.assertTrue(os.path.isfile(p), f"Missing deployed proxy file: {p}")
+
+                with open(proxy_ini, "r", encoding="utf-8") as f:
+                    ini_txt = f.read()
+                self.assertIn("TargetExe=SignedGame-Win64-Shipping.exe", ini_txt)
+                self.assertIn(f"PeTimeDateStamp=0x{pe_meta['time_date_stamp']:08X}", ini_txt)
+                self.assertIn(f"HookTargetRva=0x{pe_meta['target_rva']:X}", ini_txt)
+                self.assertIn("BoldFont=", ini_txt)
+                self.assertIn("LightFont=", ini_txt)
+
+                # تحديث الخط لخط مخصص يحدث arabic_ue_font.ini تلقائياً
+                custom_ttf = os.path.join(tmp_root, "CustomArabic.ttf")
+                with open(reg_font, "rb") as f:
+                    with open(custom_ttf, "wb") as out:
+                        out.write(f.read())
+                uf_rep = pipe.update_font(tmp_game, font_path=custom_ttf)
+                self.assertTrue(uf_rep.success, uf_rep.errors)
+                custom_dst = os.path.join(fonts_dir, "CustomArabic.ttf")
+                self.assertTrue(os.path.isfile(custom_dst))
+                with open(proxy_ini, "r", encoding="utf-8") as f:
+                    ini_custom = f.read()
+                self.assertIn("CustomArabic.ttf", ini_custom)
+                self.assertNotIn("BoldFont=", ini_custom)
+
+                # محاكاة سجل التشغيل والتحقق من حذفه مع باقي الملفات عند Rollback
+                with open(proxy_log, "w", encoding="utf-8") as f:
+                    f.write("[ok] test\n")
+
+                _, rb_warns = AutoTranslatorPipeline.rollback(tmp_game)
+                self.assertEqual(rb_warns, [])
+                for p in (proxy_dll, proxy_ini, proxy_log, reg_font, bold_font, light_font, custom_dst):
+                    self.assertFalse(os.path.exists(p), f"Rollback failed to remove {p}")
+
+    def test_unreal_runtime_proxy_dll_forwarding_smoke(self):
+        import subprocess
+        import sys
+
+        x64_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "injectors",
+            "unreal_runtime",
+            "x64",
+        )
+        ver_path = os.path.join(x64_dir, "version.dll")
+        dwm_path = os.path.join(x64_dir, "dwmapi.dll")
+        wh_path = os.path.join(x64_dir, "winhttp.dll")
+        self.assertTrue(os.path.isfile(ver_path))
+        self.assertTrue(os.path.isfile(dwm_path))
+        self.assertTrue(os.path.isfile(wh_path))
+
+        code = (
+            "import ctypes; "
+            f"ver=ctypes.WinDLL(r'{ver_path}'); "
+            "dummy=ctypes.c_uint(0); "
+            "sz=ver.GetFileVersionInfoSizeW(r'C:\\Windows\\System32\\kernel32.dll', ctypes.byref(dummy)); "
+            "assert sz > 0, sz; "
+            f"d=ctypes.WinDLL(r'{dwm_path}'); "
+            "v=ctypes.c_int(0); "
+            "hr=d.DwmIsCompositionEnabled(ctypes.byref(v)); "
+            "assert hr == 0, hex(hr); "
+            f"w=ctypes.WinDLL(r'{wh_path}'); "
+            "ok=w.WinHttpCheckPlatform(); "
+            "assert ok in (0, 1), ok; "
+            "print('PROXY_OK')"
+        )
+        with tempfile.TemporaryDirectory() as cwd_tmp:
+            res = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=cwd_tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn("PROXY_OK", res.stdout)
+            self.assertFalse(os.path.exists(os.path.join(cwd_tmp, "arabic_ue_font.log")))
+
+
+class UnrealExeLocTextAndUe58FontProxyTests(unittest.TestCase):
+    @staticmethod
+    def _build_ue58_combined_pe64(
+        path: str,
+        project_name: str,
+        loctext_entries: list,
+    ) -> dict:
+        """بناء PE64 متكامل يجمع استيراد dwmapi.dll و FreeType بـ .pdata مجزأة (LTCG) ونصوص LOCTEXT."""
+        text_vrva, text_rptr = 0x1000, 0x400
+        rdata_vrva, rdata_rptr = 0x3000, 0x2400
+        pdata_vrva, pdata_rptr = 0x5000, 0x4400
+        size_of_image = 0x6000
+        time_date_stamp = 0x67123456
+
+        text_buf = bytearray(0x2000)
+        rdata_buf = bytearray(0x2000)
+        pdata_buf = bytearray(0x1000)
+
+        # 1) جدول الاستيراد (dwmapi.dll) في .rdata+0x000
+        imported_dlls = ["KERNEL32.dll", "dwmapi.dll"]
+        imp_desc_off = 0
+        str_off = (len(imported_dlls) + 1) * 20
+        for idx, dll in enumerate(imported_dlls):
+            name_rva = rdata_vrva + str_off
+            struct.pack_into("<IIIII", rdata_buf, imp_desc_off + idx * 20, 0, 0, 0, name_rva, 0)
+            b_name = dll.encode("ascii") + b"\x00"
+            rdata_buf[str_off : str_off + len(b_name)] = b_name
+            str_off += len(b_name)
+        imp_sz = (len(imported_dlls) + 1) * 20
+        str_off = (str_off + 3) & ~3
+
+        # 2) سلاسل UTF-16LE في .rdata
+        str_rvas = {}
+
+        def _add_u16(s: str) -> int:
+            nonlocal str_off
+            if s in str_rvas:
+                return str_rvas[s]
+            if str_off == 0 or rdata_buf[str_off - 2 : str_off] != b"\x00\x00":
+                str_off += 2
+            rva = rdata_vrva + str_off
+            raw = s.encode("utf-16-le") + b"\x00\x00"
+            rdata_buf[str_off : str_off + len(raw)] = raw
+            str_off += len(raw)
+            str_rvas[s] = rva
+            return rva
+
+        anchors = [("InputKeys", "A", "A"), ("InputKeys", "B", "B"), ("InputKeys", "C", "C")]
+        for ns, k, v in anchors + list(loctext_entries):
+            _add_u16(ns)
+            _add_u16(k)
+            _add_u16(v)
+        _add_u16(f"/Game/{project_name}/Maps/Main")
+
+        # 3) دوال FreeType مع تقسيم .pdata متلاصق لدالة ft_open_face_internal (128B + 440B = 568B)
+        ft_internal_rva = text_vrva + 0x200
+        ft_internal_chunk1_end = ft_internal_rva + 0x80   # 128 بايت (< 400 بمفردها!)
+        ft_internal_chunk2_end = ft_internal_chunk1_end + 0x1B8  # +440 = 568 بايت إجمالاً
+
+        ft_new_rva = text_vrva + 0x100
+        ft_new_end = ft_new_rva + 0x50
+        ft_new_call_site = ft_new_rva + 0x30
+        text_buf[0x100:0x112] = (
+            b"\x48\x85\xd2"
+            + b"\x8d\x42\x06"
+            + b"\xc7\x44\x24\x30\x01\x00\x00\x00"
+            + b"\x90\x90\x90\x90"
+        )
+        text_buf[0x130:0x135] = b"\xe8" + struct.pack("<i", ft_internal_rva - (ft_new_call_site + 5))
+        text_buf[0x14F] = 0xC3
+
+        ft_open_rva = text_vrva + 0x180
+        ft_open_end = ft_open_rva + 0x14
+        ft_open_call_site = ft_open_rva + 0x09
+        text_buf[0x189:0x18E] = b"\xe8" + struct.pack("<i", ft_internal_rva - (ft_open_call_site + 5))
+        text_buf[0x193] = 0xC3
+
+        # 4) دالة LOCTEXT واستدعاءاتها عند text_buf+0x400
+        loctext_fn_rva = text_vrva + 0x400
+        text_buf[0x400] = 0xC3
+        cursor = 0x440
+
+        def _emit_lea(reg: int, target_rva: int) -> None:
+            nonlocal cursor
+            rex = 0x4C if reg >= 8 else 0x48
+            modrm = 0x05 | ((reg & 7) << 3)
+            disp = target_rva - (text_vrva + cursor + 7)
+            text_buf[cursor] = rex
+            text_buf[cursor + 1] = 0x8D
+            text_buf[cursor + 2] = modrm
+            struct.pack_into("<i", text_buf, cursor + 3, disp)
+            cursor += 7
+
+        def _emit_call(target_rva: int) -> None:
+            nonlocal cursor
+            disp = target_rva - (text_vrva + cursor + 5)
+            text_buf[cursor] = 0xE8
+            struct.pack_into("<i", text_buf, cursor + 1, disp)
+            cursor += 5
+
+        for ns, k, v in anchors + list(loctext_entries):
+            _emit_lea(2, str_rvas[ns])
+            _emit_lea(8, str_rvas[k])
+            _emit_lea(9, str_rvas[v])
+            _emit_call(loctext_fn_rva)
+
+        pdata_entries = [
+            (ft_new_rva, ft_new_end),
+            (ft_open_rva, ft_open_end),
+            (ft_internal_rva, ft_internal_chunk1_end),
+            (ft_internal_chunk1_end, ft_internal_chunk2_end),
+            (loctext_fn_rva, loctext_fn_rva + 1),
+            (text_vrva + 0x440, text_vrva + cursor),
+        ]
+        pdata_entries.sort(key=lambda x: x[0])
+        for idx, (b, e) in enumerate(pdata_entries):
+            struct.pack_into("<III", pdata_buf, idx * 12, b, e, 0)
+        exc_sz = len(pdata_entries) * 12
+
+        hdr = bytearray(0x400)
+        hdr[0:2] = b"MZ"
+        pe_off = 0x80
+        struct.pack_into("<I", hdr, 0x3C, pe_off)
+        hdr[pe_off : pe_off + 4] = b"PE\x00\x00"
+        opt_size = 240
+        struct.pack_into("<HHIIIHH", hdr, pe_off + 4, 0x8664, 3, time_date_stamp, 0, 0, opt_size, 0x0022)
+        opt_off = pe_off + 24
+        struct.pack_into("<H", hdr, opt_off, 0x020B)
+        struct.pack_into("<I", hdr, opt_off + 56, size_of_image)
+        struct.pack_into("<I", hdr, opt_off + 108, 16)
+        dd_off = opt_off + 112
+        struct.pack_into("<II", hdr, dd_off + 8, rdata_vrva, imp_sz)
+        struct.pack_into("<II", hdr, dd_off + 24, pdata_vrva, exc_sz)
+
+        sec_off = opt_off + opt_size
+        for idx, (sname, vrva, rptr, sz) in enumerate(
+            (
+                (b".text\x00\x00\x00", text_vrva, text_rptr, 0x2000),
+                (b".rdata\x00\x00", rdata_vrva, rdata_rptr, 0x2000),
+                (b".pdata\x00\x00", pdata_vrva, pdata_rptr, 0x1000),
+            )
+        ):
+            s = sec_off + idx * 40
+            hdr[s : s + 8] = sname
+            struct.pack_into("<IIII", hdr, s + 8, sz, vrva, sz, rptr)
+
+        with open(path, "wb") as f:
+            f.write(bytes(hdr) + bytes(text_buf) + bytes(rdata_buf) + bytes(pdata_buf))
+
+        return {
+            "time_date_stamp": time_date_stamp,
+            "target_rva": ft_internal_rva,
+            "call_sites": [ft_new_call_site, ft_open_call_site],
+        }
+
+    @staticmethod
+    def _build_pak_v11_oodle_entry(internal_rel: str, compressed_stub: bytes) -> bytes:
+        import hashlib
+        from formats.locres_handler import write_fstring
+
+        sha1 = hashlib.sha1(compressed_stub).digest()
+        # Method index = 1 (Oodle في جدول التذييل), block_count = 1
+        local_hdr = (
+            struct.pack("<qqqI", 0, len(compressed_stub), 64, 1)
+            + sha1
+            + struct.pack("<IqqBI", 1, 81, 81 + len(compressed_stub), 0, 64)
+        )
+        data_section = local_hdr + compressed_stub
+
+        flags = (1 << 31) | (1 << 30) | (1 << 29) | (1 << 23) | (1 << 6) | 0x3F
+        encoded_entry = struct.pack("<IIII", flags, 64, 0, 64)
+        # إعادة ترميز بسجل غير مضغوط في non_encoded_entries عبر entry_loc=-1 لتبسيط الاختبار
+        non_encoded = struct.pack("<qqqI", 0, len(compressed_stub), 64, 1) + sha1 + struct.pack("<IqqBI", 1, 0, len(compressed_stub), 0, 64)
+
+        dir_part = "/" + os.path.dirname(internal_rel).replace("\\", "/").strip("/") + "/"
+        file_part = os.path.basename(internal_rel)
+        full_dir_bytes = (
+            struct.pack("<I", 1)
+            + write_fstring(dir_part)
+            + struct.pack("<I", 1)
+            + write_fstring(file_part)
+            + struct.pack("<i", -1)
+        )
+        full_dir_offset = len(data_section)
+        full_dir_hash = hashlib.sha1(full_dir_bytes).digest()
+
+        index_offset = full_dir_offset + len(full_dir_bytes)
+        index_bytes = (
+            write_fstring("../../../")
+            + struct.pack("<iQ", 1, 0x123456789ABCDEF0)
+            + struct.pack("<i", 0)
+            + struct.pack("<i", 1)
+            + struct.pack("<qq", full_dir_offset, len(full_dir_bytes))
+            + full_dir_hash
+            + struct.pack("<i", 0)
+            + struct.pack("<i", 1)
+            + non_encoded
+        )
+        index_hash = hashlib.sha1(index_bytes).digest()
+
+        comp_slots = b"Oodle".ljust(32, b"\x00") + b"\x00" * (4 * 32)
+        footer = (
+            b"\x00" * 16
+            + b"\x00"
+            + struct.pack("<IIqq", 0x5A6F12E1, 11, index_offset, len(index_bytes))
+            + index_hash
+            + comp_slots
+        )
+        return data_section + full_dir_bytes + index_bytes + footer
+
+    def test_unreal_str_crc32_matches_fcrc_and_compact_locres(self):
+        import zlib
+        from formats.locres_handler import (
+            VERSION_COMPACT,
+            build_locres_bytes,
+            parse_locres_bytes,
+            serialize_locres_bytes,
+            unreal_str_crc32,
+        )
+
+        self.assertEqual(unreal_str_crc32(""), 0)
+        for sample in ("Start Game", "Press E to interact", "مرحباً بكم"):
+            expected = zlib.crc32(b"".join(struct.pack("<I", ord(ch)) for ch in sample)) & 0xFFFFFFFF
+            self.assertEqual(unreal_str_crc32(sample), expected)
+
+        blob = build_locres_bytes([("MyGame", "BtnStart", "Start Game")], version=VERSION_COMPACT)
+        parsed = parse_locres_bytes(blob)
+        self.assertEqual(parsed.version, VERSION_COMPACT)
+        self.assertEqual(parsed.namespaces[0].entries[0].source_hash, unreal_str_crc32("Start Game"))
+
+        updated = serialize_locres_bytes(parsed, {(0, 0): "ابدأ اللعبة"})
+        reparsed = parse_locres_bytes(updated)
+        self.assertEqual(reparsed.version, VERSION_COMPACT)
+        self.assertEqual(reparsed.namespaces[0].entries[0].source_hash, unreal_str_crc32("Start Game"))
+        self.assertEqual(reparsed.namespaces[0].entries[0].text, "ابدأ اللعبة")
+
+    def test_exe_loctext_extractor_ue5_branch_pair_and_ue4_order(self):
+        from engines.unreal.exe_loctext_extractor import (
+            build_mock_unreal_loctext_pe64,
+            extract_unreal_exe_loctext,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ue5_exe = os.path.join(tmp, "MockGame-Win64-Shipping.exe")
+            entries = [
+                ("Engine", "IgnoredEngineKey", "Engine Internal Text"),
+                ("Core", "IgnoredCoreKey", "Core Internal Text"),
+                ("MockGame", "MainTitle", "MOCK GAME"),
+                ("MockGame", "QuitBtn", "Quit Game"),
+            ]
+            with open(ue5_exe, "wb") as f:
+                f.write(
+                    build_mock_unreal_loctext_pe64(
+                        entries,
+                        project_name="MockGame",
+                        ue_mode="ue5",
+                        include_branch_pair=True,
+                        include_far_jmp_tail=True,
+                    )
+                )
+
+            res5 = extract_unreal_exe_loctext(ue5_exe, project_name="MockGame")
+            self.assertEqual(res5.loctext_fn_rva, 0x1000)
+            self.assertEqual(res5.arg_order, "ue5_ns_key_src")
+            self.assertEqual(res5.selected_namespaces, ["MockGame"])
+            kv5 = {e.key: e.source for e in res5.entries}
+            self.assertEqual(kv5.get("BranchEmpty"), "Empty slot")
+            self.assertEqual(kv5.get("BranchHint"), "Select an item")
+            self.assertEqual(kv5.get("ObjDoor"), "Read the security log.")
+            self.assertEqual(kv5.get("BatFull"), "The flashlight is already charged.")
+            self.assertEqual(kv5.get("MainTitle"), "MOCK GAME")
+            self.assertEqual(kv5.get("QuitBtn"), "Quit Game")
+            self.assertNotIn("IgnoredEngineKey", kv5)
+            self.assertNotIn("IgnoredCoreKey", kv5)
+
+            ue4_exe = os.path.join(tmp, "LegacyGame-Win64-Shipping.exe")
+            ue4_entries = [
+                ("Slate", "IgnoredSlate", "Slate text"),
+                ("LegacyGame", "ContinueBtn", "Continue"),
+            ]
+            with open(ue4_exe, "wb") as f:
+                f.write(
+                    build_mock_unreal_loctext_pe64(
+                        ue4_entries, project_name="LegacyGame", ue_mode="ue4", include_branch_pair=False
+                    )
+                )
+
+            res4 = extract_unreal_exe_loctext(ue4_exe, project_name="LegacyGame")
+            self.assertEqual(res4.arg_order, "ue4_src_ns_key")
+            self.assertEqual(res4.selected_namespaces, ["LegacyGame"])
+            self.assertEqual([(e.key, e.source) for e in res4.entries], [("ContinueBtn", "Continue")])
+
+    def test_ue58_iostore_oodle_engine_warning_suppression_exe_loctext_chained_pdata_and_rollback(self):
+        from engines.unreal.pak_parser import build_utoc_blob, extract_pak_entry_by_path
+        from formats.locres_handler import (
+            VERSION_COMPACT,
+            parse_locmeta_bytes,
+            parse_locres_bytes,
+            unreal_str_crc32,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "Ue58Game")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            bin_dir = os.path.join(game_dir, "Ue58Game", "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "Ue58Game", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            with open(os.path.join(game_dir, "Ue58Game.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"FileVersion": 3, "EngineAssociation": "5.8"}, f)
+
+            utoc_path = os.path.join(paks_dir, "Ue58Game-Windows.utoc")
+            ucas_path = os.path.join(paks_dir, "Ue58Game-Windows.ucas")
+            with open(utoc_path, "wb") as f:
+                f.write(build_utoc_blob(toc_entry_count=4, compression_methods=["Oodle"]))
+            with open(ucas_path, "wb") as f:
+                f.write(b"\x00" * 64)
+
+            pak_path = os.path.join(paks_dir, "Ue58Game-Windows.pak")
+            with open(pak_path, "wb") as f:
+                f.write(
+                    self._build_pak_v11_oodle_entry(
+                        "Engine/Content/Localization/Engine/en/Engine.locres",
+                        b"\x8c\x02fake_oodle_stream",
+                    )
+                )
+
+            exe_path = os.path.join(bin_dir, "Ue58Game-Win64-Shipping.exe")
+            loctext_entries = [
+                ("Engine", "IgnoredEngine", "Engine Text"),
+                ("Ue58Game", "StartBtn", "Start Game"),
+                ("Ue58Game", "PromptDoor", "Try door"),
+            ]
+            pe_meta = self._build_ue58_combined_pe64(exe_path, "Ue58Game", loctext_entries)
+
+            translations = {
+                "Start Game": "ابدأ اللعبة",
+                "Try door": "جرّب الباب",
+            }
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return "\n".join(translations.get(ln, ln) for ln in batch_text.split("\n"))
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                    use_glossary=False,
+                )
+                scan_rep = pipe.scan(game_dir)
+                self.assertTrue(scan_rep.success, scan_rep.warnings)
+                self.assertIsNotNone(scan_rep.selected_file)
+                self.assertEqual(scan_rep.selected_file.format_name, "unreal_exe_loctext")
+                self.assertEqual(scan_rep.selected_file.score, 82)
+                self.assertFalse(any("Engine.locres" in w for w in scan_rep.warnings))
+                self.assertFalse(
+                    any("تنبيه IoStore" in msg for msg in (scan_rep.warnings + scan_rep.dll_hints))
+                )
+                self.assertTrue(any("ملاحظة Oodle:" in h for h in scan_rep.dll_hints))
+
+                rep = pipe.translate(game_dir)
+                self.assertTrue(rep.success, rep.errors)
+                self.assertIn("dwmapi.dll", rep.injection.message)
+
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                self.assertTrue(os.path.isfile(mod_pak))
+                ext_en = extract_pak_entry_by_path(mod_pak, "Ue58Game/Content/Localization/Game/en/Game.locres")
+                ext_ar = extract_pak_entry_by_path(mod_pak, "Ue58Game/Content/Localization/Game/ar/Game.locres")
+                ext_meta = extract_pak_entry_by_path(mod_pak, "Ue58Game/Content/Localization/Game/Game.locmeta")
+                self.assertIsNotNone(ext_en)
+                self.assertIsNotNone(ext_ar)
+                self.assertIsNotNone(ext_meta)
+
+                parsed_loc = parse_locres_bytes(ext_en[2])
+                self.assertEqual(parsed_loc.version, VERSION_COMPACT)
+                entries_by_k = {e.key: e for e in parsed_loc.namespaces[0].entries}
+                self.assertEqual(entries_by_k["StartBtn"].text, "\u200e\u202bابدأ اللعبة\u202c")
+                self.assertEqual(entries_by_k["StartBtn"].source_hash, unreal_str_crc32("Start Game"))
+                self.assertEqual(entries_by_k["PromptDoor"].text, "\u200e\u202bجرّب الباب\u202c")
+                self.assertEqual(entries_by_k["PromptDoor"].source_hash, unreal_str_crc32("Try door"))
+
+                lm = parse_locmeta_bytes(ext_meta[2])
+                self.assertEqual(lm.native_culture, "en")
+                self.assertIn("ar", lm.compiled_cultures)
+
+                proxy_dll = os.path.join(bin_dir, "dwmapi.dll")
+                proxy_ini = os.path.join(bin_dir, "arabic_ue_font.ini")
+                self.assertTrue(os.path.isfile(proxy_dll))
+                self.assertTrue(os.path.isfile(proxy_ini))
+                with open(proxy_ini, "r", encoding="utf-8") as f:
+                    ini_txt = f.read()
+                self.assertIn(f"HookTargetRva=0x{pe_meta['target_rva']:X}", ini_txt)
+
+                loose_loc = os.path.join(game_dir, "Ue58Game", "Content", "Localization", "ArabicOverride", "en", "ArabicOverride.locres")
+                saved_ini = os.path.join(tmp_local, "Ue58Game", "Saved", "Config", "Windows", "Game.ini")
+                self.assertTrue(os.path.isfile(loose_loc))
+                self.assertTrue(os.path.isfile(saved_ini))
+
+                _, rb_warns = AutoTranslatorPipeline.rollback(game_dir)
+                self.assertEqual(rb_warns, [])
+                for removed in (mod_pak, proxy_dll, proxy_ini, loose_loc, saved_ini):
+                    self.assertFalse(os.path.exists(removed), f"Rollback did not clean {removed}")
+                self.assertTrue(os.path.isfile(exe_path))
+                self.assertTrue(os.path.isfile(pak_path))
+
+
+class UnrealUassetFTextAndDirectUfontTests(unittest.TestCase):
+    """اختبارات استخراج FText من الأصول المطبوخة وتجاوز .ufont المباشر وحماية خطوط الرموز."""
+
+    @staticmethod
+    def _build_minimal_uasset_header(pkg_path: str, obj_name: str, class_name: str) -> bytes:
+        from engines.unreal.font_patcher import ue_fname_hashes
+        from engines.unreal.pak_parser import UASSET_MAGIC, UASSET_MAGIC_BYTES
+        from formats.locres_handler import write_fstring
+
+        names = [
+            pkg_path,
+            "/Script/CoreUObject",
+            "/Script/Engine",
+            "Class",
+            obj_name,
+            f"Default__{class_name}",
+            class_name,
+            "None",
+            "Package",
+        ]
+        name_map = b"".join(
+            write_fstring(s) + struct.pack("<HH", *ue_fname_hashes(s))
+            for s in names
+        )
+        imp0 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 1, 0)
+        imp1 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 2, 0)
+        imp2 = struct.pack("<iiiiiii", 1, 0, 3, 0, -2, 6, 0)
+        imports_bytes = imp0 + imp1 + imp2
+
+        name_offset = 193
+        imp_offset = name_offset + len(name_map)
+        exp_offset = imp_offset + len(imports_bytes)
+        depends_offset = exp_offset + 104
+        asset_reg_offset = depends_offset + 4
+        preload_offset = asset_reg_offset + 4
+        total_header_size = preload_offset + 8
+
+        export_buf = bytearray(104)
+        struct.pack_into("<iiiiiiIqq", export_buf, 0, -3, 0, 0, 0, 4, 0, 0, 64, total_header_size)
+
+        pre_sum = (
+            struct.pack("<Iiiiiii", UASSET_MAGIC, -7, 0, 0, 0, 0, total_header_size)
+            + write_fstring("None")
+            + struct.pack("<Iii", 0x80000000, len(names), name_offset)
+        )
+        summary = bytearray(193)
+        summary[: len(pre_sum)] = pre_sum
+        struct.pack_into("<iiiiiii", summary, 49, 0, 0, 1, exp_offset, 3, imp_offset, depends_offset)
+        struct.pack_into("<ii", summary, 109, 1, 1)
+        struct.pack_into("<iii", summary, 165, asset_reg_offset, 0, 0)
+        struct.pack_into("<q", summary, 169, total_header_size + 64)
+        struct.pack_into("<ii", summary, 185, 2, preload_offset)
+
+        return (
+            bytes(summary)
+            + name_map
+            + imports_bytes
+            + bytes(export_buf)
+            + struct.pack("<iii", 0, 0, 0)
+            + UASSET_MAGIC_BYTES
+        )
+
+    @staticmethod
+    def _pack_ftext_record(namespace: str, key: str, source: str, flags: int = 8) -> bytes:
+        from formats.locres_handler import write_fstring
+
+        return (
+            struct.pack("<IB", flags, 0)
+            + write_fstring(namespace)
+            + write_fstring(key)
+            + write_fstring(source)
+        )
+
+    def test_uasset_ftext_extraction_dual_namespace_direct_ufont_and_rollback(self):
+        from engines.unreal.font_patcher import (
+            check_ttf_glyph_coverage,
+            ue_fname_hashes,
+        )
+        from engines.unreal.pak_parser import (
+            UASSET_MAGIC,
+            UASSET_MAGIC_BYTES,
+            build_unreal_pak_blob,
+            extract_pak_entry_by_path,
+        )
+        from formats.locres_handler import (
+            VERSION_COMPACT,
+            build_locres_bytes,
+            parse_locres_bytes,
+            unreal_str_crc32,
+            write_fstring,
+        )
+        from formats.unreal_pak_handler import get_unreal_staging_dir
+
+        def _build_sfnt(ranges):
+            segments = sorted(ranges) + [(0xFFFF, 0xFFFF)]
+            seg_count = len(segments)
+            end_counts = b"".join(struct.pack(">H", e) for _, e in segments)
+            start_counts = b"".join(struct.pack(">H", s) for s, _ in segments)
+            deltas = b"".join(
+                struct.pack(">H", (1 - s) & 0xFFFF if s != 0xFFFF else 1)
+                for s, _ in segments
+            )
+            range_offs = b"\x00\x00" * seg_count
+            sub_body = end_counts + b"\x00\x00" + start_counts + deltas + range_offs
+            sub_len = 14 + len(sub_body)
+            sub_hdr = struct.pack(">HHHHHHH", 4, sub_len, 0, seg_count * 2, 2, 0, 0)
+            cmap_tbl = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + sub_hdr + sub_body
+            sfnt_hdr = (
+                b"\x00\x01\x00\x00"
+                + struct.pack(">HHHH", 1, 16, 0, 0)
+                + b"cmap"
+                + struct.pack(">III", 0, 28, len(cmap_tbl))
+            )
+            return sfnt_hdr + cmap_tbl
+
+        def _build_ufontface(pkg_path, obj_name, ufont_src):
+            names = [
+                pkg_path,
+                "/Script/CoreUObject",
+                "/Script/Engine",
+                "Class",
+                obj_name,
+                "Default__FontFace",
+                "FontFace",
+                "None",
+                "Package",
+                "SourceFilename",
+                "StrProperty",
+            ]
+            name_map = b"".join(
+                write_fstring(s) + struct.pack("<HH", *ue_fname_hashes(s))
+                for s in names
+            )
+            src_fstr = write_fstring(ufont_src)
+            uexp = (
+                struct.pack("<ii", 9, 0)
+                + struct.pack("<ii", 10, 0)
+                + struct.pack("<ii", len(src_fstr), 0)
+                + b"\x00"
+                + src_fstr
+                + struct.pack("<ii", 7, 0)
+                + (b"\x00" * 8)
+                + UASSET_MAGIC_BYTES
+            )
+            imp0 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 1, 0)
+            imp1 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 2, 0)
+            imp2 = struct.pack("<iiiiiii", 1, 0, 3, 0, -2, 6, 0)
+            imports_bytes = imp0 + imp1 + imp2
+
+            name_offset = 193
+            imp_offset = name_offset + len(name_map)
+            exp_offset = imp_offset + len(imports_bytes)
+            depends_offset = exp_offset + 104
+            asset_reg_offset = depends_offset + 4
+            preload_offset = asset_reg_offset + 4
+            total_header_size = preload_offset + 8
+
+            export_buf = bytearray(104)
+            struct.pack_into("<iiiiiiIqq", export_buf, 0, -3, 0, 0, 0, 4, 0, 0, len(uexp) - 4, total_header_size)
+            pre_sum = (
+                struct.pack("<Iiiiiii", UASSET_MAGIC, -7, 0, 0, 0, 0, total_header_size)
+                + write_fstring("None")
+                + struct.pack("<Iii", 0x80000000, len(names), name_offset)
+            )
+            summary = bytearray(193)
+            summary[: len(pre_sum)] = pre_sum
+            struct.pack_into("<iiiiiii", summary, 49, 0, 0, 1, exp_offset, 3, imp_offset, depends_offset)
+            struct.pack_into("<ii", summary, 109, 1, 1)
+            struct.pack_into("<iii", summary, 165, asset_reg_offset, 0, 0)
+            struct.pack_into("<q", summary, 169, total_header_size + len(uexp) - 4)
+            struct.pack_into("<ii", summary, 185, 2, preload_offset)
+
+            return (
+                bytes(summary)
+                + name_map
+                + imports_bytes
+                + bytes(export_buf)
+                + struct.pack("<iii", 0, 0, 0)
+                + b"\x00" * 4
+            ), uexp
+
+        latin_ufont = _build_sfnt([(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A)])
+        symbol_ufont = _build_sfnt([(0xE000, 0xE010)])
+        self.assertEqual(check_ttf_glyph_coverage(symbol_ufont), (False, False))
+
+        custom_ua, custom_ue = _build_ufontface(
+            "/Game/UI/CustomFontFace",
+            "CustomFontFace",
+            "../../../TestGame/Content/UI/CustomFontFace.ufont",
+        )
+        sym_ua, sym_ue = _build_ufontface(
+            "/Game/UI/SymbolIcons",
+            "SymbolIcons",
+            "../../../TestGame/Content/UI/SymbolIcons.ufont",
+        )
+
+        menu_uasset = self._build_minimal_uasset_header("/Game/UI/MainMenu", "MainMenu", "WidgetBlueprintGeneratedClass")
+        menu_uexp = (
+            b"\x00\x01\x02\x03"
+            + self._pack_ftext_record("[AA7B6485495D7AF19DC981A178FAAA32]", "9A43AA5D48FBB05710B711B4419B9870", "Start game", flags=8)
+            + b"\x00\x00"
+            + self._pack_ftext_record("", "C5F26B5B431B178F14EC4192A6EB9CC8", "She wouldn\u2019t stop", flags=8)
+            + b"\x00\x00"
+            + self._pack_ftext_record("", "DEAD0000431B178F14EC4192A6EB9CC8", "CultureInvariantText", flags=0x0A)
+            + UASSET_MAGIC_BYTES
+        )
+
+        enum_uasset = self._build_minimal_uasset_header("/Game/UI/MenuEnum", "MenuEnum", "UserDefinedEnum")
+        enum_uexp = (
+            b"\x00\x00"
+            + self._pack_ftext_record("[B53EE27D4E6E5E6554B129978FDC03AB]", "8DD706BF417F59C96176FCA5A811F993", "PauseMenu", flags=0)
+            + UASSET_MAGIC_BYTES
+        )
+
+        engine_locres = build_locres_bytes([("Engine", "InternalKey", "Internal Engine Text")])
+        editor_ini = b"[GatherTextStep0]\nSearchDirectoryPaths=Content\n"
+        default_engine_ini = b"[URL]\nGameName=TestGame\n"
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "TestGameRoot")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            bin_dir = os.path.join(game_dir, "TestGame", "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "TestGame", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            exe_path = os.path.join(bin_dir, "TestGame-Win64-Shipping.exe")
+            UnrealEncryptedPakAndUniversalSelectionTests._build_synthetic_pe64_with_freetype(exe_path)
+
+            pak_path = os.path.join(paks_dir, "TestGame-WindowsNoEditor.pak")
+            pak_blob = build_unreal_pak_blob(
+                {
+                    "Engine/Content/Localization/Engine/en/Engine.locres": engine_locres,
+                    "Engine/Config/Localization/Editor.ini": editor_ini,
+                    "TestGame/Config/DefaultEngine.ini": default_engine_ini,
+                    "TestGame/Content/UI/MainMenu.uasset": menu_uasset,
+                    "TestGame/Content/UI/MainMenu.uexp": menu_uexp,
+                    "TestGame/Content/UI/MenuEnum.uasset": enum_uasset,
+                    "TestGame/Content/UI/MenuEnum.uexp": enum_uexp,
+                    "TestGame/Content/UI/CustomFontFace.uasset": custom_ua,
+                    "TestGame/Content/UI/CustomFontFace.uexp": custom_ue,
+                    "TestGame/Content/UI/CustomFontFace.ufont": latin_ufont,
+                    "TestGame/Content/UI/SymbolIcons.uasset": sym_ua,
+                    "TestGame/Content/UI/SymbolIcons.uexp": sym_ue,
+                    "TestGame/Content/UI/SymbolIcons.ufont": symbol_ufont,
+                    "TestGame/Content/UI/EmbeddedBold_0_Default.ufont": latin_ufont,
+                },
+                mount_point="../../../",
+                version=4,
+            )
+            with open(pak_path, "wb") as f:
+                f.write(pak_blob)
+
+            translations = {
+                "Start game": "بدء اللعبة",
+                "She wouldn\u2019t stop": "لم تتوقف",
+            }
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return "\n".join(translations.get(ln, ln) for ln in batch_text.split("\n"))
+
+            # زرع ملف قديم في unreal_staging للتحقق من تنظيفه تلقائياً
+            stale_file = os.path.join(get_unreal_staging_dir(game_dir), "files", "Engine", "stale.txt")
+            os.makedirs(os.path.dirname(stale_file), exist_ok=True)
+            with open(stale_file, "w", encoding="utf-8") as f:
+                f.write("stale")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                    use_glossary=False,
+                )
+                scan_rep = pipe.scan(game_dir)
+                self.assertTrue(scan_rep.success, scan_rep.warnings)
+                self.assertEqual(len(scan_rep.selected_files), 1)
+                self.assertEqual(scan_rep.selected_file.format_name, "unreal_uasset_ftext")
+                self.assertEqual(scan_rep.selected_file.score, 84)
+                self.assertEqual(scan_rep.selected_file.translatable_entries, 2)
+
+                rep = pipe.translate(game_dir)
+                self.assertTrue(rep.success, rep.errors)
+                self.assertIn("version.dll", rep.injection.message)
+
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                self.assertTrue(os.path.isfile(mod_pak))
+                self.assertIsNone(extract_pak_entry_by_path(mod_pak, "Engine/stale.txt"))
+
+                ext_en = extract_pak_entry_by_path(mod_pak, "TestGame/Content/Localization/Game/en/Game.locres")
+                self.assertIsNotNone(ext_en)
+                parsed_loc = parse_locres_bytes(ext_en[2])
+                self.assertEqual(parsed_loc.version, VERSION_COMPACT)
+                ns_map = {
+                    (ns.name, e.key): e
+                    for ns in parsed_loc.namespaces
+                    for e in ns.entries
+                }
+                self.assertIn(("[AA7B6485495D7AF19DC981A178FAAA32]", "9A43AA5D48FBB05710B711B4419B9870"), ns_map)
+                self.assertIn(("", "9A43AA5D48FBB05710B711B4419B9870"), ns_map)
+                self.assertEqual(
+                    ns_map[("[AA7B6485495D7AF19DC981A178FAAA32]", "9A43AA5D48FBB05710B711B4419B9870")].text,
+                    "\u200e\u202bبدء اللعبة\u202c",
+                )
+                self.assertEqual(
+                    ns_map[("", "9A43AA5D48FBB05710B711B4419B9870")].text,
+                    "\u200e\u202bبدء اللعبة\u202c",
+                )
+                self.assertEqual(
+                    ns_map[("", "9A43AA5D48FBB05710B711B4419B9870")].source_hash,
+                    unreal_str_crc32("Start game"),
+                )
+                self.assertEqual(
+                    ns_map[("", "C5F26B5B431B178F14EC4192A6EB9CC8")].text,
+                    "\u200e\u202bلم تتوقف\u202c",
+                )
+                self.assertNotIn(("[B53EE27D4E6E5E6554B129978FDC03AB]", "8DD706BF417F59C96176FCA5A811F993"), ns_map)
+                self.assertNotIn(("", "DEAD0000431B178F14EC4192A6EB9CC8"), ns_map)
+
+                # التحقق من تجاوز .ufont اللاتيني المباشر وحماية خط الرموز
+                ov_custom = extract_pak_entry_by_path(mod_pak, "TestGame/Content/UI/CustomFontFace.ufont")
+                ov_bold = extract_pak_entry_by_path(mod_pak, "TestGame/Content/UI/EmbeddedBold_0_Default.ufont")
+                ov_sym = extract_pak_entry_by_path(mod_pak, "TestGame/Content/UI/SymbolIcons.ufont")
+                self.assertIsNotNone(ov_custom)
+                self.assertIsNotNone(ov_bold)
+                self.assertIsNone(ov_sym)
+                self.assertEqual(check_ttf_glyph_coverage(ov_custom[2]), (True, True))
+                self.assertEqual(check_ttf_glyph_coverage(ov_bold[2]), (True, True))
+
+                user_engine_ini = os.path.join(tmp_local, "TestGame", "Saved", "Config", "WindowsNoEditor", "Engine.ini")
+                with open(user_engine_ini, "r", encoding="utf-8") as f:
+                    eng_ini_txt = f.read()
+                self.assertIn("CustomFontFace", eng_ini_txt)
+                self.assertNotIn("SymbolIcons", eng_ini_txt)
+
+                disk_default_engine = os.path.join(game_dir, "TestGame", "Config", "DefaultEngine.ini")
+                with open(disk_default_engine, "r", encoding="utf-8") as f:
+                    de_txt = f.read()
+                self.assertIn("GameName=TestGame", de_txt)
+                self.assertIn("+LocalizationPaths=%GAMEDIR%Content/Localization/Game", de_txt)
+
+                # إعادة الفحص يجب أن تتجاهل ArabicOverride*.locres وتبقى نظيفة
+                rescan = pipe.scan(game_dir)
+                self.assertTrue(rescan.success)
+                self.assertEqual(rescan.selected_file.format_name, "unreal_uasset_ftext")
+                self.assertFalse(any("arabicoverride" in c.relative_path.lower() for c in rescan.candidates))
+
+                # التحقق من Rollback الكامل
+                _, rb_warns = AutoTranslatorPipeline.rollback(game_dir)
+                self.assertEqual(rb_warns, [])
+                self.assertFalse(os.path.exists(mod_pak))
+                self.assertFalse(os.path.exists(disk_default_engine))
+                self.assertFalse(os.path.exists(os.path.join(bin_dir, "version.dll")))
+                self.assertTrue(os.path.isfile(pak_path))
+                self.assertTrue(os.path.isfile(exe_path))
+
+    def test_unreal_poor_arabic_font_detection_and_bidi_stabilization(self):
+        from arabic.shaper import stabilize_unreal_bidi_text
+        from engines.unreal.font_patcher import check_ttf_glyph_coverage, is_poor_arabic_font
+
+        def _build_sfnt_with_metrics(ranges, adv_by_cp=None, include_hmtx=True):
+            segments = sorted(ranges) + [(0xFFFF, 0xFFFF)]
+            seg_count = len(segments)
+            end_counts = b"".join(struct.pack(">H", e) for _, e in segments)
+            start_counts = b"".join(struct.pack(">H", s) for s, _ in segments)
+            # Assign sequential glyph IDs starting at 1 across ranges
+            deltas = []
+            gid_map = {}
+            next_gid = 1
+            for s, e in segments:
+                if s == 0xFFFF and e == 0xFFFF:
+                    deltas.append(struct.pack(">H", 1))
+                else:
+                    deltas.append(struct.pack(">H", (next_gid - s) & 0xFFFF))
+                    for cp in range(s, e + 1):
+                        gid_map[cp] = next_gid
+                        next_gid += 1
+            range_offs = b"\x00\x00" * seg_count
+            sub_body = end_counts + b"\x00\x00" + start_counts + b"".join(deltas) + range_offs
+            sub_len = 14 + len(sub_body)
+            sub_hdr = struct.pack(">HHHHHHH", 4, sub_len, 0, seg_count * 2, 2, 0, 0)
+            cmap_tbl = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + sub_hdr + sub_body
+
+            tables = [(b"cmap", cmap_tbl)]
+            if include_hmtx:
+                num_hmetrics = max(next_gid, 2)
+                hhea_tbl = bytearray(36)
+                struct.pack_into(">H", hhea_tbl, 34, num_hmetrics)
+                widths = [500] * num_hmetrics
+                if adv_by_cp:
+                    for cp, adv in adv_by_cp.items():
+                        gid = gid_map.get(cp, 0)
+                        if 0 < gid < num_hmetrics:
+                            widths[gid] = adv
+                hmtx_tbl = b"".join(struct.pack(">Hh", w, 0) for w in widths)
+                tables.extend([(b"hhea", bytes(hhea_tbl)), (b"hmtx", hmtx_tbl)])
+
+            tables.sort(key=lambda t: t[0])
+            num_tables = len(tables)
+            cur_off = 12 + num_tables * 16
+            records = bytearray()
+            body = bytearray()
+            for tag, tbytes in tables:
+                records += tag + struct.pack(">III", 0, cur_off, len(tbytes))
+                body += tbytes
+                cur_off += len(tbytes)
+            sfnt_hdr = b"\x00\x01\x00\x00" + struct.pack(">HHHH", num_tables, 16, 0, 0)
+            return sfnt_hdr + bytes(records) + bytes(body)
+
+        # 1. خط عربي أحادي العرض (ا = 110, س = 110) مع التشكيل -> رديء (True)
+        mono_ar = _build_sfnt_with_metrics(
+            [(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A), (0x0620, 0x0652)],
+            adv_by_cp={0x0627: 110, 0x0633: 110},
+        )
+        self.assertEqual(check_ttf_glyph_coverage(mono_ar), (True, True))
+        self.assertTrue(is_poor_arabic_font(mono_ar))
+
+        # 2. خط عربي متناسب لكن ينقصه التنوين والشدة (0x064B..0x0651) -> رديء (True)
+        no_diacritics_ar = _build_sfnt_with_metrics(
+            [(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A), (0x0620, 0x064A)],
+            adv_by_cp={0x0627: 224, 0x0633: 1133},
+        )
+        self.assertEqual(check_ttf_glyph_coverage(no_diacritics_ar), (True, True))
+        self.assertTrue(is_poor_arabic_font(no_diacritics_ar))
+
+        # 3. خط تركيبي بلا جدول hmtx (للاختبارات المصغّرة) -> False للحفاظ على التوافق
+        cmap_only_ar = _build_sfnt_with_metrics(
+            [(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A), (0x0620, 0x064A)],
+            include_hmtx=False,
+        )
+        self.assertFalse(is_poor_arabic_font(cmap_only_ar))
+
+        # 4. خط IBMPlexSansArabic-Regular.ttf المرفق -> سليم (False)
+        ibm_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "assets",
+            "fonts",
+            "IBMPlexSansArabic-Regular.ttf",
+        )
+        with open(ibm_path, "rb") as f:
+            ibm_bytes = f.read()
+        self.assertEqual(check_ttf_glyph_coverage(ibm_bytes), (True, True))
+        self.assertFalse(is_poor_arabic_font(ibm_bytes))
+
+        # 5. اختبار stabilize_unreal_bidi_text
+        self.assertEqual(stabilize_unreal_bidi_text("مرحباً!"), "\u200e\u202bمرحباً!\u202c")
+        self.assertEqual(
+            stabilize_unreal_bidi_text("السطر الأول\r\nEnglish Only\r\n<Bold>مرحباً</> {PlayerName}!"),
+            "\u200e\u202bالسطر الأول\u202c\r\nEnglish Only\r\n\u200e\u202b<Bold>مرحباً</> {PlayerName}!\u202c",
+        )
+        self.assertEqual(stabilize_unreal_bidi_text("/Game/UI/MainMenu"), "/Game/UI/MainMenu")
+        once = stabilize_unreal_bidi_text("يوصى باستخدام العلامات")
+        self.assertEqual(stabilize_unreal_bidi_text(once), once)
+
+    def test_unreal_combined_uasset_ftext_and_exe_loctext_with_nested_cache_dir(self):
+        from engines.unreal.detector import resolve_unreal_game_root
+        from engines.unreal.font_patcher import UASSET_MAGIC_BYTES
+        from engines.unreal.pak_parser import build_unreal_pak_blob, extract_pak_entry_by_path
+        from formats.locres_handler import build_locres_bytes, parse_locres_bytes
+
+        menu_uasset = self._build_minimal_uasset_header(
+            "/Game/UI/Splash", "Splash", "WidgetBlueprintGeneratedClass"
+        )
+        menu_uexp = (
+            b"\x00\x01\x02\x03"
+            + self._pack_ftext_record(
+                "",
+                "F4AE67FF406D40CF6F92ADAC1F2A84CA",
+                "This game contains scenes of explicit violence.",
+                flags=0,
+            )
+            + b"\x00\x00"
+            + UASSET_MAGIC_BYTES
+        )
+        engine_locres = build_locres_bytes([("Engine", "InternalKey", "Internal Engine Text")])
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "BioRoot")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            proj_dir = os.path.join(game_dir, "BioGame")
+            bin_dir = os.path.join(proj_dir, "Binaries", "Win64")
+            paks_dir = os.path.join(proj_dir, "Content", "Paks")
+            os.makedirs(os.path.join(game_dir, "Engine", "Binaries"), exist_ok=True)
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+            # محاكاة مجلد .arabic_translator متداخل من تشغيل سابق على المجلد الفرعي
+            os.makedirs(os.path.join(proj_dir, ".arabic_translator"), exist_ok=True)
+
+            exe_path = os.path.join(bin_dir, "BioGame-Win64-Shipping.exe")
+            UnrealExeLocTextAndUe58FontProxyTests._build_ue58_combined_pe64(
+                exe_path,
+                "BioGame",
+                [
+                    ("BioGame", "NoSchemeFound", "No URI scheme found"),
+                    ("BioGame", "SchemeNotSupported", "The URI scheme is not supported"),
+                ],
+            )
+            pak_path = os.path.join(paks_dir, "BioGame-WindowsNoEditor.pak")
+            pak_blob = build_unreal_pak_blob(
+                {
+                    "Engine/Content/Localization/Engine/en/Engine.locres": engine_locres,
+                    "BioGame/Content/UI/Splash.uasset": menu_uasset,
+                    "BioGame/Content/UI/Splash.uexp": menu_uexp,
+                },
+                mount_point="../../../",
+                version=8,
+            )
+            with open(pak_path, "wb") as f:
+                f.write(pak_blob)
+
+            self.assertEqual(resolve_unreal_game_root(pak_path), os.path.abspath(game_dir))
+            self.assertEqual(resolve_unreal_game_root(exe_path), os.path.abspath(game_dir))
+
+            translations = {
+                "This game contains scenes of explicit violence.": "هذه اللعبة تحتوي على مشاهد عنف صريح.",
+                "No URI scheme found": "لم يتم العثور على مخطط URI",
+                "The URI scheme is not supported": "نظام URI غير مدعوم",
+            }
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return "\n".join(translations.get(ln, ln) for ln in batch_text.split("\n"))
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                    use_glossary=False,
+                )
+                scan_rep = pipe.scan(game_dir)
+                self.assertTrue(scan_rep.success, scan_rep.warnings)
+                self.assertEqual(
+                    [sf.format_name for sf in scan_rep.selected_files],
+                    ["unreal_uasset_ftext", "unreal_exe_loctext"],
+                )
+
+                rep = pipe.translate(game_dir)
+                self.assertTrue(rep.success, rep.errors)
+
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                self.assertTrue(os.path.isfile(mod_pak))
+                ext_en = extract_pak_entry_by_path(
+                    mod_pak, "BioGame/Content/Localization/Game/en/Game.locres"
+                )
+                self.assertIsNotNone(ext_en)
+                parsed_loc = parse_locres_bytes(ext_en[2])
+                ns_map = {
+                    (ns.name, e.key): e.text
+                    for ns in parsed_loc.namespaces
+                    for e in ns.entries
+                }
+                self.assertIn(("", "F4AE67FF406D40CF6F92ADAC1F2A84CA"), ns_map)
+                self.assertIn(("BioGame", "NoSchemeFound"), ns_map)
+                self.assertEqual(
+                    ns_map[("", "F4AE67FF406D40CF6F92ADAC1F2A84CA")],
+                    "\u200e\u202bهذه اللعبة تحتوي على مشاهد عنف صريح.\u202c",
+                )
+
+                ov_path = os.path.join(
+                    proj_dir, "Content", "Localization", "ArabicOverride", "en", "ArabicOverride.locres"
+                )
+                with open(ov_path, "rb") as f:
+                    ov_loc = parse_locres_bytes(f.read())
+                ov_map = {
+                    (ns.name, e.key): e.text
+                    for ns in ov_loc.namespaces
+                    for e in ns.entries
+                }
+                self.assertIn(("", "F4AE67FF406D40CF6F92ADAC1F2A84CA"), ov_map)
+                self.assertIn(("BioGame", "NoSchemeFound"), ov_map)
+
+    def test_uasset_kismet_ex_textconst_extraction_ascii_and_unicode(self):
+        from engines.unreal.uasset_ftext_extractor import extract_ftexts_from_uasset_blob
+
+        def _pack_kismet_textconst(src: str, key: str, ns: str, unicode_src: bool = False) -> bytes:
+            if unicode_src:
+                src_expr = b"\x34" + src.encode("utf-16-le") + b"\x00\x00"
+            else:
+                src_expr = b"\x1f" + src.encode("utf-8") + b"\x00"
+            key_expr = b"\x1f" + key.encode("ascii") + b"\x00"
+            ns_expr = b"\x1f" + ns.encode("ascii") + b"\x00"
+            return b"\x29\x01" + src_expr + key_expr + ns_expr
+
+        blob = (
+            b"\x00\x01\x02"
+            + _pack_kismet_textconst(
+                "Will you take the\r\n<ItemHighlight>{ItemName}</>?",
+                "7E39D296411D9B0547E014BFB2E45055",
+                "",
+            )
+            + b"\x16"
+            + _pack_kismet_textconst(
+                "DANGER — \u201cLow Health\u201d",
+                "109607A84978440510AC3C973885EF3B",
+                "MyNamespace",
+                unicode_src=True,
+            )
+            + b"\x29\x01\x1fNotAGuidKey\x00\x1fBADKEY\x00\x1f\x00"
+        )
+        extracted = extract_ftexts_from_uasset_blob(blob, asset_path="UI/BCInventoryWidget.uexp")
+        self.assertEqual(len(extracted), 2)
+        self.assertEqual(extracted[0].namespace, "")
+        self.assertEqual(extracted[0].key, "7E39D296411D9B0547E014BFB2E45055")
+        self.assertEqual(extracted[0].source, "Will you take the\r\n<ItemHighlight>{ItemName}</>?")
+        self.assertEqual(extracted[1].namespace, "MyNamespace")
+        self.assertEqual(extracted[1].key, "109607A84978440510AC3C973885EF3B")
+        self.assertEqual(extracted[1].source, "DANGER — \u201cLow Health\u201d")
+
 
 class PerformanceAndSafetyHardeningTests(unittest.TestCase):
     """اختبارات التحسينات والأمان لمنع التعلّق وتسريع الفحص دون الإخلال بالدقة."""
@@ -11013,6 +13131,143 @@ class PerformanceAndSafetyHardeningTests(unittest.TestCase):
         self.assertLess(elapsed, 0.7)
         self.assertEqual(calls, 1)
 
+    def test_uasset_ftext_skips_pure_media_and_invalidates_cache_on_pak_change(self) -> None:
+        from engines.unreal.pak_parser import UASSET_MAGIC_BYTES, build_unreal_pak_blob
+        from engines.unreal.uasset_ftext_extractor import (
+            clear_uasset_ftext_cache,
+            extract_unreal_uasset_ftexts,
+        )
+
+        clear_uasset_ftext_cache()
+        tex_ua = UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+            "/Game/Textures/T_Wall", "T_Wall", "Texture2D"
+        )
+        tex_ue = (
+            b"\x00\x00"
+            + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "ShouldBeSkippedMedia"
+            )
+            + UASSET_MAGIC_BYTES
+        )
+        menu_ua = UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+            "/Game/UI/MainMenu", "MainMenu", "WidgetBlueprintGeneratedClass"
+        )
+        menu_ue = (
+            b"\x00\x00"
+            + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "UI", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", "Play Game"
+            )
+            + UASSET_MAGIC_BYTES
+        )
+        enum_ua = UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+            "/Game/UI/MenuEnum", "MenuEnum", "UserDefinedEnum"
+        )
+        enum_ue = (
+            b"\x00\x00"
+            + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "UI", "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC", "EnumOption"
+            )
+            + UASSET_MAGIC_BYTES
+        )
+        # أصل غير قياسي يفشل تحليله: يجب ألا يُتخطى أبداً
+        weird_ua = b"NOT_A_VALID_UASSET"
+        weird_ue = (
+            b"\x00\x00"
+            + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "UI", "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD", "Fallback Text"
+            )
+            + UASSET_MAGIC_BYTES
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paks_dir = os.path.join(tmp, "TestGame", "Content", "Paks")
+            os.makedirs(paks_dir, exist_ok=True)
+            pak_path = os.path.join(paks_dir, "TestGame-WindowsNoEditor.pak")
+            blob1 = build_unreal_pak_blob(
+                {
+                    "TestGame/Content/Textures/T_Wall.uasset": tex_ua,
+                    "TestGame/Content/Textures/T_Wall.uexp": tex_ue,
+                    "TestGame/Content/UI/MainMenu.uasset": menu_ua,
+                    "TestGame/Content/UI/MainMenu.uexp": menu_ue,
+                    "TestGame/Content/UI/MenuEnum.uasset": enum_ua,
+                    "TestGame/Content/UI/MenuEnum.uexp": enum_ue,
+                    "TestGame/Content/Data/Weird.uasset": weird_ua,
+                    "TestGame/Content/Data/Weird.uexp": weird_ue,
+                }
+            )
+            with open(pak_path, "wb") as f:
+                f.write(blob1)
+
+            res1 = extract_unreal_uasset_ftexts(tmp)
+            sources1 = {e.source for e in res1.entries}
+            self.assertEqual(sources1, {"Play Game", "Fallback Text"})
+            self.assertEqual(res1.skipped_enums, 1)
+            # تم تخطي Texture2D قبل قراءة .uexp، فتم فحص 3 أصول فقط لا 4
+            self.assertEqual(res1.scanned_assets, 3)
+
+            # التحقق من أن تعديل النتيجة لا يلوث الكاش، وأن الكاش يتجدد عند تعديل الحزمة
+            res1.entries.clear()
+            res2 = extract_unreal_uasset_ftexts(tmp)
+            self.assertEqual({e.source for e in res2.entries}, {"Play Game", "Fallback Text"})
+
+            extra_ue = (
+                b"\x00\x00"
+                + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                    "UI", "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE", "New Mission"
+                )
+                + UASSET_MAGIC_BYTES
+            )
+            blob2 = build_unreal_pak_blob(
+                {
+                    "TestGame/Content/UI/MainMenu.uasset": menu_ua,
+                    "TestGame/Content/UI/MainMenu.uexp": menu_ue,
+                    "TestGame/Content/UI/Extra.uasset": menu_ua,
+                    "TestGame/Content/UI/Extra.uexp": extra_ue,
+                }
+            )
+            with open(pak_path, "wb") as f:
+                f.write(blob2)
+
+            res3 = extract_unreal_uasset_ftexts(tmp)
+            self.assertEqual({e.source for e in res3.entries}, {"Play Game", "New Mission"})
+
+    def test_exe_loctext_mmap_regex_scan_and_cache_invalidation(self) -> None:
+        from engines.unreal.exe_loctext_extractor import (
+            build_mock_unreal_loctext_pe64,
+            clear_exe_loctext_cache,
+            extract_unreal_exe_loctext,
+        )
+
+        clear_exe_loctext_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            exe5 = os.path.join(tmp, "MockGame-Win64-Shipping.exe")
+            with open(exe5, "wb") as f:
+                f.write(
+                    build_mock_unreal_loctext_pe64(
+                        [("MockGame", "StartKey", "Start Adventure")],
+                        project_name="MockGame",
+                        ue_mode="ue5",
+                        include_branch_pair=True,
+                        include_far_jmp_tail=True,
+                    )
+                )
+            res5 = extract_unreal_exe_loctext(exe5, project_name="MockGame")
+            self.assertEqual(res5.arg_order, "ue5_ns_key_src")
+            self.assertIn("Start Adventure", {e.source for e in res5.entries})
+            self.assertIn("Read the security log.", {e.source for e in res5.entries})
+
+            # يجب إغلاق mmap نظيفاً بحيث نتمكن من استبدال الملف فوراً على Windows وتحديث الكاش
+            with open(exe5, "wb") as f:
+                f.write(
+                    build_mock_unreal_loctext_pe64(
+                        [("MockGame", "UpdatedKey", "Updated Mission")],
+                        project_name="MockGame",
+                        ue_mode="ue4",
+                    )
+                )
+            res4 = extract_unreal_exe_loctext(exe5, project_name="MockGame")
+            self.assertEqual(res4.arg_order, "ue4_src_ns_key")
+            self.assertEqual({e.source for e in res4.entries}, {"Updated Mission"})
 
     def test_gui_async_rollback_and_translate_worker_subprocess(self) -> None:
         import subprocess
@@ -11147,6 +13402,1889 @@ class PerformanceAndSafetyHardeningTests(unittest.TestCase):
         self.assertIn("Space", results["Hold the Space key to jump"][2])
         self.assertTrue(results["Confirm (Tab) or cancel"][0])
         self.assertIn("Tab", results["Confirm (Tab) or cancel"][2])
+
+    def test_uasset_ftext_preserves_soundwave_subtitles_and_skips_plain_soundwave(self) -> None:
+        from engines.unreal.pak_parser import UASSET_MAGIC_BYTES, build_unreal_pak_blob
+        from engines.unreal.uasset_ftext_extractor import (
+            clear_uasset_ftext_cache,
+            extract_unreal_uasset_ftexts,
+        )
+
+        clear_uasset_ftext_cache()
+        plain_sfx_ua = UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+            "/Game/Audio/SFX_Footstep", "SFX_Footstep", "SoundWave"
+        )
+        plain_sfx_ue = (
+            b"\x00\x00"
+            + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "", "11111111111111111111111111111111", "IgnoredRawAudioBlob"
+            )
+            + UASSET_MAGIC_BYTES
+        )
+
+        # ملف SoundWave يحوي إشارة Subtitles داخل الترويسة يجب فحصه واستخراج الحوار منه
+        dialog_sfx_ua = (
+            UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+                "/Game/Audio/VO_Intro", "VO_Intro", "SoundWave"
+            )
+            + b"\x00Subtitles\x00"
+        )
+        dialog_sfx_ue = (
+            b"\x00\x00"
+            + UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "Dialogue", "22222222222222222222222222222222", "Stay alert, squad!"
+            )
+            + UASSET_MAGIC_BYTES
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paks_dir = os.path.join(tmp, "AudioGame", "Content", "Paks")
+            os.makedirs(paks_dir, exist_ok=True)
+            pak_path = os.path.join(paks_dir, "AudioGame-WindowsNoEditor.pak")
+            blob = build_unreal_pak_blob(
+                {
+                    "AudioGame/Content/Audio/SFX_Footstep.uasset": plain_sfx_ua,
+                    "AudioGame/Content/Audio/SFX_Footstep.uexp": plain_sfx_ue,
+                    "AudioGame/Content/Audio/VO_Intro.uasset": dialog_sfx_ua,
+                    "AudioGame/Content/Audio/VO_Intro.uexp": dialog_sfx_ue,
+                }
+            )
+            with open(pak_path, "wb") as f:
+                f.write(blob)
+
+            res = extract_unreal_uasset_ftexts(tmp)
+            self.assertEqual({e.source for e in res.entries}, {"Stay alert, squad!"})
+            self.assertEqual(res.scanned_assets, 1)
+
+    def test_uasset_ftext_streams_large_pak_and_loose_umap_without_missing_boundary_entries(self) -> None:
+        import zlib
+        import engines.unreal.uasset_ftext_extractor as ft_mod
+        from engines.unreal.pak_parser import (
+            PAK_MAGIC,
+            PakEntry,
+            PakInfo,
+            UASSET_MAGIC_BYTES,
+            build_unreal_pak_blob,
+            iter_pak_entry_chunks,
+        )
+        from formats.locres_handler import write_fstring
+
+        ft_mod.clear_uasset_ftext_cache()
+        world_ua = UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+            "/Game/Maps/OpenWorld", "OpenWorld", "World"
+        )
+        rec_start = UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+            "World", "33333333333333333333333333333333", "Village Gate"
+        )
+        rec_mid = UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+            "World", "44444444444444444444444444444444", "Crosses Chunk Boundary"
+        )
+        rec_end = UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+            "World", "55555555555555555555555555555555", "Ancient Citadel"
+        )
+        # نضع السجل الأوسط ليعبر حدود 256 بايت تماماً للتحقق من تداخل الشرائح
+        pad_before_mid = b"\x00" * max(0, 235 - len(rec_start))
+        big_uexp = rec_start + pad_before_mid + rec_mid + (b"\x00" * 180) + rec_end + UASSET_MAGIC_BYTES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            paks_dir = os.path.join(tmp, "BigWorld", "Content", "Paks")
+            maps_dir = os.path.join(tmp, "BigWorld", "Content", "Maps")
+            os.makedirs(paks_dir, exist_ok=True)
+            os.makedirs(maps_dir, exist_ok=True)
+
+            pak_path = os.path.join(paks_dir, "BigWorld-WindowsNoEditor.pak")
+            with open(pak_path, "wb") as f:
+                f.write(
+                    build_unreal_pak_blob(
+                        {
+                            "BigWorld/Content/Maps/OpenWorld.umap": world_ua,
+                            "BigWorld/Content/Maps/OpenWorld.uexp": big_uexp,
+                        }
+                    )
+                )
+
+            # خريطة مفكوكة على القرص (.umap + .uexp)
+            loose_umap = os.path.join(maps_dir, "SideDungeon.umap")
+            loose_uexp = os.path.join(maps_dir, "SideDungeon.uexp")
+            loose_rec = UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "Dungeon", "66666666666666666666666666666666", "Secret Vault"
+            )
+            with open(loose_umap, "wb") as f:
+                f.write(world_ua)
+            with open(loose_uexp, "wb") as f:
+                f.write((b"\x00" * 300) + loose_rec + UASSET_MAGIC_BYTES)
+
+            with (
+                patch.object(ft_mod, "_STREAM_UASSET_THRESHOLD_BYTES", 200),
+                patch.object(ft_mod, "_STREAM_CHUNK_BYTES", 256),
+                patch.object(ft_mod, "_STREAM_OVERLAP_BYTES", 128),
+            ):
+                res = ft_mod.extract_unreal_uasset_ftexts(tmp)
+
+            self.assertEqual(
+                {e.source for e in res.entries},
+                {"Village Gate", "Crosses Chunk Boundary", "Ancient Citadel", "Secret Vault"},
+            )
+            self.assertEqual(res.scanned_assets, 2)
+            self.assertEqual(res.matched_assets, 2)
+
+            # التحقق أيضاً من البث المتعدد الكتل المضغوطة بـ Zlib داخل iter_pak_entry_chunks
+            b1 = b"A" * 180 + rec_mid[:20]
+            b2 = rec_mid[20:] + b"B" * 180
+            z1 = zlib.compress(b1)
+            z2 = zlib.compress(b2)
+            zpak_path = os.path.join(tmp, "zlib_blocks.pak")
+            # بناء مدخل .pak v8 بكتلتين Zlib (إزاحات نسبية لبداية المدخل)
+            hdr_size = 28 + 20 + 4 + (2 * 16) + 1 + 4
+            b1_start = hdr_size
+            b1_end = b1_start + len(z1)
+            b2_start = b1_end
+            b2_end = b2_start + len(z2)
+            local_hdr = (
+                struct.pack("<qqqI", 0, len(z1) + len(z2), len(b1) + len(b2), 1)
+                + (b"\x00" * 20)
+                + struct.pack("<I", 2)
+                + struct.pack("<qqqq", b1_start, b1_end, b2_start, b2_end)
+                + struct.pack("<BI", 0, 256)
+            )
+            with open(zpak_path, "wb") as f:
+                f.write(local_hdr + z1 + z2)
+            zp_info = PakInfo(
+                container_path=zpak_path,
+                version=8,
+                mount_point="../../../",
+                index_offset=0,
+                index_size=0,
+                compression_methods=["Zlib"],
+            )
+            zp_entry = PakEntry(
+                path="Maps/ZTest.uexp",
+                offset=0,
+                compressed_size=len(z1) + len(z2),
+                uncompressed_size=len(b1) + len(b2),
+                compression_method="Zlib",
+            )
+            chunks = list(iter_pak_entry_chunks(zp_info, zp_entry, chunk_bytes=200, overlap_bytes=64))
+            self.assertGreaterEqual(len(chunks), 2)
+            self.assertTrue(any(rec_mid in ch for ch in chunks))
+
+
+class UnrealFontMetricCalibrationTests(unittest.TestCase):
+    """اختبارات استخراج ومواءمة مقاسات الخطوط (unitsPerEm) في Unreal Engine."""
+
+    @staticmethod
+    def _build_sfnt_with_metrics(
+        ranges,
+        upm: int = 2048,
+        ascent: int = 1882,
+        descent: int = -400,
+        line_gap: int = 74,
+        advance_units: int = 792,
+        weight: int = 400,
+    ) -> bytes:
+        segments = sorted(ranges) + [(0xFFFF, 0xFFFF)]
+        seg_count = len(segments)
+        end_counts = b"".join(struct.pack(">H", e) for _, e in segments)
+        start_counts = b"".join(struct.pack(">H", s) for s, _ in segments)
+        deltas = b"".join(
+            struct.pack(">H", (1 - s) & 0xFFFF if s != 0xFFFF else 1)
+            for s, _ in segments
+        )
+        range_offs = b"\x00\x00" * seg_count
+        sub_body = end_counts + b"\x00\x00" + start_counts + deltas + range_offs
+        sub_len = 14 + len(sub_body)
+        sub_hdr = struct.pack(">HHHHHHH", 4, sub_len, 0, seg_count * 2, 2, 0, 0)
+        cmap_tbl = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + sub_hdr + sub_body
+
+        head_tbl = bytearray(54)
+        struct.pack_into(">II", head_tbl, 0, 0x00010000, 0x00010000)
+        struct.pack_into(">IIH", head_tbl, 8, 0, 0x5F0F3CF5, 0)
+        struct.pack_into(">H", head_tbl, 18, upm)
+
+        hhea_tbl = bytearray(36)
+        struct.pack_into(">Ihhh", hhea_tbl, 0, 0x00010000, ascent, descent, line_gap)
+        struct.pack_into(">H", hhea_tbl, 34, 2)
+
+        hmtx_tbl = struct.pack(">HhHh", advance_units, 0, advance_units, 0)
+
+        os2_tbl = bytearray(78)
+        struct.pack_into(">HhH", os2_tbl, 0, 4, advance_units, weight)
+        struct.pack_into(">hhhHH", os2_tbl, 68, ascent, descent, line_gap, max(0, ascent), max(0, -descent))
+
+        tables = [
+            (b"OS/2", bytes(os2_tbl)),
+            (b"cmap", cmap_tbl),
+            (b"head", bytes(head_tbl)),
+            (b"hhea", bytes(hhea_tbl)),
+            (b"hmtx", hmtx_tbl),
+        ]
+        num_tables = len(tables)
+        cur_off = 12 + num_tables * 16
+        dir_entries = []
+        blobs = []
+        for tag, blob in tables:
+            pad = (-len(blob)) % 4
+            padded = blob + (b"\x00" * pad)
+            dir_entries.append(struct.pack(">4sIII", tag, 0, cur_off, len(blob)))
+            blobs.append(padded)
+            cur_off += len(padded)
+        return b"\x00\x01\x00\x00" + struct.pack(">HHHH", num_tables, 64, 2, 16) + b"".join(dir_entries) + b"".join(blobs)
+
+    def test_extract_patch_and_calibrate_ibm_plex_font(self):
+        from engines.unreal.font_patcher import (
+            SfntFontMetrics,
+            _calc_sfnt_checksum,
+            calibrate_sfnt_font_to_metrics,
+            check_ttf_glyph_coverage,
+            extract_sfnt_font_metrics,
+            patch_sfnt_units_per_em,
+        )
+
+        ibm_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "assets",
+            "fonts",
+            "IBMPlexSansArabic-Regular.ttf",
+        )
+        with open(ibm_path, "rb") as f:
+            ibm_bytes = f.read()
+
+        ibm_metrics = extract_sfnt_font_metrics(ibm_bytes)
+        self.assertIsNotNone(ibm_metrics)
+        self.assertEqual(ibm_metrics.units_per_em, 1000)
+        self.assertAlmostEqual(ibm_metrics.line_height_em, 1.50, places=2)
+        self.assertAlmostEqual(ibm_metrics.mean_latin_advance_em, 0.471, places=2)
+        self.assertEqual(ibm_metrics.weight, 400)
+
+        # 1. التحقق من تعديل unitsPerEm وصحة المجاميع الاختبارية وFreeType
+        patched_1304 = patch_sfnt_units_per_em(ibm_bytes, 1304)
+        self.assertEqual(len(patched_1304), len(ibm_bytes))
+        self.assertEqual(check_ttf_glyph_coverage(patched_1304), (True, True))
+        patched_metrics = extract_sfnt_font_metrics(patched_1304)
+        self.assertEqual(patched_metrics.units_per_em, 1304)
+        self.assertAlmostEqual(patched_metrics.line_height_em, 1500 / 1304, places=3)
+
+        num_tables = struct.unpack_from(">H", patched_1304, 4)[0]
+        for i in range(num_tables):
+            rec_off = 12 + i * 16
+            if patched_1304[rec_off : rec_off + 4] == b"head":
+                stored_csum, h_off, h_len = struct.unpack_from(">III", patched_1304, rec_off + 4)
+                head_copy = bytearray(patched_1304[h_off : h_off + h_len])
+                struct.pack_into(">I", head_copy, 8, 0)
+                self.assertEqual(stored_csum, _calc_sfnt_checksum(bytes(head_copy)))
+                break
+        self.assertEqual((_calc_sfnt_checksum(patched_1304) + 0) & 0xFFFFFFFF, 0xB1B0AFBA)
+
+        try:
+            import io
+            from PIL import ImageFont
+
+            f_orig = ImageFont.truetype(io.BytesIO(ibm_bytes), 29)
+            f_cal = ImageFont.truetype(io.BytesIO(patched_1304), 29)
+            self.assertLess(sum(f_cal.getmetrics()), sum(f_orig.getmetrics()))
+            self.assertGreater(f_cal.getmask("مرحبا").size[0], 0)
+        except ImportError:
+            pass
+
+        # 2. التحقق من نسبة المواءمة، وسقف 1.45x، والمنطقة الميتة (< 1.03x)
+        compact_orig = SfntFontMetrics(
+            units_per_em=2048,
+            ascent=1882,
+            descent=-400,
+            line_gap=74,
+            line_height_em=2356 / 2048,
+            mean_latin_advance_em=0.387,
+            weight=400,
+        )
+        cal_compact = calibrate_sfnt_font_to_metrics(ibm_bytes, compact_orig)
+        self.assertEqual(extract_sfnt_font_metrics(cal_compact).units_per_em, 1304)
+
+        tiny_orig = SfntFontMetrics(
+            units_per_em=1000,
+            ascent=700,
+            descent=-100,
+            line_gap=0,
+            line_height_em=0.80,
+            mean_latin_advance_em=0.30,
+            weight=400,
+        )
+        cal_clamped = calibrate_sfnt_font_to_metrics(ibm_bytes, tiny_orig)
+        self.assertEqual(extract_sfnt_font_metrics(cal_clamped).units_per_em, 1450)
+
+        tall_orig = SfntFontMetrics(
+            units_per_em=1000,
+            ascent=1080,
+            descent=-400,
+            line_gap=0,
+            line_height_em=1.48,
+            mean_latin_advance_em=0.47,
+            weight=400,
+        )
+        self.assertEqual(calibrate_sfnt_font_to_metrics(ibm_bytes, tall_orig), ibm_bytes)
+
+    def test_unreal_injector_calibrates_ufont_assets_and_selects_weight(self):
+        from engines.unreal.font_patcher import (
+            extract_sfnt_font_metrics,
+            ue_fname_hashes,
+        )
+        from engines.unreal.pak_parser import (
+            UASSET_MAGIC,
+            UASSET_MAGIC_BYTES,
+            build_unreal_pak_blob,
+            extract_pak_entry_by_path,
+        )
+        from formats.locres_handler import build_locmeta_bytes, build_locres_bytes, write_fstring
+
+        def _build_ufontface(pkg_path, obj_name, ufont_src):
+            names = [
+                pkg_path,
+                "/Script/CoreUObject",
+                "/Script/Engine",
+                "Class",
+                obj_name,
+                "Default__FontFace",
+                "FontFace",
+                "None",
+                "Package",
+                "SourceFilename",
+                "StrProperty",
+            ]
+            name_map = b"".join(
+                write_fstring(s) + struct.pack("<HH", *ue_fname_hashes(s))
+                for s in names
+            )
+            src_fstr = write_fstring(ufont_src)
+            uexp = (
+                struct.pack("<ii", 9, 0)
+                + struct.pack("<ii", 10, 0)
+                + struct.pack("<ii", len(src_fstr), 0)
+                + b"\x00"
+                + src_fstr
+                + struct.pack("<ii", 7, 0)
+                + (b"\x00" * 8)
+                + UASSET_MAGIC_BYTES
+            )
+            imp0 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 1, 0)
+            imp1 = struct.pack("<iiiiiii", 1, 0, 8, 0, 0, 2, 0)
+            imp2 = struct.pack("<iiiiiii", 1, 0, 3, 0, -2, 6, 0)
+            imports_bytes = imp0 + imp1 + imp2
+
+            name_offset = 193
+            imp_offset = name_offset + len(name_map)
+            exp_offset = imp_offset + len(imports_bytes)
+            depends_offset = exp_offset + 104
+            asset_reg_offset = depends_offset + 4
+            preload_offset = asset_reg_offset + 4
+            total_header_size = preload_offset + 8
+
+            export_buf = bytearray(104)
+            struct.pack_into(
+                "<iiiiiiIqq",
+                export_buf,
+                0,
+                -3,
+                0,
+                0,
+                0,
+                4,
+                0,
+                0,
+                len(uexp) - 4,
+                total_header_size,
+            )
+            pre_sum = (
+                struct.pack("<Iiiiiii", UASSET_MAGIC, -7, 0, 0, 0, 0, total_header_size)
+                + write_fstring("None")
+                + struct.pack("<Iii", 0x80000000, len(names), name_offset)
+            )
+            summary = bytearray(193)
+            summary[: len(pre_sum)] = pre_sum
+            struct.pack_into("<iiiiiii", summary, 49, 0, 0, 1, exp_offset, 3, imp_offset, depends_offset)
+            struct.pack_into("<ii", summary, 109, 1, 1)
+            struct.pack_into("<iii", summary, 165, asset_reg_offset, 0, 0)
+            struct.pack_into("<q", summary, 169, total_header_size + len(uexp) - 4)
+            struct.pack_into("<ii", summary, 185, 2, preload_offset)
+
+            return (
+                bytes(summary)
+                + name_map
+                + imports_bytes
+                + bytes(export_buf)
+                + struct.pack("<iii", 0, 0, 0)
+                + b"\x00" * 4
+            ), uexp
+
+        compact_reg = self._build_sfnt_with_metrics(
+            [(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A)],
+            upm=2048,
+            ascent=1882,
+            descent=-400,
+            line_gap=74,
+            advance_units=792,
+            weight=400,
+        )
+        compact_bold = self._build_sfnt_with_metrics(
+            [(0x0030, 0x0039), (0x0041, 0x005A), (0x0061, 0x007A)],
+            upm=2048,
+            ascent=1900,
+            descent=-500,
+            line_gap=0,
+            advance_units=960,
+            weight=700,
+        )
+        quot_ua, quot_uexp = _build_ufontface(
+            "/Game/UI/Quotable",
+            "Quotable",
+            "../../../CalGame/Content/UI/Quotable.ufont",
+        )
+        bold_ua, bold_uexp = _build_ufontface(
+            "/Engine/EngineFonts/Faces/RobotoBold",
+            "RobotoBold",
+            "../../../Engine/Content/EngineFonts/Faces/RobotoBold.ufont",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            tmp_game = os.path.join(tmp_root, "GameDir")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            paks_dir = os.path.join(tmp_game, "CalGame", "Content", "Paks")
+            bin_dir = os.path.join(tmp_game, "CalGame", "Binaries", "Win64")
+            os.makedirs(paks_dir, exist_ok=True)
+            os.makedirs(bin_dir, exist_ok=True)
+            with open(os.path.join(bin_dir, "CalGame-Win64-Shipping.exe"), "wb") as f:
+                f.write(b"MZ" + b"\x00" * 256)
+
+            pak_bytes = build_unreal_pak_blob(
+                {
+                    "CalGame/Content/UI/Quotable.uasset": quot_ua,
+                    "CalGame/Content/UI/Quotable.uexp": quot_uexp,
+                    "CalGame/Content/UI/Quotable.ufont": compact_reg,
+                    "Engine/Content/EngineFonts/Faces/RobotoBold.uasset": bold_ua,
+                    "Engine/Content/EngineFonts/Faces/RobotoBold.uexp": bold_uexp,
+                    "Engine/Content/EngineFonts/Faces/RobotoBold.ufont": compact_bold,
+                    "CalGame/Content/Localization/Game/Game.locmeta": build_locmeta_bytes(
+                        "en", "en/Game.locres", ["en"], version=1
+                    ),
+                    "CalGame/Content/Localization/Game/en/Game.locres": build_locres_bytes(
+                        [("UI", "Play", "Play Game")]
+                    ),
+                },
+                mount_point="../../../",
+                version=8,
+            )
+            with open(os.path.join(paks_dir, "CalGame-WindowsNoEditor.pak"), "wb") as f:
+                f.write(pak_bytes)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Play Game", "ابدأ اللعب")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                )
+                rep = pipe.translate(tmp_game)
+                self.assertTrue(rep.success, rep.errors)
+
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                loose_quot = os.path.join(
+                    tmp_game, "CalGame", "Content", "Localization", "ArabicFonts", "Quotable.ufont"
+                )
+                loose_bold = os.path.join(
+                    tmp_game, "CalGame", "Content", "Localization", "ArabicFonts", "RobotoBold.ufont"
+                )
+                with open(loose_quot, "rb") as f:
+                    qm = extract_sfnt_font_metrics(f.read())
+                with open(loose_bold, "rb") as f:
+                    bm = extract_sfnt_font_metrics(f.read())
+                self.assertEqual(qm.units_per_em, 1450)
+                self.assertEqual(qm.weight, 400)
+                self.assertGreater(bm.units_per_em, 1000)
+                self.assertEqual(bm.weight, 700)
+
+                pak_quot = extract_pak_entry_by_path(mod_pak, "CalGame/Content/UI/Quotable.ufont")
+                pak_bold = extract_pak_entry_by_path(
+                    mod_pak, "Engine/Content/EngineFonts/Faces/RobotoBold.ufont"
+                )
+                self.assertIsNotNone(pak_quot)
+                self.assertIsNotNone(pak_bold)
+                self.assertEqual(extract_sfnt_font_metrics(pak_quot[2]).units_per_em, 1450)
+                self.assertEqual(extract_sfnt_font_metrics(pak_bold[2]).units_per_em, bm.units_per_em)
+                self.assertEqual(extract_sfnt_font_metrics(pak_bold[2]).weight, 700)
+
+                # ملف الخط الأساسي يظل غير معدّل ليعمل وكيل FreeType بمرونة مع كل خط
+                base_ttf = os.path.join(
+                    tmp_game,
+                    "CalGame",
+                    "Content",
+                    "Localization",
+                    "ArabicFonts",
+                    "NotoKufiArabic-Regular.ttf",
+                )
+                with open(base_ttf, "rb") as f:
+                    self.assertEqual(extract_sfnt_font_metrics(f.read()).units_per_em, 1000)
+
+    def test_unreal_stage_locres_with_merge_case_insensitive_and_no_silent_overwrite(self):
+        from formats.locres_handler import (
+            VERSION_COMPACT,
+            LocresData,
+            LocresKeyEntry,
+            LocresNamespace,
+            parse_locres_bytes,
+            unreal_str_crc32,
+        )
+        from formats.unreal_pak_handler import _stage_locres_with_merge, load_staging_manifest
+
+        def _make_locres(ns_name: str, key: str, text: str) -> LocresData:
+            return LocresData(
+                version=VERSION_COMPACT,
+                namespaces=[
+                    LocresNamespace(
+                        name=ns_name,
+                        name_hash=unreal_str_crc32(ns_name),
+                        entries=[
+                            LocresKeyEntry(
+                                key=key,
+                                text=text,
+                                source_hash=unreal_str_crc32(text),
+                                key_hash=unreal_str_crc32(key),
+                                string_index=0,
+                            )
+                        ],
+                    )
+                ],
+            )
+
+        with tempfile.TemporaryDirectory() as tmp_game:
+            first = _make_locres("", "K_MENU", "لعبة جديدة")
+            second = _make_locres("OnlinePresence", "Away", "بعيد")
+
+            _stage_locres_with_merge(
+                game_dir=tmp_game,
+                internal_path="Bombarium/Content/Localization/Game/en/Game.locres",
+                out_locres=first,
+                pak_version=8,
+                source_pak="game.pak",
+            )
+            _stage_locres_with_merge(
+                game_dir=tmp_game,
+                internal_path="bombarium/content/localization/game/en/game.locres",
+                out_locres=second,
+                pak_version=8,
+                source_pak="game.exe",
+            )
+
+            manifest = load_staging_manifest(tmp_game)
+            self.assertEqual(len(manifest["entries"]), 1)
+            only_meta = next(iter(manifest["entries"].values()))
+            with open(only_meta["staged_path"], "rb") as f:
+                merged = parse_locres_bytes(f.read())
+            ns_names = [ns.name for ns in merged.namespaces]
+            self.assertEqual(ns_names, ["", "OnlinePresence"])
+            self.assertEqual(merged.namespaces[0].entries[0].text, "لعبة جديدة")
+            self.assertEqual(merged.namespaces[1].entries[0].text, "بعيد")
+
+            # في حال تلف الملف المُجهز مسبقاً، يجب رفض الكتابة فوقه بصمت
+            with open(only_meta["staged_path"], "wb") as f:
+                f.write(b"BAD")
+            with self.assertRaises(RuntimeError):
+                _stage_locres_with_merge(
+                    game_dir=tmp_game,
+                    internal_path="Bombarium/Content/Localization/Game/en/Game.locres",
+                    out_locres=second,
+                    pak_version=8,
+                    source_pak="game.exe",
+                )
+
+
+class UnrealIoStoreFullContainerTests(unittest.TestCase):
+    @staticmethod
+    def _build_zen_blob(header_markers: list[bytes], body: bytes) -> bytes:
+        hdr_parts = [b"\x00\x00\x00\x00", b"\x00\x00\x00\x00", b"\x00" * 40]
+        for mk in header_markers:
+            hdr_parts.append(mk + b"\x00")
+        hdr = bytearray(b"".join(hdr_parts))
+        struct.pack_into("<I", hdr, 4, len(hdr))
+        return bytes(hdr) + body
+
+    def test_iostore_container_uncompressed_zlib_multiblock_and_aes(self):
+        from engines.unreal.iostore_parser import (
+            build_iostore_container_blobs,
+            extract_iostore_entry_by_path,
+            iter_iostore_entry_chunks,
+            parse_iostore_container,
+            read_iostore_entry_bytes,
+        )
+
+        payload_a = b"HEADER-" + (b"ABCD1234" * 400)  # > 3 KB -> متعددة الكتل مع block_size=1024
+        payload_b = b"SMALL_LOCRES_STUB"
+        files = {
+            "MyIoGame/Content/UI/Menu.uasset": payload_a,
+            "MyIoGame/Content/Localization/Game/en/Game.locres": payload_b,
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. غير مضغوط + مضغوط Zlib متعدد الكتل
+            for mode in ("None", "Zlib"):
+                utoc_b, ucas_b = build_iostore_container_blobs(
+                    files,
+                    compression_method=mode,
+                    compression_block_size=1024,
+                )
+                utoc_p = os.path.join(tmp, f"test_{mode}.utoc")
+                ucas_p = os.path.join(tmp, f"test_{mode}.ucas")
+                with open(utoc_p, "wb") as f:
+                    f.write(utoc_b)
+                with open(ucas_p, "wb") as f:
+                    f.write(ucas_b)
+
+                cont = parse_iostore_container(utoc_p)
+                self.assertIsNotNone(cont)
+                self.assertTrue(cont.ucas_present)
+                self.assertEqual(len(cont.entries), 2)
+
+                ext = extract_iostore_entry_by_path(utoc_p, "MyIoGame/Content/UI/Menu.uasset")
+                self.assertIsNotNone(ext)
+                self.assertEqual(ext[2], payload_a)
+
+                menu_ent = next(e for e in cont.entries if e.path.endswith("Menu.uasset"))
+                head_only = read_iostore_entry_bytes(cont, menu_ent, max_bytes=1024)
+                self.assertEqual(head_only, payload_a[:1024])
+
+                streamed = b"".join(
+                    iter_iostore_entry_chunks(cont, menu_ent, chunk_bytes=1500, overlap_bytes=0)
+                )
+                self.assertEqual(streamed, payload_a)
+
+            # 2. مشفّر AES-256 + Zlib مع مفتاح في aes_key.txt
+            aes_key = bytes(range(32))
+            utoc_enc, ucas_enc = build_iostore_container_blobs(
+                files,
+                compression_method="Zlib",
+                compression_block_size=1024,
+                aes_key=aes_key,
+            )
+            enc_dir = os.path.join(tmp, "EncGame", "Content", "Paks")
+            os.makedirs(enc_dir, exist_ok=True)
+            utoc_ep = os.path.join(enc_dir, "EncGame-Windows.utoc")
+            ucas_ep = os.path.join(enc_dir, "EncGame-Windows.ucas")
+            with open(utoc_ep, "wb") as f:
+                f.write(utoc_enc)
+            with open(ucas_ep, "wb") as f:
+                f.write(ucas_enc)
+
+            locked = parse_iostore_container(utoc_ep, auto_resolve_key=False)
+            self.assertIsNotNone(locked)
+            self.assertTrue(locked.encrypted)
+            self.assertFalse(locked.index_decrypted)
+            self.assertEqual(locked.entries, [])
+
+            with open(os.path.join(enc_dir, "aes_key.txt"), "w", encoding="utf-8") as f:
+                f.write(aes_key.hex())
+            unlocked = parse_iostore_container(utoc_ep, auto_resolve_key=True)
+            self.assertIsNotNone(unlocked)
+            self.assertTrue(unlocked.index_decrypted)
+            self.assertEqual(len(unlocked.entries), 2)
+            ext_enc = extract_iostore_entry_by_path(utoc_ep, "MyIoGame/Content/Localization/Game/en/Game.locres")
+            self.assertIsNotNone(ext_enc)
+            self.assertEqual(ext_enc[2], payload_b)
+
+    def test_iostore_end_to_end_locres_scan_translate_and_rollback(self):
+        from engines.unreal.iostore_parser import build_iostore_container_blobs
+        from engines.unreal.pak_parser import extract_pak_entry_by_path
+        from formats.locres_handler import (
+            VERSION_COMPACT,
+            LocresData,
+            LocresKeyEntry,
+            LocresNamespace,
+            build_locmeta_bytes,
+            parse_locres_bytes,
+            serialize_locres_bytes,
+            unreal_str_crc32,
+        )
+
+        locres_bytes = serialize_locres_bytes(
+            LocresData(
+                version=VERSION_COMPACT,
+                namespaces=[
+                    LocresNamespace(
+                        name="UI",
+                        name_hash=unreal_str_crc32("UI"),
+                        entries=[
+                            LocresKeyEntry(
+                                key="StartBtn",
+                                text="Start Game",
+                                source_hash=unreal_str_crc32("Start Game"),
+                                key_hash=unreal_str_crc32("StartBtn"),
+                                string_index=0,
+                            ),
+                            LocresKeyEntry(
+                                key="QuitBtn",
+                                text="Quit Game",
+                                source_hash=unreal_str_crc32("Quit Game"),
+                                key_hash=unreal_str_crc32("QuitBtn"),
+                                string_index=1,
+                            ),
+                        ],
+                    )
+                ],
+            )
+        )
+        locmeta_bytes = build_locmeta_bytes("en", "en/Game.locres", ["en"], version=1)
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "IoLocGame")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            bin_dir = os.path.join(game_dir, "IoLocGame", "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "IoLocGame", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+            with open(os.path.join(game_dir, "IoLocGame.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"FileVersion": 3, "EngineAssociation": "5.4"}, f)
+            with open(os.path.join(bin_dir, "IoLocGame-Win64-Shipping.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+
+            utoc_b, ucas_b = build_iostore_container_blobs(
+                {
+                    "IoLocGame/Content/Localization/Game/Game.locmeta": locmeta_bytes,
+                    "IoLocGame/Content/Localization/Game/en/Game.locres": locres_bytes,
+                },
+                compression_method="Zlib",
+            )
+            with open(os.path.join(paks_dir, "IoLocGame-Windows.utoc"), "wb") as f:
+                f.write(utoc_b)
+            with open(os.path.join(paks_dir, "IoLocGame-Windows.ucas"), "wb") as f:
+                f.write(ucas_b)
+
+            translations = {"Start Game": "ابدأ اللعبة", "Quit Game": "خروج"}
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return "\n".join(translations.get(ln, ln) for ln in batch_text.split("\n"))
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                    use_glossary=False,
+                )
+                scan_rep = pipe.scan(game_dir)
+                self.assertTrue(scan_rep.success, scan_rep.warnings)
+                self.assertIsNotNone(scan_rep.selected_file)
+                self.assertEqual(scan_rep.selected_file.format_name, "unreal_pak")
+                self.assertTrue(scan_rep.selected_file.relative_path.endswith("Game.locres"))
+
+                rep = pipe.translate(game_dir)
+                self.assertTrue(rep.success, rep.errors)
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                self.assertTrue(os.path.isfile(mod_pak))
+                ext = extract_pak_entry_by_path(mod_pak, "IoLocGame/Content/Localization/Game/en/Game.locres")
+                self.assertIsNotNone(ext)
+                parsed = parse_locres_bytes(ext[2])
+                by_k = {e.key: e.text for e in parsed.namespaces[0].entries}
+                self.assertEqual(by_k["StartBtn"], "\u200e\u202bابدأ اللعبة\u202c")
+                self.assertEqual(by_k["QuitBtn"], "\u200e\u202bخروج\u202c")
+
+                _restored, warnings = pipe.rollback(game_dir)
+                self.assertEqual(warnings, [])
+                self.assertFalse(os.path.exists(mod_pak))
+
+    def test_iostore_end_to_end_zen_ftext_stringtable_skip_media_and_enum(self):
+        from engines.unreal.iostore_parser import build_iostore_container_blobs
+        from engines.unreal.pak_parser import extract_pak_entry_by_path
+        from formats.locres_handler import parse_locres_bytes, write_fstring
+
+        def _ftext_bytes(ns: str, key: str, src: str) -> bytes:
+            return (
+                struct.pack("<IB", 0, 0)
+                + write_fstring(ns)
+                + write_fstring(key)
+                + write_fstring(src)
+            )
+
+        widget_zen = self._build_zen_blob(
+            [b"WidgetBlueprintGeneratedClass", b"TextBlock"],
+            _ftext_bytes("MainUI", "A1B2C3D4E5F60718293A4B5C6D7E8F90", "Play Now"),
+        )
+        st_zen_body = (
+            write_fstring("ST_Menu")
+            + struct.pack("<i", 1)
+            + write_fstring("ExitKey")
+            + write_fstring("Exit Game")
+        )
+        st_zen = self._build_zen_blob([b"StringTable"], st_zen_body)
+        enum_zen = self._build_zen_blob(
+            [b"UserDefinedEnum", b"DisplayNameMap"],
+            _ftext_bytes("", "11112222333344445555666677778888", "InternalEnumState"),
+        )
+        # نسيج متعدد الكتل (block_size=512) يحتوي على FText وهمي في الكتلة الأخيرة؛ يجب تخطيه بعد الكتلة 0
+        tex_zen = self._build_zen_blob(
+            [b"Texture2D"],
+            (b"\x00" * 1100) + _ftext_bytes("", "9999AAAABBBBCCCCDDDDEEEEFFFF0000", "ShouldNotScan"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "ZenGame")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            bin_dir = os.path.join(game_dir, "ZenGame", "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "ZenGame", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+            with open(os.path.join(game_dir, "ZenGame.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"FileVersion": 3, "EngineAssociation": "5.5"}, f)
+            with open(os.path.join(bin_dir, "ZenGame-Win64-Shipping.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+
+            utoc_b, ucas_b = build_iostore_container_blobs(
+                {
+                    "ZenGame/Content/UI/WBP_Main.uasset": widget_zen,
+                    "ZenGame/Content/UI/ST_Menu.uasset": st_zen,
+                    "ZenGame/Content/Core/E_Mode.uasset": enum_zen,
+                    "ZenGame/Content/Textures/T_Wall.uasset": tex_zen,
+                },
+                compression_method="Zlib",
+                compression_block_size=512,
+            )
+            with open(os.path.join(paks_dir, "ZenGame-Windows.utoc"), "wb") as f:
+                f.write(utoc_b)
+            with open(os.path.join(paks_dir, "ZenGame-Windows.ucas"), "wb") as f:
+                f.write(ucas_b)
+
+            translations = {"Play Now": "العب الآن", "Exit Game": "إنهاء اللعبة"}
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return "\n".join(translations.get(ln, ln) for ln in batch_text.split("\n"))
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                    use_glossary=False,
+                )
+                scan_rep = pipe.scan(game_dir)
+                self.assertTrue(scan_rep.success, scan_rep.warnings)
+                self.assertIsNotNone(scan_rep.selected_file)
+                self.assertEqual(scan_rep.selected_file.format_name, "unreal_uasset_ftext")
+                self.assertEqual(scan_rep.selected_file.translatable_entries, 2)
+                self.assertTrue(any("تخطي 1 Enum" in h for h in scan_rep.dll_hints))
+
+                rep = pipe.translate(game_dir)
+                self.assertTrue(rep.success, rep.errors)
+                mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+                ext = extract_pak_entry_by_path(mod_pak, "ZenGame/Content/Localization/Game/en/Game.locres")
+                self.assertIsNotNone(ext)
+                parsed = parse_locres_bytes(ext[2])
+                ns_map = {ns.name: {e.key: e.text for e in ns.entries} for ns in parsed.namespaces}
+                self.assertEqual(
+                    ns_map["MainUI"]["A1B2C3D4E5F60718293A4B5C6D7E8F90"],
+                    "\u200e\u202bالعب الآن\u202c",
+                )
+                self.assertEqual(ns_map["ST_Menu"]["ExitKey"], "\u200e\u202bإنهاء اللعبة\u202c")
+                self.assertNotIn("11112222333344445555666677778888", str(ns_map))
+                self.assertNotIn("9999AAAABBBBCCCCDDDDEEEEFFFF0000", str(ns_map))
+
+                _restored, warnings = pipe.rollback(game_dir)
+                self.assertEqual(warnings, [])
+                self.assertFalse(os.path.exists(mod_pak))
+
+    def test_pyooz_oodle_availability_and_corrupted_stream(self):
+        from engines.unreal.pak_parser import (
+            _try_oodle_decompress,
+            _try_pyooz_decompress,
+            is_oodle_available,
+        )
+
+        self.assertTrue(is_oodle_available())
+        self.assertIsNone(_try_pyooz_decompress(b"\x8c\x02fake_oodle_stream", 128))
+        self.assertIsNone(_try_oodle_decompress(b"\x8c\x02fake_oodle_stream", 128, ""))
+        self.assertIsNone(_try_pyooz_decompress(b"", 128))
+        self.assertIsNone(_try_pyooz_decompress(b"\x8c\x02", 0))
+
+    def test_iostore_oodle_failure_warning_promotion_and_gui_hint_visibility(self):
+        from core.models import PipelineReport
+        from engines.unreal.iostore_parser import build_iostore_container_blobs
+        from ui.gui import TranslatorGUI
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "OodleWarnGame")
+            bin_dir = os.path.join(game_dir, "OodleWarnGame", "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "OodleWarnGame", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+            with open(os.path.join(game_dir, "OodleWarnGame.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"FileVersion": 3, "EngineAssociation": "5.5"}, f)
+            with open(os.path.join(bin_dir, "OodleWarnGame-Win64-Shipping.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+
+            utoc_b, ucas_b = build_iostore_container_blobs(
+                {"OodleWarnGame/Content/UI/WBP_Main.uasset": b"\x00" * 128},
+                compression_method="Zlib",
+                compression_block_size=512,
+            )
+            utoc_oodle = utoc_b.replace(
+                b"Zlib".ljust(32, b"\x00"),
+                b"Oodle".ljust(32, b"\x00"),
+                1,
+            )
+            with open(os.path.join(paks_dir, "OodleWarnGame-Windows.utoc"), "wb") as f:
+                f.write(utoc_oodle)
+            with open(os.path.join(paks_dir, "OodleWarnGame-Windows.ucas"), "wb") as f:
+                f.write(ucas_b)
+
+            pipe = AutoTranslatorPipeline(use_glossary=False)
+            scan_rep = pipe.scan(game_dir)
+            self.assertFalse(scan_rep.success)
+            self.assertTrue(
+                any(
+                    w.startswith("تحذير Oodle:") and "pyooz" in w
+                    for w in scan_rep.warnings
+                ),
+                scan_rep.warnings,
+            )
+            self.assertTrue(
+                any(
+                    "تنبيه IoStore: تم فك فهرس حاوية .utoc/.ucas لكن تعذّر فك ضغط بعض أصولها" in w
+                    for w in scan_rep.warnings
+                ),
+                scan_rep.warnings,
+            )
+            self.assertFalse(
+                any("تتطلب استخراجها خارجياً" in w for w in scan_rep.warnings),
+                scan_rep.warnings,
+            )
+
+            hints_12 = [f"معلومة {i}" for i in range(10)] + [
+                "تم استخراج 29/30 نص FText من أصول اللعبة المطبوخة",
+                "تقرير الخط العربي (جاهز): NotoNaskhArabicUI-Regular.ttf",
+            ]
+            rep_12 = PipelineReport(
+                engine=scan_rep.engine,
+                dll_hints=hints_12,
+                success=True,
+            )
+            log_12 = TranslatorGUI._format_report_log_lines(rep_12, "فحص")
+            self.assertTrue(any("29/30 نص FText" in ln for ln in log_12), log_12)
+            self.assertTrue(any("NotoNaskhArabicUI-Regular.ttf" in ln for ln in log_12), log_12)
+            self.assertFalse(any("ملاحظات إضافية" in ln for ln in log_12), log_12)
+
+            rep_23 = PipelineReport(
+                engine=scan_rep.engine,
+                dll_hints=[f"معلومة {i}" for i in range(23)],
+                success=True,
+            )
+            log_23 = TranslatorGUI._format_report_log_lines(rep_23, "فحص")
+            self.assertTrue(any("(+3 ملاحظات إضافية)" in ln for ln in log_23), log_23)
+
+    def test_unreal_detector_prefers_development_binaries_exe_over_root_stub(self):
+        from engines.unreal.detector import find_unreal_layout
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "DevBuildGame")
+            bin_dir = os.path.join(game_dir, "DevGame", "Binaries", "Win64")
+            eng_bin_dir = os.path.join(game_dir, "Engine", "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "DevGame", "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(eng_bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            root_stub = os.path.join(game_dir, "DevGame.exe")
+            real_bin = os.path.join(bin_dir, "DevGame.exe")
+            helper_bin = os.path.join(bin_dir, "HelperTool.exe")
+            crash_bin = os.path.join(eng_bin_dir, "CrashReportClient.exe")
+            eng_bin = os.path.join(eng_bin_dir, "UnrealGame.exe")
+
+            with open(root_stub, "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(real_bin, "wb") as f:
+                f.write(_make_minimal_x64_pe() + b"\x00" * 4096)
+            with open(helper_bin, "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(crash_bin, "wb") as f:
+                f.write(_make_minimal_x64_pe() + b"\x00" * 8192)
+            with open(eng_bin, "wb") as f:
+                f.write(_make_minimal_x64_pe() + b"\x00" * 8192)
+            with open(os.path.join(paks_dir, "pakchunk0-Windows.utoc"), "wb") as f:
+                f.write(b"-==--==--==--==-")
+
+            layout = find_unreal_layout(game_dir)
+            self.assertTrue(layout.is_unreal)
+            self.assertEqual(os.path.normcase(layout.exe_path), os.path.normcase(real_bin))
+            self.assertEqual(layout.project_name, "DevGame")
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "TestBuildGame")
+            bin_dir = os.path.join(game_dir, "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            test_bin = os.path.join(bin_dir, "ArenaSample-Win64-Test.exe")
+            with open(test_bin, "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(paks_dir, "pakchunk0-Windows.pak"), "wb") as f:
+                f.write(b"\x00" * 64)
+
+            layout_test = find_unreal_layout(game_dir)
+            self.assertTrue(layout_test.is_unreal)
+            self.assertEqual(os.path.normcase(layout_test.exe_path), os.path.normcase(test_bin))
+            self.assertEqual(layout_test.project_name, "ArenaSample")
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "DebugBuildGame")
+            bin_dir = os.path.join(game_dir, "Binaries", "Win64")
+            paks_dir = os.path.join(game_dir, "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            dbg_bin = os.path.join(bin_dir, "ArenaDebug-Win64-DebugGame.exe")
+            with open(dbg_bin, "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(paks_dir, "pakchunk0-Windows.pak"), "wb") as f:
+                f.write(b"\x00" * 64)
+
+            layout_dbg = find_unreal_layout(game_dir)
+            self.assertTrue(layout_dbg.is_unreal)
+            self.assertEqual(os.path.normcase(layout_dbg.exe_path), os.path.normcase(dbg_bin))
+            self.assertEqual(layout_dbg.project_name, "ArenaDebug")
+
+    def test_unreal_saved_game_ini_sections_to_save_and_readonly_rollback(self):
+        import stat
+        from core.backup import BackupManager, atomic_write_text
+        from engines.unreal.detector import find_unreal_layout
+        from engines.unreal.injector import (
+            UnrealInjector,
+            _write_game_ini_localization_override,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            game_dir = os.path.join(tmp_root, "PersistGame")
+            tmp_local = os.path.join(tmp_root, "LocalAppData")
+            proj_dir = os.path.join(game_dir, "PersistGame")
+            saved_win_dir = os.path.join(proj_dir, "Saved", "Config", "Windows")
+            paks_dir = os.path.join(proj_dir, "Content", "Paks")
+            os.makedirs(saved_win_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+            with open(os.path.join(game_dir, "PersistGame.uproject"), "w", encoding="utf-8") as f:
+                json.dump({"FileVersion": 3, "EngineAssociation": "5.5"}, f)
+            with open(os.path.join(paks_dir, "pakchunk0-Windows.utoc"), "wb") as f:
+                f.write(b"-==--==--==--==-")
+
+            # 1. التحقق المباشر من كتابة [SectionsToSave] بجانب [Internationalization]
+            direct_ini = os.path.join(saved_win_dir, "DirectTest.ini")
+            _write_game_ini_localization_override(
+                game_dir,
+                direct_ini,
+                ["%GAMEDIR%Content/Localization/ArabicOverride"],
+            )
+            with open(direct_ini, "r", encoding="utf-8") as f:
+                direct_txt = f.read()
+            self.assertIn(
+                "[Internationalization]\n+LocalizationPaths=%GAMEDIR%Content/Localization/ArabicOverride",
+                direct_txt,
+            )
+            self.assertIn("[SectionsToSave]\n+Section=Internationalization", direct_txt)
+
+            # 2. التحقق من نشر Saved/Config/Windows/Game.ini مع إبقاء Engine.ini دون مساس
+            engine_ini = os.path.join(saved_win_dir, "Engine.ini")
+            orig_engine_txt = (
+                "[CoreRedirects]\n"
+                "+PackageRedirects=(OldName=\"/Game/FontA\",NewName=\"/Game/FontB\")\n"
+            )
+            with open(engine_ini, "w", encoding="utf-8") as f:
+                f.write(orig_engine_txt)
+
+            layout = find_unreal_layout(game_dir)
+            inj = UnrealInjector()
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                created_files, ini_paths = inj._deploy_loose_localization_override(
+                    game_dir=game_dir,
+                    proj_dir=proj_dir,
+                    proj_name="PersistGame",
+                    content_dir=os.path.join(proj_dir, "Content"),
+                    staged_files={"PersistGame/Content/Localization/Game/en/Game.locres": b"stub"},
+                    layout=layout,
+                )
+            self.assertTrue(created_files)
+            game_ini = os.path.join(saved_win_dir, "Game.ini")
+            self.assertIn(game_ini, ini_paths)
+            self.assertNotIn(engine_ini, ini_paths)
+
+            with open(game_ini, "r", encoding="utf-8") as f:
+                game_txt = f.read()
+            self.assertIn(
+                "[Internationalization]\n+LocalizationPaths=%GAMEDIR%Content/Localization/ArabicOverride",
+                game_txt,
+            )
+            self.assertIn("[SectionsToSave]\n+Section=Internationalization", game_txt)
+
+            with open(engine_ini, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), orig_engine_txt)
+
+            # 3. التحقق من الكتابة الذرية والتراجع (Rollback) على ملف Game.ini محمي بسمة Read-Only
+            os.chmod(game_ini, stat.S_IREAD)
+            atomic_write_text(game_ini, game_txt + "; updated\n", encoding="utf-8", newline="\n")
+            with open(game_ini, "r", encoding="utf-8") as f:
+                self.assertIn("; updated", f.read())
+
+            os.chmod(game_ini, stat.S_IREAD)
+            _restored, rb_warns = BackupManager.rollback(game_dir)
+            self.assertEqual(rb_warns, [])
+            self.assertFalse(os.path.exists(game_ini))
+            with open(engine_ini, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), orig_engine_txt)
+
+
+class UnrealDataTableStrPropertyTests(unittest.TestCase):
+    """اختبارات شاملة لاستخراج وتعديل نصوص StrProperty داخل أصول Unreal UDataTable."""
+
+    @staticmethod
+    def _build_synthetic_datatable_uasset_uexp(
+        asset_pkg_path: str,
+        asset_name: str,
+        extra_names,
+        rows_builder,
+    ):
+        from engines.unreal.font_patcher import ue_fname_hashes
+        from engines.unreal.pak_parser import UASSET_MAGIC, UASSET_MAGIC_BYTES
+        from formats.locres_handler import write_fstring
+
+        base_names = [
+            "None",
+            asset_pkg_path,
+            "/Script/CoreUObject",
+            "/Script/Engine",
+            "Class",
+            "DataTable",
+            "Default__DataTable",
+            asset_name,
+            "Package",
+            "RowStruct",
+            "ObjectProperty",
+            "StrProperty",
+            "StructProperty",
+            "ArrayProperty",
+            "IntProperty",
+            "UserDefinedStruct",
+        ]
+        names = list(base_names)
+        for n in extra_names:
+            if n not in names:
+                names.append(n)
+        name_idx = {n: i for i, n in enumerate(names)}
+
+        def fname(s: str, num: int = 0) -> bytes:
+            return struct.pack("<ii", name_idx[s], num)
+
+        # بناء NameMap
+        name_map_bytes = b"".join(
+            write_fstring(n) + struct.pack("<HH", *ue_fname_hashes(n)) for n in names
+        )
+
+        # بناء 5 Imports (بنفس النمط القياسي في UE4/UE5)
+        # -1: /Script/CoreUObject Package
+        # -2: /Script/Engine Package
+        # -3: DataTable Class (outer -2)
+        # -4: Default__DataTable (outer -2)
+        # -5: UserDefinedStruct RowStruct (outer -1)
+        imports = [
+            (name_idx["/Script/CoreUObject"], name_idx["Package"], 0, name_idx["/Script/CoreUObject"]),
+            (name_idx["/Script/CoreUObject"], name_idx["Package"], 0, name_idx["/Script/Engine"]),
+            (name_idx["/Script/CoreUObject"], name_idx["Class"], -2, name_idx["DataTable"]),
+            (name_idx["/Script/Engine"], name_idx["DataTable"], -2, name_idx["Default__DataTable"]),
+            (name_idx["/Script/CoreUObject"], name_idx["UserDefinedStruct"], -1, name_idx["UserDefinedStruct"]),
+        ]
+        import_bytes = b"".join(
+            struct.pack("<iiiiiii", cp, 0, cn, 0, outer, obj, 0)
+            for cp, cn, outer, obj in imports
+        )
+
+        # بناء بيانات .uexp:
+        # RowStruct: ObjectProperty = -5 (4 bytes), ثم None، ثم b_has_guid=0، ثم num_rows، ثم الصفوف
+        uexp_parts = [
+            fname("RowStruct"),
+            fname("ObjectProperty"),
+            struct.pack("<ii", 4, 0),
+            b"\x00",  # has_guid
+            struct.pack("<i", -5),
+            fname("None"),
+            struct.pack("<i", 0),  # b_has_guid
+        ]
+        uexp_parts.append(rows_builder(fname, write_fstring))
+        export_payload = b"".join(uexp_parts)
+        uexp_bytes = export_payload + UASSET_MAGIC_BYTES
+
+        # حساب تخطيط Summary وتعبئة الإزاحات
+        # Header fixed pre-name part:
+        # magic(4) + legacy(-7)(4) + ue3(4) + ue4(4) + licensee(4) + custom_cnt(4) + total_hdr(4) + folder("None")(9) + pkg_flags(4)
+        # + name_cnt(4) + name_off(4) + gather_cnt(4) + gather_off(4) + exp_cnt(4) + exp_off(4) + imp_cnt(4) + imp_off(4)
+        # + depends_off(4) + soft_cnt(4) + soft_off(4) + search_off(4) + thumb_off(4) + guid(16) + gen_cnt(4)
+        # + eng1(10+str) + eng2(10+str) + preload_cnt(4) + preload_off(4) + bulk_start(8)
+        folder_fstr = write_fstring("None")
+        eng_str = write_fstring("")
+        pre_name = bytearray()
+        pre_name += struct.pack("<Iiiiii", UASSET_MAGIC, -7, 0, 518, 0, 0)
+        total_hdr_off = len(pre_name)
+        pre_name += struct.pack("<i", 0)  # placeholder TotalHeaderSize
+        pre_name += folder_fstr
+        pre_name += struct.pack("<I", 0x80000000)
+        name_cnt_off = len(pre_name)
+        pre_name += struct.pack("<ii", len(names), 0)  # placeholder NameOffset
+        after_name_off = len(pre_name)
+        pre_name += struct.pack("<ii", 0, 0)  # GatherableText
+        exp_cnt_off = len(pre_name)
+        pre_name += struct.pack("<iiii", 1, 0, len(imports), 0)  # placeholder ExpOff, ImpOff
+        depends_off_pos = len(pre_name)
+        pre_name += struct.pack("<iiiii", 0, 0, 0, 0, 0)  # Depends, SoftCnt, SoftOff, SearchOff, ThumbOff
+        pre_name += b"\x11" * 16  # PackageGuid
+        pre_name += struct.pack("<i", 0)  # Generations = 0
+        pre_name += struct.pack("<HHHI", 4, 21, 0, 0) + eng_str
+        pre_name += struct.pack("<HHHI", 4, 21, 0, 0) + eng_str
+        bulk_off_pos = len(pre_name)
+        pre_name += struct.pack("<q", 0)  # BulkDataStartOffset
+
+        name_offset = len(pre_name)
+        imp_offset = name_offset + len(name_map_bytes)
+        exp_offset = imp_offset + len(import_bytes)
+        export_entry_size = 72
+        total_header_size = exp_offset + export_entry_size
+
+        struct.pack_into("<i", pre_name, total_hdr_off, total_header_size)
+        struct.pack_into("<i", pre_name, name_cnt_off + 4, name_offset)
+        struct.pack_into("<i", pre_name, exp_cnt_off + 4, exp_offset)
+        struct.pack_into("<i", pre_name, exp_cnt_off + 12, imp_offset)
+        struct.pack_into("<i", pre_name, depends_off_pos, exp_offset + export_entry_size)
+        struct.pack_into("<q", pre_name, bulk_off_pos, total_header_size + len(export_payload))
+
+        # Export[0]: class_idx(-3), super(0), tpl(-4), outer(0), obj_name, obj_num(0), flags(1), serial_size(8), serial_off(8), ...
+        exp_entry = bytearray(export_entry_size)
+        struct.pack_into(
+            "<iiiiiiIqq",
+            exp_entry,
+            0,
+            -3,
+            0,
+            -4,
+            0,
+            name_idx[asset_name],
+            0,
+            1,
+            len(export_payload),
+            total_header_size,
+        )
+
+        uasset_bytes = bytes(pre_name) + name_map_bytes + import_bytes + bytes(exp_entry)
+        return uasset_bytes, uexp_bytes
+
+    def test_flat_multilang_datatable_extract_and_patch_utf16_roundtrip(self):
+        from engines.unreal.uasset_datatable import (
+            parse_datatable_uasset_pair,
+            patch_datatable_uasset_pair,
+        )
+
+        en_col = "English_11_1EBA76BD498DFBB69C373498648285CF"
+        fr_col = "Français_13_FA2A2C06412CDD18EFF806AA36E46A5C"
+
+        def build_rows(fname, write_fstr):
+            def str_tag(col, val):
+                fs = write_fstr(val)
+                return fname(col) + fname("StrProperty") + struct.pack("<ii", len(fs), 0) + b"\x00" + fs
+
+            row1 = fname("MEN_new") + str_tag(en_col, "NEW GAME") + str_tag(fr_col, "NOUVELLE PARTIE") + fname("None")
+            row2 = fname("MEN_exit") + str_tag(en_col, "EXIT") + str_tag(fr_col, "QUITTER") + fname("None")
+            return struct.pack("<i", 2) + row1 + row2
+
+        ua, ue = self._build_synthetic_datatable_uasset_uexp(
+            "/Game/Blueprints/DataTables/DT_Texts",
+            "DT_Texts",
+            [en_col, fr_col, "MEN_new", "MEN_exit"],
+            build_rows,
+        )
+        parsed = parse_datatable_uasset_pair(
+            ua, ue,
+            uasset_path="MyGame/Content/Blueprints/DataTables/DT_Texts.uasset",
+            uexp_path="MyGame/Content/Blueprints/DataTables/DT_Texts.uexp",
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.row_count, 2)
+        self.assertEqual(parsed.all_str_field_count, 4)
+        self.assertEqual([(f.row_name, f.clean_field_name, f.value) for f in parsed.fields], [
+            ("MEN_new", "English", "NEW GAME"),
+            ("MEN_exit", "English", "EXIT"),
+        ])
+
+        new_ua, new_ue = patch_datatable_uasset_pair(parsed, {0: "لعبة جديدة", 1: "خروج"})
+        self.assertIsNotNone(new_ue)
+        reparsed = parse_datatable_uasset_pair(new_ua, new_ue, apply_filters=False)
+        self.assertIsNotNone(reparsed)
+        self.assertEqual(reparsed.row_count, 2)
+        self.assertEqual(
+            [(f.row_name, f.clean_field_name, f.value) for f in reparsed.fields],
+            [
+                ("MEN_new", "English", "لعبة جديدة"),
+                ("MEN_new", "Français", "NOUVELLE PARTIE"),
+                ("MEN_exit", "English", "خروج"),
+                ("MEN_exit", "Français", "QUITTER"),
+            ],
+        )
+
+    def test_nested_struct_array_and_technical_field_filtering(self):
+        from engines.unreal.uasset_datatable import (
+            parse_datatable_uasset_pair,
+            patch_datatable_uasset_pair,
+        )
+
+        en_col = "English_11_1EBA76BD498DFBB69C373498648285CF"
+        fr_col = "Français_13_FA2A2C06412CDD18EFF806AA36E46A5C"
+        title_col = "Title_3_44B014CB4901947F347538B0C4426878"
+        struct_name = "STRUCT_Language"
+
+        def build_rows(fname, write_fstr):
+            def str_tag(col, val):
+                fs = write_fstr(val)
+                return fname(col) + fname("StrProperty") + struct.pack("<ii", len(fs), 0) + b"\x00" + fs
+
+            inner_struct = str_tag(en_col, "Press the button.") + str_tag(fr_col, "Appuyer.") + fname("None")
+            struct_prop = (
+                fname(title_col)
+                + fname("StructProperty")
+                + struct.pack("<ii", len(inner_struct), 0)
+                + fname(struct_name)
+                + (b"\x00" * 16)
+                + b"\x00"
+                + inner_struct
+            )
+            arr_payload = struct.pack("<i", 2) + write_fstr("First hint") + write_fstr("Second hint")
+            arr_prop = (
+                fname("Hints")
+                + fname("ArrayProperty")
+                + struct.pack("<ii", len(arr_payload), 0)
+                + fname("StrProperty")
+                + b"\x00"
+                + arr_payload
+            )
+            tech_prop = str_tag("SocketName", "hand_r") + str_tag("ItemId", "ITM_01")
+            row = fname("Ach01") + struct_prop + arr_prop + tech_prop + fname("None")
+            return struct.pack("<i", 1) + row
+
+        ua, ue = self._build_synthetic_datatable_uasset_uexp(
+            "/Game/Data/DT_Achievements",
+            "DT_Achievements",
+            [en_col, fr_col, title_col, struct_name, "Hints", "SocketName", "ItemId", "Ach01"],
+            build_rows,
+        )
+        parsed = parse_datatable_uasset_pair(ua, ue)
+        self.assertIsNotNone(parsed)
+        self.assertEqual([f.value for f in parsed.fields], [
+            "Press the button.",
+            "First hint",
+            "Second hint",
+        ])
+
+        new_ua, new_ue = patch_datatable_uasset_pair(
+            parsed,
+            {0: "اضغط الزر.", 1: "تلميح أول", 2: "تلميح ثانٍ"},
+        )
+        reparsed = parse_datatable_uasset_pair(new_ua, new_ue, apply_filters=True)
+        self.assertIsNotNone(reparsed)
+        self.assertEqual([f.value for f in reparsed.fields], [
+            "اضغط الزر.",
+            "تلميح أول",
+            "تلميح ثانٍ",
+        ])
+
+    def test_unreal_datatable_and_ftext_end_to_end_pipeline_and_rollback(self):
+        from engines.unreal.pak_parser import build_unreal_pak_blob, extract_pak_entry_by_path
+        from engines.unreal.uasset_datatable import parse_datatable_uasset_pair
+        from formats.locres_handler import parse_locres_bytes
+
+        en_col = "English_11_1EBA76BD498DFBB69C373498648285CF"
+        fr_col = "Français_13_FA2A2C06412CDD18EFF806AA36E46A5C"
+
+        def build_rows(fname, write_fstr):
+            def str_tag(col, val):
+                fs = write_fstr(val)
+                return fname(col) + fname("StrProperty") + struct.pack("<ii", len(fs), 0) + b"\x00" + fs
+
+            r1 = fname("MEN_new") + str_tag(en_col, "NEW GAME") + str_tag(fr_col, "NOUVELLE PARTIE") + fname("None")
+            r2 = fname("MEN_exit") + str_tag(en_col, "EXIT") + str_tag(fr_col, "QUITTER") + fname("None")
+            return struct.pack("<i", 2) + r1 + r2
+
+        dt_ua, dt_ue = self._build_synthetic_datatable_uasset_uexp(
+            "/Game/Blueprints/DataTables/DT_Texts",
+            "DT_Texts",
+            [en_col, fr_col, "MEN_new", "MEN_exit"],
+            build_rows,
+        )
+        ui_ua = UnrealUassetFTextAndDirectUfontTests._build_minimal_uasset_header(
+            "/Game/Blueprints/UI/UI_MainMenu", "UI_MainMenu", "WidgetBlueprintGeneratedClass"
+        )
+        ui_ue = (
+            UnrealUassetFTextAndDirectUfontTests._pack_ftext_record(
+                "", "112233445566778899AABBCCDDEEFF00", "YOU DON'T HAVE TIME"
+            )
+            + b"\xC1\x83\x2A\x9E"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "HPGE.exe")
+            UnrealEngineTests._build_pe_exe(exe_path, x64=True)
+            paks_dir = os.path.join(tmp, "HPGE", "Content", "Paks")
+            os.makedirs(paks_dir)
+            base_pak = os.path.join(paks_dir, "HPGE-WindowsNoEditor.pak")
+            with open(base_pak, "wb") as f:
+                f.write(
+                    build_unreal_pak_blob(
+                        {
+                            "HPGE/Content/Blueprints/DataTables/DT_Texts.uasset": dt_ua,
+                            "HPGE/Content/Blueprints/DataTables/DT_Texts.uexp": dt_ue,
+                            "HPGE/Content/Blueprints/UI/UI_MainMenu.uasset": ui_ua,
+                            "HPGE/Content/Blueprints/UI/UI_MainMenu.uexp": ui_ue,
+                        },
+                        mount_point="../../../",
+                        version=7,
+                    )
+                )
+            base_sha = compute_sha256(base_pak)
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace("YOU DON'T HAVE TIME", "ليس لديك الوقت")
+                    .replace("NEW GAME", "لعبة جديدة")
+                    .replace("EXIT", "خروج")
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp, skip_inject=True)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertEqual(compute_sha256(base_pak), base_sha)
+
+            sel_formats = {c.format_name for c in rep.selected_files}
+            self.assertIn("unreal_uasset_ftext", sel_formats)
+            self.assertIn("unreal_uasset_datatable", sel_formats)
+
+            mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+            self.assertTrue(os.path.isfile(mod_pak))
+
+            ext_loc = extract_pak_entry_by_path(mod_pak, "HPGE/Content/Localization/Game/en/Game.locres")
+            self.assertIsNotNone(ext_loc)
+            loc = parse_locres_bytes(ext_loc[2])
+            self.assertIn("ليس لديك الوقت", loc.namespaces[0].entries[0].text)
+
+            ext_dt_ua = extract_pak_entry_by_path(mod_pak, "HPGE/Content/Blueprints/DataTables/DT_Texts.uasset")
+            ext_dt_ue = extract_pak_entry_by_path(mod_pak, "HPGE/Content/Blueprints/DataTables/DT_Texts.uexp")
+            self.assertIsNotNone(ext_dt_ua)
+            self.assertIsNotNone(ext_dt_ue)
+            patched_dt = parse_datatable_uasset_pair(ext_dt_ua[2], ext_dt_ue[2], apply_filters=True)
+            self.assertIsNotNone(patched_dt)
+            self.assertEqual(
+                [f.value for f in patched_dt.fields],
+                ["\u200e\u202bلعبة جديدة\u202c", "\u200e\u202bخروج\u202c"],
+            )
+
+            _, warnings = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(warnings, [])
+            self.assertFalse(os.path.exists(mod_pak))
+            self.assertEqual(compute_sha256(base_pak), base_sha)
+
+
+class UnrealOfflineDistanceFieldFontAndTextRenderTests(unittest.TestCase):
+    """اختبارات حقن الخطوط غير المتصلة (RobotoDistanceField) وتشكيل نصوص TextRenderComponent."""
+
+    @staticmethod
+    def _build_synthetic_offline_ufont(
+        pkg_path: str = "/Engine/EngineFonts/RobotoDistanceField",
+        obj_name: str = "RobotoDistanceField",
+        tex_w: int = 256,
+        tex_h: int = 128,
+    ):
+        from engines.unreal.font_patcher import ue_fname_hashes
+        from engines.unreal.pak_parser import UASSET_MAGIC, UASSET_MAGIC_BYTES
+        from formats.locres_handler import write_fstring
+
+        names = [
+            "None",
+            pkg_path,
+            "/Script/CoreUObject",
+            "/Script/Engine",
+            "Class",
+            "Package",
+            "Font",
+            "Default__Font",
+            "Texture2D",
+            "Default__Texture2D",
+            obj_name,
+            f"{obj_name}_PageA",
+            "Characters",
+            "ArrayProperty",
+            "StructProperty",
+            "FontCharacter",
+            "ImportOptions",
+            "FontImportOptionsData",
+            "BoolProperty",
+            "IntProperty",
+            "bUseDistanceFieldAlpha",
+            "XPadding",
+            "YPadding",
+            "TexturePageWidth",
+            "ImportedSize",
+            "IntPoint",
+            "CompressionSettings",
+            "ByteProperty",
+            "TextureCompressionSettings",
+            "TC_DistanceFieldFont",
+            "PF_G8",
+        ]
+        nidx = {n: i for i, n in enumerate(names)}
+
+        def fn(s: str, num: int = 0) -> bytes:
+            return struct.pack("<ii", nidx[s], num)
+
+        name_map = b"".join(write_fstring(n) + struct.pack("<HH", *ue_fname_hashes(n)) for n in names)
+        imports = [
+            (nidx["/Script/CoreUObject"], nidx["Package"], 0, nidx["/Script/Engine"]),
+            (nidx["/Script/CoreUObject"], nidx["Class"], -1, nidx["Font"]),
+            (nidx["/Script/CoreUObject"], nidx["Class"], -1, nidx["Texture2D"]),
+            (nidx["/Script/Engine"], nidx["Font"], -1, nidx["Default__Font"]),
+            (nidx["/Script/Engine"], nidx["Texture2D"], -1, nidx["Default__Texture2D"]),
+        ]
+        import_bytes = b"".join(struct.pack("<iiiiiii", cp, 0, cn, 0, o, obj, 0) for cp, cn, o, obj in imports)
+
+        # Export 0 (UFont): 128 ASCII FontCharacters (21 bytes each)
+        chars_blobs = []
+        pixels = bytearray(tex_w * tex_h)
+        for code in range(128):
+            su = 4 + (code % 12) * 18
+            sv = 4 + (code // 12) * 10
+            us = 10 if code >= 32 else 0
+            vs = 16
+            chars_blobs.append(struct.pack("<iiiiBi", su, sv, us, vs, 0, 0))
+            if code == 72:  # 'H'
+                for y in range(sv + 2, sv + 13):
+                    for x in range(su + 1, su + 8):
+                        if y < tex_h and x < tex_w:
+                            pixels[y * tex_w + x] = 200
+        chars_raw = b"".join(chars_blobs)
+        inner_chars_tag = (
+            fn("Characters")
+            + fn("StructProperty")
+            + struct.pack("<ii", len(chars_raw), 0)
+            + fn("FontCharacter")
+            + (b"\x00" * 16)
+            + b"\x00"
+            + chars_raw
+        )
+        arr_payload = struct.pack("<i", 128) + inner_chars_tag
+        chars_prop = (
+            fn("Characters")
+            + fn("ArrayProperty")
+            + struct.pack("<ii", len(arr_payload), 0)
+            + fn("StructProperty")
+            + b"\x00"
+            + arr_payload
+        )
+        imp_opts_inner = (
+            fn("bUseDistanceFieldAlpha") + fn("BoolProperty") + struct.pack("<ii", 0, 0) + b"\x01\x00"
+            + fn("XPadding") + fn("IntProperty") + struct.pack("<ii", 4, 0) + b"\x00" + struct.pack("<i", 3)
+            + fn("YPadding") + fn("IntProperty") + struct.pack("<ii", 4, 0) + b"\x00" + struct.pack("<i", 3)
+            + fn("TexturePageWidth") + fn("IntProperty") + struct.pack("<ii", 4, 0) + b"\x00" + struct.pack("<i", tex_w)
+            + fn("None")
+        )
+        imp_opts_prop = (
+            fn("ImportOptions")
+            + fn("StructProperty")
+            + struct.pack("<ii", len(imp_opts_inner), 0)
+            + fn("FontImportOptionsData")
+            + (b"\x00" * 16)
+            + b"\x00"
+            + imp_opts_inner
+        )
+        exp0_bytes = (
+            chars_prop
+            + imp_opts_prop
+            + fn("None")
+            + struct.pack("<ii", 0, 0)  # bHasGuid=0, CharRemap count=0
+        )
+
+        # بناء الترويسة مسبقاً لحساب إزاحات الملف الدقيقة (uasset_len)
+        folder_fstr = write_fstring("None")
+        eng_str = write_fstring("")
+        pre_name = bytearray()
+        pre_name += struct.pack("<Iiiiii", UASSET_MAGIC, -7, 0, 518, 0, 0)
+        total_hdr_off = len(pre_name)
+        pre_name += struct.pack("<i", 0)
+        pre_name += folder_fstr
+        pre_name += struct.pack("<I", 0x80000000)
+        name_cnt_off = len(pre_name)
+        pre_name += struct.pack("<ii", len(names), 0)
+        pre_name += struct.pack("<ii", 0, 0)
+        exp_cnt_off = len(pre_name)
+        pre_name += struct.pack("<iiii", 2, 0, len(imports), 0)
+        depends_off_pos = len(pre_name)
+        pre_name += struct.pack("<iiiii", 0, 0, 0, 0, 0)
+        pre_name += b"\x22" * 16
+        pre_name += struct.pack("<i", 0)
+        pre_name += struct.pack("<HHHI", 4, 21, 0, 0) + eng_str
+        pre_name += struct.pack("<HHHI", 4, 21, 0, 0) + eng_str
+        bulk_off_pos = len(pre_name)
+        pre_name += struct.pack("<q", 0)
+
+        name_offset = len(pre_name)
+        imp_offset = name_offset + len(name_map)
+        exp_offset = imp_offset + len(import_bytes)
+        exp_entry_sz = 104
+        total_header_size = exp_offset + exp_entry_sz * 2
+
+        # Export 1 (Texture2D)
+        exp1_head_props = (
+            fn("ImportedSize") + fn("StructProperty") + struct.pack("<ii", 8, 0) + fn("IntPoint") + (b"\x00" * 16) + b"\x00" + struct.pack("<ii", tex_w, tex_h)
+            + fn("CompressionSettings") + fn("ByteProperty") + struct.pack("<ii", 8, 0) + fn("TextureCompressionSettings") + b"\x00" + fn("TC_DistanceFieldFont")
+            + fn("None")
+            + struct.pack("<i", 0)  # bHasGuid
+            + b"\x01\x00\x01\x00"  # FStripDataFlags
+            + struct.pack("<i", 1)  # bCooked
+            + fn("PF_G8")
+        )
+        pf_str = write_fstring("PF_G8")
+        mip_hdr_prefix = (
+            struct.pack("<iii", tex_w, tex_h, 1)
+            + pf_str
+            + struct.pack("<iii", 0, 1, 1)  # FirstMip, NumMips, bMipCooked
+        )
+        skip_off_rel = len(exp1_head_props)
+        mip_bulk_rel = skip_off_rel + 8 + len(mip_hdr_prefix)
+        mip_payload_rel = mip_bulk_rel + 20
+        exp1_tail = struct.pack("<iii", tex_w, tex_h, 1) + fn("None")
+        exp1_len = mip_payload_rel + len(pixels) + len(exp1_tail)
+
+        exp1_buf = bytearray()
+        exp1_buf += exp1_head_props
+        exp1_buf += struct.pack("<q", total_header_size + len(exp0_bytes) + exp1_len - 8)
+        exp1_buf += mip_hdr_prefix
+        exp1_buf += struct.pack("<iiiq", 72, len(pixels), len(pixels), total_header_size + len(exp0_bytes) + mip_payload_rel)
+        exp1_buf += pixels
+        exp1_buf += exp1_tail
+
+        struct.pack_into("<i", pre_name, total_hdr_off, total_header_size)
+        struct.pack_into("<i", pre_name, name_cnt_off + 4, name_offset)
+        struct.pack_into("<i", pre_name, exp_cnt_off + 4, exp_offset)
+        struct.pack_into("<i", pre_name, exp_cnt_off + 12, imp_offset)
+        struct.pack_into("<i", pre_name, depends_off_pos, total_header_size)
+        struct.pack_into("<q", pre_name, bulk_off_pos, total_header_size + len(exp0_bytes) + len(exp1_buf))
+
+        exp0_entry = bytearray(exp_entry_sz)
+        struct.pack_into(
+            "<iiiiiiIqq",
+            exp0_entry,
+            0,
+            -2, 0, -4, 0, nidx[obj_name], 0, 1,
+            len(exp0_bytes), total_header_size,
+        )
+        exp1_entry = bytearray(exp_entry_sz)
+        struct.pack_into(
+            "<iiiiiiIqq",
+            exp1_entry,
+            0,
+            -3, 0, -5, 1, nidx[f"{obj_name}_PageA"], 0, 1,
+            len(exp1_buf), total_header_size + len(exp0_bytes),
+        )
+
+        uasset_bytes = bytes(pre_name) + name_map + import_bytes + bytes(exp0_entry) + bytes(exp1_entry)
+        uexp_bytes = exp0_bytes + bytes(exp1_buf) + UASSET_MAGIC_BYTES
+        return uasset_bytes, uexp_bytes
+
+    def test_shape_unreal_text_render_preserves_br_lines_and_strips_bidi_marks(self):
+        from arabic.shaper import shape_unreal_text_render
+
+        res = shape_unreal_text_render("\u200e\u202bالباب<br>مغلق\u202c")
+        self.assertNotIn("\u200e", res)
+        self.assertNotIn("\u202b", res)
+        self.assertNotIn("\u202c", res)
+        self.assertIn("<br>", res)
+        line1, line2 = res.split("<br>")
+        # أول سطر يبقى "الباب" والثاني "مغلق" مشبّكين بـ Presentation Forms-B
+        self.assertIn("\uFED0", line2)  # ـغـ
+        self.assertIn("\uFEE3", line2)  # مـ
+        self.assertIn("\uFE8E", line1)  # ـا
+
+    def test_offline_distance_field_ufont_patch_roundtrip(self):
+        from engines.unreal.offline_font_patcher import (
+            parse_offline_ufont_pair,
+            patch_offline_ufont_pair,
+        )
+
+        ua, ue = self._build_synthetic_offline_ufont()
+        ttf_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "assets", "fonts", "IBMPlexSansArabic-Regular.ttf")
+        )
+        self.assertTrue(os.path.isfile(ttf_path))
+
+        patched = patch_offline_ufont_pair(ua, ue, ttf_path)
+        self.assertIsNotNone(patched)
+        new_ua, new_ue = patched
+        parsed = parse_offline_ufont_pair(new_ua, new_ue)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.is_remapped, 1)
+        self.assertGreater(len(parsed.characters), 250)
+        self.assertGreaterEqual(parsed.size_x, 1024)
+        self.assertEqual(parsed.char_remap.get(0x200E), 0)
+        self.assertIn(0xFEE3, parsed.char_remap)
+        self.assertIn(0x0645, parsed.char_remap)
+
+        # التحقق من وجود بكسلات SDF فعلية تتجاوز عتبة 128 للمحرف العربي المضاف
+        ch_meem = parsed.characters[parsed.char_remap[0xFEE3]]
+        glyph_pixels = [
+            parsed.pixel_bytes[y * parsed.size_x + x]
+            for y in range(ch_meem.start_v, ch_meem.start_v + ch_meem.v_size)
+            for x in range(ch_meem.start_u, ch_meem.start_u + ch_meem.u_size)
+        ]
+        self.assertGreater(max(glyph_pixels), 135)
+
+        if os.name == "nt":
+            patched_gdi = patch_offline_ufont_pair(ua, ue, ttf_path, backend="gdi")
+            self.assertIsNotNone(patched_gdi)
+            gdi_ua, gdi_ue = patched_gdi
+            parsed_gdi = parse_offline_ufont_pair(gdi_ua, gdi_ue)
+            self.assertIsNotNone(parsed_gdi)
+            self.assertEqual(parsed_gdi.is_remapped, 1)
+            self.assertEqual(parsed_gdi.char_remap.get(0x200E), 0)
+            self.assertIn(0xFEE3, parsed_gdi.char_remap)
+            self.assertIn(0x0645, parsed_gdi.char_remap)
+            gdi_meem = parsed_gdi.characters[parsed_gdi.char_remap[0xFEE3]]
+            gdi_pixels = [
+                parsed_gdi.pixel_bytes[y * parsed_gdi.size_x + x]
+                for y in range(gdi_meem.start_v, gdi_meem.start_v + gdi_meem.v_size)
+                for x in range(gdi_meem.start_u, gdi_meem.start_u + gdi_meem.u_size)
+            ]
+            self.assertGreater(max(gdi_pixels), 135)
+
+        # التحقق من عدم تخطي AssetRegistryDataOffset عند وجوده قبل BulkDataStartOffset بـ 4 بايت
+        from engines.unreal.offline_font_patcher import _append_uasset_names_for_offline_font
+        parsed_orig = parse_offline_ufont_pair(ua, ue)
+        self.assertIsNotNone(parsed_orig)
+        summary = parsed_orig.parsed_summary
+        test_ua = bytearray(ua)
+        ar_off = summary["post_engine_off"]
+        if parsed_orig.bulk_data_start_off is not None and ar_off <= parsed_orig.bulk_data_start_off - 4:
+            probe_off = parsed_orig.bulk_data_start_off - 4
+            orig_val = summary["total_header_size"] - 4
+            struct.pack_into("<i", test_ua, probe_off, orig_val)
+            updated_ua, _map, delta = _append_uasset_names_for_offline_font(
+                bytes(test_ua),
+                summary,
+                ("UniqueProbeNameForOffsetCheck",),
+                bulk_data_start_off=parsed_orig.bulk_data_start_off,
+            )
+            self.assertGreater(delta, 0)
+            self.assertEqual(struct.unpack_from("<i", updated_ua, probe_off)[0], orig_val + delta)
+
+    def test_datatable_text_render_vs_umg_classification_and_e2e_mod_pak(self):
+        from engines.unreal.font_patcher import ue_fname_hashes
+        from engines.unreal.offline_font_patcher import parse_offline_ufont_pair
+        from engines.unreal.pak_parser import (
+            UASSET_MAGIC,
+            UASSET_MAGIC_BYTES,
+            build_unreal_pak_blob,
+            extract_pak_entry_by_path,
+        )
+        from engines.unreal.uasset_datatable import parse_datatable_uasset_pair
+        from formats.locres_handler import write_fstring
+
+        en_col = "English_11_1EBA76BD498DFBB69C373498648285CF"
+
+        def build_dt_rows(fname, write_fstr):
+            def str_tag(col, val):
+                fs = write_fstr(val)
+                return fname(col) + fname("StrProperty") + struct.pack("<ii", len(fs), 0) + b"\x00" + fs
+
+            r1 = fname("SCREEN_locked") + str_tag(en_col, "LOCKED") + fname("None")
+            r2 = fname("MEN_new") + str_tag(en_col, "NEW GAME") + fname("None")
+            return struct.pack("<i", 2) + r1 + r2
+
+        dt_ua, dt_ue = UnrealDataTableStrPropertyTests._build_synthetic_datatable_uasset_uexp(
+            "/Game/Data/DT_Texts",
+            "DT_Texts",
+            [en_col, "SCREEN_locked", "MEN_new"],
+            build_dt_rows,
+        )
+
+        def build_caller_uasset(pkg_path, marker_names):
+            names = ["None", pkg_path] + marker_names
+            name_map = b"".join(write_fstring(n) + struct.pack("<HH", *ue_fname_hashes(n)) for n in names)
+            pre = bytearray()
+            pre += struct.pack("<Iiiiii", UASSET_MAGIC, -7, 0, 518, 0, 0)
+            pre += struct.pack("<i", 0) + write_fstring("None") + struct.pack("<I", 0x80000000)
+            pre += struct.pack("<iiiiii", len(names), len(pre) + 8, 0, 0, 0, 0)
+            return bytes(pre) + name_map + UASSET_MAGIC_BYTES
+
+        bp_screen_ua = build_caller_uasset(
+            "/Game/Blueprints/BP_Screen",
+            ["TextRenderComponent", "SCREEN_locked"],
+        )
+        ui_menu_ua = build_caller_uasset(
+            "/Game/UI/UI_MainMenu",
+            ["WidgetBlueprintGeneratedClass", "UserWidget", "MEN_new"],
+        )
+        rdf_ua, rdf_ue = self._build_synthetic_offline_ufont()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "ScreenGame.exe")
+            UnrealEngineTests._build_pe_exe(exe_path, x64=True)
+            paks_dir = os.path.join(tmp, "ScreenGame", "Content", "Paks")
+            os.makedirs(paks_dir)
+            base_pak = os.path.join(paks_dir, "ScreenGame-WindowsNoEditor.pak")
+            with open(base_pak, "wb") as f:
+                f.write(
+                    build_unreal_pak_blob(
+                        {
+                            "Engine/Content/EngineFonts/RobotoDistanceField.uasset": rdf_ua,
+                            "Engine/Content/EngineFonts/RobotoDistanceField.uexp": rdf_ue,
+                            "ScreenGame/Content/Data/DT_Texts.uasset": dt_ua,
+                            "ScreenGame/Content/Data/DT_Texts.uexp": dt_ue,
+                            "ScreenGame/Content/Blueprints/BP_Screen.uasset": bp_screen_ua,
+                            "ScreenGame/Content/UI/UI_MainMenu.uasset": ui_menu_ua,
+                        },
+                        mount_point="../../../",
+                        version=7,
+                    )
+                )
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace("LOCKED", "مغلق")
+                    .replace("NEW GAME", "لعبة جديدة")
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+
+            mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+            self.assertTrue(os.path.isfile(mod_pak))
+
+            ext_dt_ua = extract_pak_entry_by_path(mod_pak, "ScreenGame/Content/Data/DT_Texts.uasset")
+            ext_dt_ue = extract_pak_entry_by_path(mod_pak, "ScreenGame/Content/Data/DT_Texts.uexp")
+            self.assertIsNotNone(ext_dt_ua)
+            self.assertIsNotNone(ext_dt_ue)
+            patched_dt = parse_datatable_uasset_pair(ext_dt_ua[2], ext_dt_ue[2], apply_filters=True)
+            self.assertIsNotNone(patched_dt)
+            vals = {f.row_name: f.value for f in patched_dt.fields}
+            # TextRender row -> Presentation Forms-B بدون علامات BiDi
+            self.assertNotIn("\u200e", vals["SCREEN_locked"])
+            self.assertIn("\uFEE3", vals["SCREEN_locked"])
+            # UMG row -> منطقية مع تثبيت BiDi لـ HarfBuzz
+            self.assertEqual(vals["MEN_new"], "\u200e\u202bلعبة جديدة\u202c")
+
+            ext_rdf_ua = extract_pak_entry_by_path(mod_pak, "Engine/Content/EngineFonts/RobotoDistanceField.uasset")
+            ext_rdf_ue = extract_pak_entry_by_path(mod_pak, "Engine/Content/EngineFonts/RobotoDistanceField.uexp")
+            self.assertIsNotNone(ext_rdf_ua)
+            self.assertIsNotNone(ext_rdf_ue)
+            reparsed_font = parse_offline_ufont_pair(ext_rdf_ua[2], ext_rdf_ue[2])
+            self.assertIsNotNone(reparsed_font)
+            self.assertEqual(reparsed_font.is_remapped, 1)
+            self.assertIn(0xFEE3, reparsed_font.char_remap)
+
+            _, warnings = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(warnings, [])
+            self.assertFalse(os.path.exists(mod_pak))
 
 
 class BundledArabicFontsAndSwitcherTests(unittest.TestCase):
@@ -11302,6 +15440,1640 @@ class BundledArabicFontsAndSwitcherTests(unittest.TestCase):
                 root.destroy()
 
 
+class Batch1HardeningRegressionTests(unittest.TestCase):
+    """اختبارات انحدار الحزمة 1 (التشبيك المتداخل، الحماية، النسخ الاحتياطي، RPG Maker، و Godot RSRC)."""
+
+    def test_shaper_nested_and_multiline_tags(self) -> None:
+        import re as _re
+
+        # 1. وسوم متداخلة من أنواع مختلفة وموحدة بدون تسريب \uE000TAG0\uE001
+        nested_samples = [
+            "[b]<color=red>مرحبا</color> بكم[/b]",
+            "<color=#fff>أ <color=#f00>ب</color> ج</color>",
+            "[ff0000][b]مرحبا[/b][-]",
+            "{color=#f00}[b]مرحبا[/b]{/color}",
+        ]
+        for sample in nested_samples:
+            out = process_text(sample)
+            self.assertNotIn("\uE000", out, f"Sentinel leaked for: {sample}")
+            self.assertNotIn("\uE001", out, f"Sentinel leaked for: {sample}")
+            self.assertNotRegex(out, r"[\u0621-\u064A]", f"Unshaped Arabic in: {sample}")
+            self.assertIn("ﺎﺒﺣﺮﻣ" if "مرحبا" in sample else "ﺏ", out)
+
+        self.assertIn("<color=red>", process_text("[b]<color=red>مرحبا</color> بكم[/b]"))
+        self.assertIn("</color>", process_text("[b]<color=red>مرحبا</color> بكم[/b]"))
+        self.assertIn("[b]", process_text("[b]<color=red>مرحبا</color> بكم[/b]"))
+        self.assertIn("[/b]", process_text("[b]<color=red>مرحبا</color> بكم[/b]"))
+
+        # 2. وسوم متعددة الأسطر منفصلة لا تبتلع السطور بينها
+        ml_paired_cases = [
+            ("<color=red>مرحبا</color>\n<color=red>بالعالم</color>", "<color=red>", "</color>"),
+            ("[b]أهلاً[/b]\n[b]بك[/b]", "[b]", "[/b]"),
+            ("{color=#f00}أهلاً{/color}\n{color=#f00}بك{/color}", "{color=#f00}", "{/color}"),
+            ("<Bold>أهلاً</>\n<Bold>بك</>", "<Bold>", "</>"),
+        ]
+        for sample, open_t, close_t in ml_paired_cases:
+            out = process_text(sample)
+            lines = out.split("\n")
+            self.assertEqual(len(lines), 2)
+            for ln in lines:
+                self.assertTrue(ln.startswith(open_t), f"Line broken: {ln!r}")
+                self.assertTrue(ln.endswith(close_t), f"Line broken: {ln!r}")
+                self.assertNotIn(f"{open_t}{close_t}", ln)
+                self.assertNotRegex(ln, r"[\u0621-\u064A]")
+
+        # 3. وسم حقيقي محيط بكامل النص متعدد الأسطر (بما في ذلك بدون خصائص مثل <b>)
+        wrapped_bold = process_text("<b>سطر أول\nسطر ثاني</b>")
+        self.assertTrue(wrapped_bold.startswith("<b>"))
+        self.assertTrue(wrapped_bold.endswith("</b>"))
+        self.assertIn("\n", wrapped_bold)
+        self.assertFalse(_re.search(r"[\u0621-\u064A]", wrapped_bold))
+
+        wrapped_ue = process_text("<Style><b>سطر أول</b>\nسطر ثاني</>")
+        self.assertTrue(wrapped_ue.startswith("<Style>"))
+        self.assertTrue(wrapped_ue.endswith("</>"))
+        self.assertIn("<b>", wrapped_ue)
+        self.assertIn("</b>", wrapped_ue)
+        self.assertFalse(_re.search(r"[\u0621-\u064A]", wrapped_ue))
+
+    def test_protector_hardening_angles_printf_flags_and_unmask(self) -> None:
+        import re as _re
+
+        # 1. عدم اصطياد مقارنات الرياضيات والزخارف كوسوم
+        for plain in (
+            "HP < 50 means weak, > 100",
+            "<<< Press Start >>>",
+            "a<b and c>d",
+            "50% discount on all items",
+        ):
+            m = mask_line(plain)
+            self.assertEqual(m.placeholders, [], f"False placeholder on: {plain}")
+            self.assertEqual(m.masked, plain)
+
+        # بقاء الوسوم الحقيقية محمية
+        rich = mask_line('<img src="a" /><br /> <#00FF00><b>Hi</b>')
+        self.assertEqual(
+            rich.placeholders,
+            ['<img src="a" />', "<br />", "<#00FF00>", "<b>", "</b>"],
+        )
+
+        # 2. محددات طول printf في C/C++
+        fmt = mask_line("Score: %lld / %llu (%zu, %I64d, %08llx) 50% off")
+        self.assertEqual(fmt.placeholders, ["%lld", "%llu", "%zu", "%I64d", "%08llx"])
+
+        # 3. منع تداخل استعادة المتغيرات على مرحلتين ([1] داخل [slot[1]])
+        unmasked_nested, repairs_nested = unmask_line(
+            "[[[0]]] مرحبا", ["[slot[1]]", "{val}"], "", ""
+        )
+        self.assertEqual(repairs_nested, 1)
+        self.assertEqual(unmasked_nested, "[slot[1]] مرحبا {val}")
+        self.assertEqual(verify_placeholders(["[slot[1]]", "{val}"], unmasked_nested), [])
+
+        # 4. أرقام هندية داخل [[[٠]]] مع وجود [0] حرفي
+        out_ar_digit, _ = unmask_line("القيمة [[[٠]]] وخيار [0]", ["{x}"], "", "")
+        self.assertEqual(out_ar_digit, "القيمة {x} وخيار [0]")
+
+        # 5. تكرار [0] حرفي مع حذف [[[0]]] لا يسرب [[[0]]] خام
+        out_dup, _ = unmask_line("خيار [0] أو [0]", ["{x}"], "", "")
+        self.assertNotIn("[[[", out_dup)
+        self.assertIn("{x}", out_dup)
+        self.assertIn("[0]", out_dup)
+
+        # 6. حفظ رايات extra_re مثل re.IGNORECASE دون إفساد PLACEHOLDER_RE
+        extra = _re.compile(r"\{tag\}", _re.IGNORECASE)
+        m_flags = mask_line("Hello {TAG} and <color=Red>", extra_re=extra)
+        self.assertEqual(m_flags.placeholders, ["{TAG}", "<color=Red>"])
+
+    def test_backup_bak_lifecycle_moved_copied_and_partial_oserror(self) -> None:
+        from core import backup as backup_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. دورة حياة .bak عبر تحديث اللعبة (v1 -> rollback -> v2 -> translate -> rollback)
+            g_ver = os.path.join(tmp, "VersionedGame")
+            os.makedirs(g_ver)
+            target = os.path.join(g_ver, "lang.json")
+            with open(target, "w", encoding="utf-8") as f:
+                f.write('{"play": "Play v1"}')
+
+            BackupManager.backup_file(g_ver, target)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write('{"play": "العب v1"}')
+            BackupManager.rollback(g_ver)
+            self.assertFalse(os.path.exists(target + ".bak"))
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"play": "Play v1"}')
+
+            # تحديث اللعبة إلى v2
+            with open(target, "w", encoding="utf-8") as f:
+                f.write('{"play": "Play v2"}')
+            BackupManager.backup_file(g_ver, target)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write('{"play": "العب v2"}')
+            BackupManager.rollback(g_ver)
+            with open(target, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"play": "Play v2"}')
+
+            # 2. نقل المجلد (Move) ونسخ المجلد (Copy)
+            g_orig = os.path.join(tmp, "GameOrig")
+            os.makedirs(g_orig)
+            orig_file = os.path.join(g_orig, "ui.json")
+            with open(orig_file, "w", encoding="utf-8") as f:
+                f.write('{"k": "Original English"}')
+            BackupManager.backup_file(g_orig, orig_file)
+            with open(orig_file, "w", encoding="utf-8") as f:
+                f.write('{"k": "نص عربي"}')
+
+            g_copy = os.path.join(tmp, "GameCopy")
+            shutil.copytree(g_orig, g_copy)
+            copy_summary = BackupManager.get_backup_summary(g_copy)
+            self.assertTrue(copy_summary["has_backup"])
+            _, copy_warns = BackupManager.rollback(g_copy)
+            self.assertEqual(copy_warns, [])
+            with open(os.path.join(g_copy, "ui.json"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"k": "Original English"}')
+            # المجلد الأصلي لم يتأثر نهائياً بعملية استرجاع النسخة المنسوخة
+            with open(orig_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"k": "نص عربي"}')
+
+            g_moved = os.path.join(tmp, "GameMoved")
+            shutil.move(g_orig, g_moved)
+            self.assertTrue(BackupManager.get_backup_summary(g_moved)["has_backup"])
+            _, moved_warns = BackupManager.rollback(g_moved)
+            self.assertEqual(moved_warns, [])
+            with open(os.path.join(g_moved, "ui.json"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"k": "Original English"}')
+
+            # 3. استكمال الاسترجاع وحذف created_files عند فشل OSError لملف واحد
+            g_err = os.path.join(tmp, "PartialErrGame")
+            os.makedirs(g_err)
+            f_a = os.path.join(g_err, "a.json")
+            f_b = os.path.join(g_err, "b.json")
+            f_created = os.path.join(g_err, "extra.txt")
+            with open(f_a, "w", encoding="utf-8") as f:
+                f.write("origA")
+            with open(f_b, "w", encoding="utf-8") as f:
+                f.write("origB")
+            BackupManager.backup_file(g_err, f_a)
+            BackupManager.backup_file(g_err, f_b)
+            with open(f_a, "w", encoding="utf-8") as f:
+                f.write("arA")
+            with open(f_b, "w", encoding="utf-8") as f:
+                f.write("arB")
+            with open(f_created, "w", encoding="utf-8") as f:
+                f.write("added")
+            BackupManager.register_created_file(g_err, f_created)
+
+            real_copy = backup_mod.atomic_copy_file
+
+            def flaky_copy(src, dst, tmp_suffix=".tmp"):
+                if os.path.basename(dst) == "a.json" and tmp_suffix == backup_mod.RESTORE_TMP_SUFFIX:
+                    raise PermissionError("locked by game")
+                return real_copy(src, dst, tmp_suffix=tmp_suffix)
+
+            with patch.object(backup_mod, "atomic_copy_file", side_effect=flaky_copy):
+                restored, warns = BackupManager.rollback(g_err)
+
+            self.assertTrue(any("b.json" in r for r in restored))
+            self.assertTrue(any("extra.txt" in r for r in restored))
+            self.assertTrue(any("a.json" in w for w in warns))
+            with open(f_b, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "origB")
+            self.assertFalse(os.path.exists(f_created))
+            manifest_after = BackupManager.load_manifest(g_err)
+            self.assertIn("a.json", manifest_after["files"])
+            self.assertNotIn("b.json", manifest_after["files"])
+
+    def test_rpgmaker_encryption_key_and_root_keys(self) -> None:
+        from engines.rpgmaker.scanner import is_translatable_value as rpgm_translatable
+
+        self.assertFalse(rpgm_translatable("encryptionKey", "9f86d081884c7d659a2feaa0c55ad015"))
+        self.assertFalse(rpgm_translatable("encryptionKey", "af86d081884c7d659a2feaa0c55ad015"))
+        self.assertFalse(rpgm_translatable("title1Name", "Title Screen"))
+        self.assertFalse(rpgm_translatable("battleback1Name", "Grassland Arena"))
+        self.assertFalse(rpgm_translatable("parallaxName", "Night Sky"))
+        self.assertTrue(rpgm_translatable("gameTitle", "Heroic Quest"))
+
+    def test_godot_rsrc_real_spec_variant_ids(self) -> None:
+        from engines.godot.pck_parser import (
+            RSRC_MAGIC,
+            extract_translation_rsrc_details,
+            patch_godot_translation_rsrc_blob,
+        )
+
+        def pack_str(s: str) -> bytes:
+            raw = s.encode("utf-8") + b"\x00"
+            return struct.pack("<I", len(raw)) + raw
+
+        def build_spec_rsrc(mode: str) -> bytes:
+            # Godot 4 real Variant IDs: STRING=5, DICTIONARY=26, PACKED_STRING_ARRAY=34
+            hdr = bytearray()
+            hdr.extend(RSRC_MAGIC)
+            hdr.extend(struct.pack("<IIIII", 0, 0, 4, 2, 4))
+            hdr.extend(pack_str("Translation"))
+            hdr.extend(struct.pack("<Q", 0))
+            hdr.extend(struct.pack("<I", 0))
+            hdr.extend(struct.pack("<Q", 0))
+            hdr.extend(b"\x00" * (11 * 4))
+            hdr.extend(struct.pack("<I", 2))
+            hdr.extend(pack_str("locale"))
+            hdr.extend(pack_str("messages"))
+            hdr.extend(struct.pack("<II", 0, 1))
+            hdr.extend(pack_str("local://1"))
+            ofs_pos = len(hdr)
+            hdr.extend(struct.pack("<Q", 0))
+            struct.pack_into("<Q", hdr, ofs_pos, len(hdr))
+
+            body = bytearray()
+            body.extend(pack_str("Translation"))
+            body.extend(struct.pack("<I", 2))
+            body.extend(struct.pack("<II", 0, 5))
+            body.extend(pack_str("en"))
+            if mode == "dict":
+                body.extend(struct.pack("<II", 1, 26))
+                body.extend(struct.pack("<I", 2))
+                for k, v in (("PLAY", "Play Game"), ("QUIT", "Quit")):
+                    body.extend(struct.pack("<I", 5))
+                    body.extend(pack_str(k))
+                    body.extend(struct.pack("<I", 5))
+                    body.extend(pack_str(v))
+            else:
+                body.extend(struct.pack("<II", 1, 34))
+                body.extend(struct.pack("<I", 4))
+                for s in ("PLAY", "Play Game", "QUIT", "Quit"):
+                    body.extend(pack_str(s))
+            body.extend(RSRC_MAGIC)
+            return bytes(hdr) + bytes(body)
+
+        dict_blob = build_spec_rsrc("dict")
+        dict_det = extract_translation_rsrc_details(dict_blob)
+        self.assertIsNotNone(dict_det)
+        self.assertEqual(dict_det["entries"], [("PLAY", "Play Game"), ("QUIT", "Quit")])
+        patched_dict = patch_godot_translation_rsrc_blob(
+            dict_blob, {0: "ابدأ اللعبة"}, target_locale="ar"
+        )
+        self.assertIsNotNone(patched_dict)
+        re_dict = extract_translation_rsrc_details(patched_dict)
+        self.assertEqual(re_dict["entries"], [("PLAY", "ابدأ اللعبة"), ("QUIT", "Quit")])
+        self.assertIn(struct.pack("<II", 1, 26), patched_dict)
+
+        psa_blob = build_spec_rsrc("psa")
+        psa_det = extract_translation_rsrc_details(psa_blob)
+        self.assertIsNotNone(psa_det)
+        self.assertEqual(psa_det["entries"], [("PLAY", "Play Game"), ("QUIT", "Quit")])
+        patched_psa = patch_godot_translation_rsrc_blob(
+            psa_blob, {1: "خروج"}, target_locale="ar"
+        )
+        self.assertIsNotNone(patched_psa)
+        re_psa = extract_translation_rsrc_details(patched_psa)
+        self.assertEqual(re_psa["entries"], [("PLAY", "Play Game"), ("QUIT", "خروج")])
+        self.assertIn(struct.pack("<II", 1, 34), patched_psa)
+
+
+class UnityFontMetricsAndFamilyRegressionTests(unittest.TestCase):
+    @staticmethod
+    def _read_ttf_family_and_hhea(ttf_path: str):
+        with open(ttf_path, "rb") as f:
+            data = f.read()
+        num_tables = struct.unpack(">H", data[4:6])[0]
+        tables = {}
+        for i in range(num_tables):
+            tag, _cs, off, ln = struct.unpack(">4sIII", data[12 + i * 16 : 28 + i * 16])
+            tables[tag] = (off, ln)
+
+        head_off, _ = tables[b"head"]
+        upem = struct.unpack(">H", data[head_off + 18 : head_off + 20])[0]
+        hhea_off, _ = tables[b"hhea"]
+        ascender, descender, _line_gap = struct.unpack(">hhh", data[hhea_off + 4 : hhea_off + 10])
+
+        name_off, _ = tables[b"name"]
+        _fmt, count, str_off = struct.unpack(">HHH", data[name_off : name_off + 6])
+        storage_base = name_off + str_off
+        win_family = None
+        for i in range(count):
+            plat, enc, lang, nid, length, off = struct.unpack(
+                ">HHHHHH", data[name_off + 6 + i * 12 : name_off + 18 + i * 12]
+            )
+            if nid == 1 and plat == 3 and enc in (1, 10):
+                val = data[storage_base + off : storage_base + off + length].decode(
+                    "utf-16-be", errors="ignore"
+                ).strip("\x00 ")
+                if lang == 0x0409 or win_family is None:
+                    win_family = val
+                    if lang == 0x0409:
+                        break
+        return win_family, upem, ascender, descender
+
+    def test_runtime_injector_font_family_and_faceinfo_normalization(self) -> None:
+        cs_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "injectors",
+                "unity_runtime",
+                "ArabicRuntimeInjector.cs",
+            )
+        )
+        with open(cs_path, "r", encoding="utf-8") as f:
+            src = f.read()
+
+        for symbol in (
+            "NormalizeArabicFaceInfo",
+            "NormalizeNativeTmpFaceInfo",
+            "ReadTtfFamilyNames",
+            "GetBundledArabicFontFamilies",
+        ):
+            self.assertIn(symbol, src)
+
+        self.assertIn("ps.Length == 8", src)
+        self.assertIn("ps[0].ParameterType == typeof(uint)", src)
+        self.assertNotIn(
+            'typeof(FontEngine).GetMethod(\n                "TryAddGlyphToTexture"',
+            src,
+        )
+
+        # No hardcoded "IBM Plex Sans Arabic" lookup arrays outside GetBundledArabicFontFamilies fallback
+        occurrences = [
+            idx + 1
+            for idx, line in enumerate(src.splitlines())
+            if "IBM Plex Sans Arabic" in line
+        ]
+        self.assertEqual(len(occurrences), 1, f"Unexpected hardcoded font family lines: {occurrences}")
+
+    def test_bundled_fonts_name_tables_and_metric_thresholds(self) -> None:
+        fonts_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "assets", "fonts")
+        )
+        expected = {
+            "NotoKufiArabic-Regular.ttf": ("Noto Kufi Arabic", True),
+            "IBMPlexSansArabic-Regular.ttf": ("IBM Plex Sans Arabic", True),
+            "NotoSansArabic-Regular.ttf": ("Noto Sans Arabic", True),
+            "Vazirmatn-Regular.ttf": ("Vazirmatn", True),
+            "Amiri-Regular.ttf": ("Amiri", True),
+        }
+        for filename, (exp_family, exp_tall) in expected.items():
+            ttf_path = os.path.join(fonts_dir, filename)
+            self.assertTrue(os.path.isfile(ttf_path), ttf_path)
+            family, upem, asc, desc = self._read_ttf_family_and_hhea(ttf_path)
+            self.assertEqual(family, exp_family, filename)
+            span_ratio = (asc - desc) / float(upem)
+            if exp_tall:
+                self.assertGreater(span_ratio, 1.30, filename)
+
+    def test_compile_il2cpp_with_font_normalization_and_ttf_reader(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe غير متوفر على هذا النظام")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            engine = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=tmp,
+                architecture="x64",
+                scripting_backend="IL2CPP",
+                managed_dir=None,
+                has_tmp=True,
+                has_ugui=True,
+            )
+            out_dll = os.path.join(tmp, "ArabicRuntimeInjector_il2cpp.dll")
+            ok, msg = UnityInjector().compile_il2cpp_injector(engine, out_dll)
+            self.assertTrue(ok, msg)
+            self.assertTrue(os.path.isfile(out_dll))
+            with open(out_dll, "rb") as f:
+                self.assertEqual(f.read(2), b"MZ")
+
+
+class Batch2UnityStabilityRegressionTests(unittest.TestCase):
+    def test_unity6_merged_tmp_detection_and_compilation(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe غير متوفر على هذا النظام")
+
+        core_stub_cs = r"""
+using System;
+namespace UnityEngine
+{
+    public enum HideFlags { None = 0, DontSave = 52, HideAndDontSave = 61 }
+    public enum RuntimeInitializeLoadType { AfterSceneLoad = 0 }
+    [AttributeUsage(AttributeTargets.Method)]
+    public sealed class RuntimeInitializeOnLoadMethodAttribute : Attribute
+    {
+        public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType t) {}
+    }
+    public enum TextureFormat { Alpha8 = 1 }
+    public struct Color32 { public byte r, g, b, a; }
+    public enum KeyCode { None = 0 }
+    public class Object
+    {
+        public HideFlags hideFlags { get; set; }
+        public string name { get; set; }
+        public static void DontDestroyOnLoad(Object target) {}
+        public static void Destroy(Object obj) {}
+    }
+    public class Component : Object { public GameObject gameObject { get { return null; } } }
+    public class MonoBehaviour : Component {}
+    public class ScriptableObject : Object
+    {
+        public static T CreateInstance<T>() where T : ScriptableObject, new() { return new T(); }
+    }
+    public sealed class GameObject : Object
+    {
+        public GameObject(string name) {}
+        public bool activeInHierarchy { get { return true; } }
+        public T AddComponent<T>() where T : Component, new() { return new T(); }
+    }
+    public sealed class Camera : Component
+    {
+        public delegate void CameraCallback(Camera cam);
+        public static event CameraCallback onPreRender;
+    }
+    public static class Application
+    {
+        public static string dataPath { get { return string.Empty; } }
+        public static string streamingAssetsPath { get { return string.Empty; } }
+        public static event Action onBeforeRender;
+    }
+    public static class Time { public static int frameCount { get { return 1; } } }
+    public static class Resources
+    {
+        public static T[] FindObjectsOfTypeAll<T>() where T : Object { return new T[0]; }
+        public static Object[] FindObjectsOfTypeAll(Type t) { return new Object[0]; }
+    }
+    public sealed class Font : Object
+    {
+        public Font(string name) {}
+        public static Font CreateDynamicFontFromOSFont(string[] names, int size) { return null; }
+        public bool HasCharacter(char c) { return false; }
+    }
+    public sealed class Texture2D : Object
+    {
+        public Texture2D(int w, int h, TextureFormat fmt, bool mip) {}
+        public void SetPixels32(Color32[] cols) {}
+        public void Apply(bool u, bool r) {}
+    }
+    public sealed class Shader : Object { public static Shader Find(string n) { return null; } }
+    public sealed class Material : Object
+    {
+        public Shader shader { get { return null; } }
+        public Material(Shader s) {}
+        public void SetTexture(int id, Texture2D tex) {}
+        public void SetFloat(int id, float v) {}
+    }
+}
+"""
+        # Unity 6 merges TMPro inside UnityEngine.UI.dll (no Unity.TextMeshPro.dll).
+        u6_ui_stub_cs = r"""
+using System.Collections.Generic;
+using UnityEngine;
+namespace UnityEngine.TextCore
+{
+    public struct FaceInfo {}
+    public struct GlyphRect { public GlyphRect(int x, int y, int w, int h) {} }
+    public class Glyph { public int atlasIndex { get; set; } }
+}
+namespace UnityEngine.TextCore.LowLevel
+{
+    public enum GlyphRenderMode { SDFAA = 4165 }
+    public enum GlyphPackingMode { BestShortSideFit = 0 }
+    public enum FontEngineError { Success = 0 }
+    public static class FontEngine
+    {
+        public static FontEngineError InitializeFontEngine() { return FontEngineError.Success; }
+        public static FontEngineError LoadFontFace(string p, int pt) { return FontEngineError.Success; }
+        public static FontEngineError LoadFontFace(byte[] b, int pt) { return FontEngineError.Success; }
+        public static bool TryAddGlyphToTexture(uint idx, int pad, GlyphPackingMode m, List<GlyphRect> f, List<GlyphRect> u, GlyphRenderMode r, Texture2D t, out Glyph g) { g = new Glyph(); return true; }
+        public static void ResetAtlasTexture(Texture2D t) {}
+        public static FaceInfo GetFaceInfo() { return new FaceInfo(); }
+        public static bool TryGetGlyphIndex(uint cp, out uint idx) { idx = 0; return false; }
+    }
+}
+namespace UnityEngine.UI
+{
+    public class Text : Component { public string text { get; set; } public Font font { get; set; } }
+}
+namespace TMPro
+{
+    using UnityEngine.TextCore;
+    using UnityEngine.TextCore.LowLevel;
+    public enum AtlasPopulationMode { Static = 0, Dynamic = 1 }
+    public class TMP_Character
+    {
+        public TMP_Character() {}
+        public TMP_Character(uint u, Glyph g) {}
+    }
+    public class TMP_FontAsset : ScriptableObject
+    {
+        public List<Glyph> glyphTable { get; set; }
+        public List<TMP_Character> characterTable { get; set; }
+        public Dictionary<uint, TMP_Character> characterLookupTable { get; set; }
+        public Texture2D atlasTexture { get { return null; } }
+        public Texture2D[] atlasTextures { get; set; }
+        public Material material { get; set; }
+        public FaceInfo faceInfo { get; set; }
+        public AtlasPopulationMode atlasPopulationMode { get; set; }
+        public float normalStyle { get { return 0f; } }
+        public float boldStyle { get { return 0f; } }
+        public static TMP_FontAsset CreateFontAsset(Font f) { return null; }
+        public static TMP_FontAsset CreateFontAsset(Font f, int s, int p, GlyphRenderMode r, int w, int h, AtlasPopulationMode m) { return null; }
+        public bool TryAddCharacters(uint[] c) { return true; }
+        public bool TryAddCharacters(uint[] c, out uint[] m) { m = null; return true; }
+        public void ReadFontAssetDefinition() {}
+    }
+    public class TMP_Settings
+    {
+        public static TMP_Settings instance { get { return null; } }
+        public static List<TMP_FontAsset> fallbackFontAssets { get { return null; } }
+    }
+    public class TMP_Text : Component
+    {
+        public string text { get; set; }
+        public TMP_FontAsset font { get; set; }
+        public void SetText(string sourceText) {}
+        public void SetText(string sourceText, bool syncTextInputBox) {}
+        public void ForceMeshUpdate() {}
+        public void ForceMeshUpdate(bool i) {}
+        public void SetAllDirty() {}
+    }
+    public class TextMeshProUGUI : TMP_Text {}
+    public static class ShaderUtilities
+    {
+        public static Shader ShaderRef_MobileSDF { get { return null; } }
+        public static int ID_MainTex = 1;
+        public static int ID_TextureWidth = 2;
+        public static int ID_TextureHeight = 3;
+        public static int ID_GradientScale = 4;
+        public static int ID_WeightNormal = 5;
+        public static int ID_WeightBold = 6;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            mono_dir = os.path.join(tmp, "Unity6Mono")
+            managed = os.path.join(mono_dir, "MyGame_Data", "Managed")
+            os.makedirs(managed)
+            with open(os.path.join(mono_dir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(mono_dir, "MyGame_Data", "globalgamemanagers"), "wb") as f:
+                f.write(build_unity_serialized_file_blob([], unity_version="6000.0.12f1", version=23))
+
+            fx_dir = os.path.dirname(csc)
+            for fx_dll in ("mscorlib.dll", "System.dll", "System.Core.dll"):
+                shutil.copy2(os.path.join(fx_dir, fx_dll), os.path.join(managed, fx_dll))
+            with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ")
+
+            core_cs = os.path.join(tmp, "Core.cs")
+            ui_cs = os.path.join(tmp, "UI.cs")
+            with open(core_cs, "w", encoding="utf-8") as f:
+                f.write(core_stub_cs)
+            with open(ui_cs, "w", encoding="utf-8") as f:
+                f.write(u6_ui_stub_cs)
+
+            core_dll = os.path.join(managed, "UnityEngine.CoreModule.dll")
+            ui_dll = os.path.join(managed, "UnityEngine.UI.dll")
+            p1 = subprocess.run([csc, "/nologo", "/target:library", f"/out:{core_dll}", core_cs], capture_output=True, text=True)
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+            p2 = subprocess.run([csc, "/nologo", "/target:library", f"/r:{core_dll}", f"/out:{ui_dll}", ui_cs], capture_output=True, text=True)
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertFalse(os.path.exists(os.path.join(managed, "Unity.TextMeshPro.dll")))
+
+            eng = UnityDetector().detect(mono_dir)
+            self.assertEqual(eng.scripting_backend, "Mono")
+            self.assertTrue(eng.has_ugui)
+            self.assertTrue(eng.has_tmp)
+
+            out_dll = os.path.join(managed, "ArabicRuntimeInjector.dll")
+            ok, msg = UnityInjector().compile_injector(eng, out_dll, include_input_utils=False)
+            self.assertTrue(ok, msg)
+            with open(out_dll, "rb") as f:
+                dll_bytes = f.read()
+            self.assertIn(b"Hook_TmpSetText", dll_bytes)
+            self.assertIn(b"EnsureTmpComponentArabicFallback", dll_bytes)
+
+            # Unity 6 IL2CPP with BepInEx/interop/UnityEngine.UI.dll only
+            il2cpp_dir = os.path.join(tmp, "Unity6Il2Cpp")
+            interop_dir = os.path.join(il2cpp_dir, "BepInEx", "interop")
+            os.makedirs(interop_dir)
+            os.makedirs(os.path.join(il2cpp_dir, "MyGame_Data", "il2cpp_data", "Metadata"))
+            with open(os.path.join(il2cpp_dir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(il2cpp_dir, "GameAssembly.dll"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            shutil.copy2(ui_dll, os.path.join(interop_dir, "UnityEngine.UI.dll"))
+
+            eng_il = UnityDetector().detect(il2cpp_dir)
+            self.assertEqual(eng_il.scripting_backend, "IL2CPP")
+            self.assertTrue(eng_il.has_ugui)
+            self.assertTrue(eng_il.has_tmp)
+
+    def test_il2cpp_bepinex6_and_melonloader_real_adapter_compilation(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe غير متوفر على هذا النظام")
+
+        bep_core_cs = r"""
+using System;
+namespace BepInEx
+{
+    [AttributeUsage(AttributeTargets.Class)]
+    public sealed class BepInPlugin : Attribute
+    {
+        public BepInPlugin(string guid, string name, string version) {}
+    }
+}
+"""
+        bep_il2cpp_cs = r"""
+namespace BepInEx.Unity.IL2CPP
+{
+    public abstract class BasePlugin
+    {
+        public abstract void Load();
+    }
+}
+"""
+        melon_modern_cs = r"""
+using System;
+namespace MelonLoader
+{
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed class MelonInfoAttribute : Attribute
+    {
+        public MelonInfoAttribute(Type type, string name, string version, string author) {}
+    }
+    public abstract class MelonMod
+    {
+        public virtual void OnInitializeMelon() {}
+        public virtual void OnUpdate() {}
+    }
+}
+"""
+        melon_legacy_cs = r"""
+using System;
+namespace MelonLoader
+{
+    [AttributeUsage(AttributeTargets.Assembly)]
+    public sealed class MelonInfoAttribute : Attribute
+    {
+        public MelonInfoAttribute(Type type, string name, string version, string author) {}
+    }
+    public abstract class MelonMod
+    {
+        public virtual void OnApplicationStart() {}
+        public virtual void OnUpdate() {}
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. BepInEx 6 IL2CPP
+            bep_game = os.path.join(tmp, "BepInExGame")
+            bep_core_dir = os.path.join(bep_game, "BepInEx", "core")
+            os.makedirs(bep_core_dir)
+            bep_core_cs_p = os.path.join(tmp, "BepCore.cs")
+            bep_il_cs_p = os.path.join(tmp, "BepIl2Cpp.cs")
+            with open(bep_core_cs_p, "w", encoding="utf-8") as f:
+                f.write(bep_core_cs)
+            with open(bep_il_cs_p, "w", encoding="utf-8") as f:
+                f.write(bep_il2cpp_cs)
+            bep_core_dll = os.path.join(bep_core_dir, "BepInEx.Core.dll")
+            bep_il_dll = os.path.join(bep_core_dir, "BepInEx.Unity.IL2CPP.dll")
+            self.assertEqual(subprocess.run([csc, "/nologo", "/target:library", f"/out:{bep_core_dll}", bep_core_cs_p], capture_output=True).returncode, 0)
+            self.assertEqual(subprocess.run([csc, "/nologo", "/target:library", f"/out:{bep_il_dll}", bep_il_cs_p], capture_output=True).returncode, 0)
+
+            eng_bep = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=bep_game,
+                architecture="x64",
+                scripting_backend="IL2CPP",
+                mod_loader="BepInEx",
+            )
+            bep_out = os.path.join(bep_game, "BepInEx", "plugins", "ArabicRuntimeInjector.dll")
+            ok_bep, msg_bep = UnityInjector().compile_il2cpp_injector(eng_bep, bep_out)
+            self.assertTrue(ok_bep, msg_bep)
+            with open(bep_out, "rb") as f:
+                bep_bytes = f.read()
+            self.assertIn(b"LingoForgeBepInExPlugin", bep_bytes)
+            self.assertIn(b"BepInEx.Unity.IL2CPP", bep_bytes)
+            self.assertIn(b"BepInPlugin", bep_bytes)
+
+            # Missing BepInEx core DLLs must fail cleanly rather than emit dead DLL
+            eng_bep_missing = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=os.path.join(tmp, "EmptyBepGame"),
+                architecture="x64",
+                scripting_backend="IL2CPP",
+                mod_loader="BepInEx",
+            )
+            ok_bm, _ = UnityInjector().compile_il2cpp_injector(eng_bep_missing, os.path.join(tmp, "dead_bep.dll"))
+            self.assertFalse(ok_bm)
+
+            # 2. MelonLoader modern (OnInitializeMelon) & legacy (OnApplicationStart)
+            for tag, ml_src, exp_sym in (
+                ("Modern", melon_modern_cs, b"OnInitializeMelon"),
+                ("Legacy", melon_legacy_cs, b"OnApplicationStart"),
+            ):
+                ml_game = os.path.join(tmp, f"MelonGame_{tag}")
+                ml_net6 = os.path.join(ml_game, "MelonLoader", "net6")
+                os.makedirs(ml_net6)
+                ml_cs_p = os.path.join(tmp, f"Melon_{tag}.cs")
+                with open(ml_cs_p, "w", encoding="utf-8") as f:
+                    f.write(ml_src)
+                ml_dll = os.path.join(ml_net6, "MelonLoader.dll")
+                self.assertEqual(subprocess.run([csc, "/nologo", "/target:library", f"/out:{ml_dll}", ml_cs_p], capture_output=True).returncode, 0)
+
+                eng_ml = EngineInfo(
+                    engine_name="Unity",
+                    supported=True,
+                    game_dir=ml_game,
+                    architecture="x64",
+                    scripting_backend="IL2CPP",
+                    mod_loader="MelonLoader",
+                )
+                ml_out = os.path.join(ml_game, "Mods", "ArabicRuntimeInjector.dll")
+                ok_ml, msg_ml = UnityInjector().compile_il2cpp_injector(eng_ml, ml_out)
+                self.assertTrue(ok_ml, msg_ml)
+                with open(ml_out, "rb") as f:
+                    ml_bytes = f.read()
+                self.assertIn(b"LingoForgeMelonMod", ml_bytes)
+                self.assertIn(b"MelonInfoAttribute", ml_bytes)
+                self.assertIn(exp_sym, ml_bytes)
+
+    def test_il2cpp_overload_disambiguation_prot_restore_and_gc_safety(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe غير متوفر على هذا النظام")
+
+        cs_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "injectors",
+                "unity_runtime",
+                "ArabicRuntimeInjector.cs",
+            )
+        )
+        with open(cs_path, "r", encoding="utf-8") as f:
+            src = f.read()
+
+        # UNITY-02: strict parameter-type overload disambiguation
+        for sym in (
+            "il2cpp_class_get_methods",
+            "il2cpp_method_get_param_count",
+            "il2cpp_method_get_param",
+            "FindMethodByParamTypesInHierarchy",
+            '"System.String", "System.Int32", "System.Int32", "System.Int32", null, "System.Int32", "System.Int32"',
+            '"UnityEngine.Font"',
+            '"System.String", "System.Int32"',
+        ):
+            self.assertIn(sym, src)
+
+        # UNITY-04: VirtualProtect error check + oldProt restoration + RestoreMethodInfoHook
+        self.assertIn("RestoreMethodInfoHook", src)
+        self.assertIn("if (!VirtualProtect(methodInfo, (UIntPtr)(uint)IntPtr.Size, 0x04u, out oldProt))", src)
+        self.assertIn("VirtualProtect(methodInfo, (UIntPtr)(uint)IntPtr.Size, oldProt, out dummy);", src)
+
+        # UNITY-06: GC pinning, write barrier, main-thread I2 invocation, concrete List<T> lookup
+        for sym in (
+            "il2cpp_gchandle_new",
+            "il2cpp_gchandle_free",
+            "il2cpp_gc_wbarrier_set_field",
+            "PinIl2CppObject",
+            "WriteIl2CppManagedRef",
+            "_objectGetClass(sourcesList)",
+            "_objectGetClass(termsList)",
+        ):
+            self.assertIn(sym, src)
+        self.assertNotIn("else if (_store.HasOverrides)\n                    {\n                        Il2CppNativeApi.ApplyNativeI2LocalizationOverrides", src)
+        self.assertIn("private delegate IntPtr Il2CppGcHandleNewDelegate", src)
+        self.assertIn("private delegate void Il2CppGcHandleFreeDelegate(IntPtr gchandle)", src)
+        self.assertIn("if (_hasUpdateTick && unchecked((uint)now - (uint)_lastUpdateTick) < 1000u)", src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            eng = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=tmp,
+                architecture="x64",
+                scripting_backend="IL2CPP",
+            )
+            out_dll = os.path.join(tmp, "ArabicRuntimeInjector_il2cpp.dll")
+            ok, msg = UnityInjector().compile_il2cpp_injector(eng, out_dll)
+            self.assertTrue(ok, msg)
+
+    def test_mono_trampoline_detour_live_execution_and_imgui_injected(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe غير متوفر على هذا النظام")
+
+        cs_path = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "injectors",
+                "unity_runtime",
+                "ArabicRuntimeInjector.cs",
+            )
+        )
+        with open(cs_path, "r", encoding="utf-8") as f:
+            cs_src = f.read()
+        self.assertIn("DoLabel_Injected", cs_src)
+        self.assertIn("DoButton_Injected", cs_src)
+        self.assertNotIn("BeginOriginalCall", cs_src)
+        self.assertNotIn("EndOriginalCall", cs_src)
+
+        unity_2018_stub_cs = r"""
+using System;
+namespace UnityEngine
+{
+    public enum HideFlags { None = 0, DontSave = 52, HideAndDontSave = 61 }
+    public struct Rect { public float x, y, width, height; }
+    public class Object
+    {
+        public HideFlags hideFlags { get; set; }
+        public string name { get; set; }
+        public int GetInstanceID() { return 1; }
+        public static void DontDestroyOnLoad(Object target) {}
+        public static void Destroy(Object obj) {}
+    }
+    public class Texture : Object {}
+    public class Component : Object { public GameObject gameObject { get { return null; } } }
+    public class Behaviour : Component {}
+    public class MonoBehaviour : Behaviour {}
+    public sealed class GameObject : Object
+    {
+        public GameObject(string name) {}
+        public bool activeInHierarchy { get { return true; } }
+        public T AddComponent<T>() where T : Component, new() { return new T(); }
+    }
+    public sealed class Camera : Behaviour {}
+    public static class Application
+    {
+        public static string dataPath { get { return string.Empty; } }
+        public static string streamingAssetsPath { get { return string.Empty; } }
+    }
+    public static class Time { public static int frameCount { get { return 1; } } }
+    public static class Resources
+    {
+        public static Object[] FindObjectsOfTypeAll(Type t) { return new Object[0]; }
+        public static Object GetBuiltinResource(Type t, string path) { return null; }
+    }
+    public sealed class Font : Object
+    {
+        public Font(string name) {}
+        public static Font CreateDynamicFontFromOSFont(string[] names, int size) { return null; }
+        public bool HasCharacter(char c) { return false; }
+    }
+    public sealed class TextMesh : Component { public string text { get; set; } public Font font { get; set; } }
+    public sealed class GUIContent
+    {
+        private static GUIContent s_Text = new GUIContent();
+        public GUIContent() {}
+        public GUIContent(string text) { this.text = text; }
+        public string text { get; set; }
+        public string tooltip { get; set; }
+        public static GUIContent Temp(string t) { s_Text.text = t; return s_Text; }
+    }
+    public sealed class GUIStyle { public Font font { get; set; } }
+    public sealed class GUISkin : Object
+    {
+        public Font font { get; set; }
+        public GUIStyle box { get; set; }
+        public GUIStyle label { get; set; }
+        public GUIStyle button { get; set; }
+        public GUIStyle toggle { get; set; }
+        public GUIStyle textField { get; set; }
+        public GUIStyle textArea { get; set; }
+        public GUIStyle window { get; set; }
+        public GUIStyle[] customStyles { get; set; }
+    }
+    public sealed class GUILayoutOption {}
+    public static class GUILayoutUtility { public static Rect GetRect(GUIContent c, GUIStyle s, GUILayoutOption[] o) { return new Rect(); } }
+    public static class GUILayout
+    {
+        public static bool DoButton(GUIContent c, GUIStyle s, GUILayoutOption[] o) { return false; }
+        public static void DoLabel(GUIContent c, GUIStyle s, GUILayoutOption[] o) {}
+        public static void DoBox(GUIContent c, GUIStyle s, GUILayoutOption[] o) {}
+    }
+    public static class GUI
+    {
+        public static GUISkin skin { get; set; }
+        public static void Label(Rect p, GUIContent c, GUIStyle s) {}
+        public static bool Button(Rect p, GUIContent c, GUIStyle s) { return false; }
+        public static void Box(Rect p, GUIContent c, GUIStyle s) {}
+        internal static void DoLabel(Rect p, GUIContent c, IntPtr s) {}
+        internal static void DoLabel_Injected(ref Rect p, GUIContent c, IntPtr s) {}
+        internal static bool DoButton(Rect p, GUIContent c, IntPtr s) { return false; }
+        internal static bool DoButton_Injected(ref Rect p, GUIContent c, IntPtr s) { return false; }
+    }
+}
+"""
+        trampoline_harness_cs = r"""
+using System;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using ArabicTranslatorRuntime;
+
+public sealed class DummyLabel
+{
+    public int CallCount;
+    public string LastValue;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public void SetText(string value)
+    {
+        Interlocked.Increment(ref CallCount);
+        LastValue = "ORIG:" + (value ?? string.Empty);
+    }
+}
+
+public static class DetourLiveTestMain
+{
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MEMORY_BASIC_INFORMATION
+    {
+        public IntPtr BaseAddress;
+        public IntPtr AllocationBase;
+        public uint AllocationProtect;
+        public IntPtr RegionSize;
+        public uint State;
+        public uint Protect;
+        public uint Type;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr VirtualQuery(IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, UIntPtr dwLength);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+
+    private static volatile int _guard;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Trampoline_SetText(DummyLabel self, string value)
+    {
+        _guard = 77;
+        if (_guard == 88)
+        {
+            throw new InvalidOperationException("Stub:" + (value ?? string.Empty) + (self == null ? "0" : "1"));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Hook_SetText(DummyLabel self, string value)
+    {
+        Trampoline_SetText(self, "[HOOK]" + value);
+    }
+
+    public static int Main()
+    {
+        if (!ManagedMethodDetour.IsSupportedDetourArchitecture())
+        {
+            Console.Error.WriteLine("Unsupported architecture reported");
+            return 2;
+        }
+
+        // Short-method guard: 0xC3 (ret) and 0x90 0xCC (nop; int3) must be rejected.
+        IntPtr shortMem = VirtualAlloc(IntPtr.Zero, new UIntPtr(64u), 0x3000u, 0x04u);
+        try
+        {
+            Marshal.WriteByte(shortMem, 0, 0xC3);
+            int copied;
+            if (ManagedMethodDetour.TryComputeRelocatablePrologueLength(shortMem, 12, IntPtr.Size == 8, out copied))
+            {
+                Console.Error.WriteLine("Short ret buffer should have been rejected");
+                return 3;
+            }
+            Marshal.WriteByte(shortMem, 0, 0x90);
+            Marshal.WriteByte(shortMem, 1, 0xCC);
+            if (ManagedMethodDetour.TryComputeRelocatablePrologueLength(shortMem, 12, IntPtr.Size == 8, out copied))
+            {
+                Console.Error.WriteLine("Short int3 buffer should have been rejected");
+                return 4;
+            }
+        }
+        finally
+        {
+            VirtualFree(shortMem, UIntPtr.Zero, 0x8000u);
+        }
+
+        MethodInfo mTarget = typeof(DummyLabel).GetMethod("SetText");
+        MethodInfo mHook = typeof(DetourLiveTestMain).GetMethod("Hook_SetText", BindingFlags.NonPublic | BindingFlags.Static);
+        MethodInfo mStub = typeof(DetourLiveTestMain).GetMethod("Trampoline_SetText", BindingFlags.NonPublic | BindingFlags.Static);
+        ManagedMethodDetour detour = ManagedMethodDetour.Install(mTarget, mHook, mStub, delegate(string m) { Console.WriteLine(m); });
+        if (detour == null || detour.TrampolinePtr == IntPtr.Zero)
+        {
+            Console.Error.WriteLine("ManagedMethodDetour.Install returned null");
+            return 5;
+        }
+
+        // Verify W^X: trampoline page is PAGE_EXECUTE_READ (0x20), NOT RWX (0x40).
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(detour.TrampolinePtr, out mbi, new UIntPtr((uint)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION)))) == IntPtr.Zero)
+        {
+            Console.Error.WriteLine("VirtualQuery failed");
+            return 6;
+        }
+        if (mbi.Protect != 0x20u)
+        {
+            Console.Error.WriteLine("Expected PAGE_EXECUTE_READ (0x20), got 0x" + mbi.Protect.ToString("X"));
+            return 7;
+        }
+
+        // Concurrent multi-threaded execution through trampoline (zero unpatch/repatch race).
+        DummyLabel shared = new DummyLabel();
+        Thread[] threads = new Thread[4];
+        for (int t = 0; t < threads.Length; t++)
+        {
+            int tid = t;
+            threads[t] = new Thread(delegate()
+            {
+                for (int i = 0; i < 100; i++)
+                {
+                    DummyLabel local = new DummyLabel();
+                    local.SetText("T" + tid + "_" + i);
+                    if (local.LastValue != "ORIG:[HOOK]T" + tid + "_" + i || local.CallCount != 1)
+                    {
+                        throw new InvalidOperationException("Unexpected value: " + local.LastValue);
+                    }
+                    shared.SetText("Shared");
+                }
+            });
+            threads[t].Start();
+        }
+        for (int t = 0; t < threads.Length; t++)
+        {
+            threads[t].Join();
+        }
+        if (shared.CallCount != 400 || shared.LastValue != "ORIG:[HOOK]Shared")
+        {
+            Console.Error.WriteLine("Unexpected shared CallCount=" + shared.CallCount + ", LastValue=" + shared.LastValue);
+            return 8;
+        }
+        Console.WriteLine("TRAMPOLINE_OK");
+        return 0;
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            managed = os.path.join(tmp, "U2018Game_Data", "Managed")
+            os.makedirs(managed)
+            fx_dir = os.path.dirname(csc)
+            for fx_dll in ("mscorlib.dll", "System.dll", "System.Core.dll"):
+                shutil.copy2(os.path.join(fx_dir, fx_dll), os.path.join(managed, fx_dll))
+
+            stub_cs_p = os.path.join(tmp, "Unity2018Stub.cs")
+            with open(stub_cs_p, "w", encoding="utf-8") as f:
+                f.write(unity_2018_stub_cs)
+            unity_dll = os.path.join(managed, "UnityEngine.dll")
+            p_stub = subprocess.run([csc, "/nologo", "/target:library", f"/out:{unity_dll}", stub_cs_p], capture_output=True, text=True)
+            self.assertEqual(p_stub.returncode, 0, p_stub.stdout + p_stub.stderr)
+
+            # Verify HAS_IMGUI compile against Unity 2018+ DoLabel_Injected / DoButton_Injected
+            eng = EngineInfo(
+                engine_name="Unity",
+                supported=True,
+                game_dir=tmp,
+                architecture="x64",
+                scripting_backend="Mono",
+                managed_dir=managed,
+            )
+            inj_dll = os.path.join(tmp, "ArabicRuntimeInjector.dll")
+            ok_inj, msg_inj = UnityInjector().compile_injector(eng, inj_dll, include_input_utils=False)
+            self.assertTrue(ok_inj, msg_inj)
+
+            # Compile and execute live W^X trampoline test harness
+            harness_cs_p = os.path.join(tmp, "DetourLiveTest.cs")
+            with open(harness_cs_p, "w", encoding="utf-8") as f:
+                f.write(trampoline_harness_cs)
+            exe_p = os.path.join(managed, "DetourLiveTest.exe")
+            p_exe = subprocess.run(
+                [
+                    csc,
+                    "/nologo",
+                    "/target:exe",
+                    "/main:DetourLiveTestMain",
+                    "/optimize+",
+                    "/noconfig",
+                    "/nostdlib",
+                    "/define:HAS_IMGUI",
+                    f"/r:{os.path.join(managed, 'mscorlib.dll')}",
+                    f"/r:{os.path.join(managed, 'System.dll')}",
+                    f"/r:{os.path.join(managed, 'System.Core.dll')}",
+                    f"/r:{unity_dll}",
+                    f"/out:{exe_p}",
+                    harness_cs_p,
+                    cs_path,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_exe.returncode, 0, p_exe.stdout + p_exe.stderr)
+            p_run = subprocess.run([exe_p], capture_output=True, text=True, timeout=30)
+            self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
+            self.assertIn("TRAMPOLINE_OK", p_run.stdout)
+
+    def test_unity6_addressables_catalog_bin_and_serialized_file_v23_typetree(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            unity_dir = os.path.join(tmp, "Unity6CatalogBinGame")
+            data_dir = os.path.join(unity_dir, "MyGame_Data")
+            managed = os.path.join(data_dir, "Managed")
+            aa_dir = os.path.join(data_dir, "StreamingAssets", "aa")
+            os.makedirs(managed)
+            os.makedirs(aa_dir)
+            with open(os.path.join(unity_dir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(managed, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ")
+
+            # Addressables 2.x binary catalog.bin with both ASCII and UTF-16LE entries
+            bin_payload = bytearray(b"BINCAT\x00\x01")
+            bin_payload.extend(b"\x20\x00\x00\x00{Runtime}/StandaloneWindows64/ui_text_en.bundle\x00")
+            bin_payload.extend(b"\x01\x00\x00")  # intentionally odd alignment before UTF-16LE
+            bin_payload.extend("Assets/Localization/dialogue_strings.bundle".encode("utf-16-le"))
+            bin_payload.extend(b"\x00\x00")
+            bin_payload.extend(b"Assets/Localization/dialogue_fr.bundle\x00")
+            bin_payload.extend(b"Assets/Art/hero_sprites.bundle\x00")
+            with open(os.path.join(aa_dir, "catalog.bin"), "wb") as f:
+                f.write(bytes(bin_payload))
+
+            eng = UnityDetector().detect(unity_dir)
+            self.assertIn("Addressables", eng.localization_systems)
+
+            cat_info = parse_addressables_catalog(eng)
+            self.assertIn("ui_text_en.bundle", cat_info.priority_bundles)
+            self.assertIn("dialogue_strings.bundle", cat_info.priority_bundles)
+            self.assertNotIn("dialogue_fr.bundle", cat_info.priority_bundles)
+            self.assertNotIn("hero_sprites.bundle", cat_info.priority_bundles)
+            self.assertEqual(cat_info.skip_bundles, set())
+
+            # SerializedFile v23 with enable_type_tree=True
+            ta_payload = _pack_aligned_string("Unity6Strings") + _pack_aligned_string(
+                json.dumps({"start": "Start Adventure", "options": "Graphics Options", "quit": "Exit Game"})
+            )
+            mb_payload = (
+                struct.pack("<iq", 0, 0)
+                + struct.pack("<i", 1)
+                + struct.pack("<iq", 0, 77)
+                + _pack_aligned_string("QuestDialogue")
+                + _pack_aligned_string("Welcome to the sky citadel.")
+                + _pack_aligned_string("Seek the lost relic.")
+            )
+            blob_v23 = build_unity_serialized_file_blob(
+                [(1, 49, ta_payload), (2, 114, mb_payload)],
+                unity_version="6000.0.12f1",
+                version=23,
+                enable_type_tree=True,
+            )
+            self.assertIn(b"mhtt", blob_v23)
+            path_v23 = os.path.join(data_dir, "resources_v23.assets")
+            with open(path_v23, "wb") as f:
+                f.write(blob_v23)
+
+            idx = parse_serialized_file_index_from_file(path_v23)
+            self.assertIsNotNone(idx)
+            self.assertEqual(idx.version, 23)
+            self.assertEqual(len(idx.objects), 2)
+
+            blocks = extract_assets_localization_blocks(path_v23)
+            vals = {v for b in blocks for _, _, v in b.entries}
+            self.assertIn("Start Adventure", vals)
+            self.assertIn("Welcome to the sky citadel.", vals)
+
+            # Corrupting "mhtt" magic in v23 TypeTreeNodeInfoHandler must reject safely (return None)
+            bad_v23_path = os.path.join(data_dir, "resources_v23_bad_magic.assets")
+            with open(bad_v23_path, "wb") as f:
+                f.write(blob_v23.replace(b"mhtt", b"xxxx", 1))
+            self.assertIsNone(parse_serialized_file_index_from_file(bad_v23_path))
+
+
+class HollowKnightAndLegacyTmpRegressionTests(unittest.TestCase):
+    """اختبارات انحدار لحل مشاكل Hollow Knight (تقسيم الصفحات، تصفية اللغات، PlayMaker، المسح على مرحلتين، وLegacy TMP)."""
+
+    def test_shaper_preserves_page_and_br_order_and_override_splits_pages(self) -> None:
+        from arabic.shaper import bidi_line_visual
+        from formats.assets_override_handler import _add_source_mapping
+
+        src = "الصفحة الأولى<page>الصفحة الثانية<br><br/>الصفحة الثالثة<hpage>النهاية"
+        shaped = process_text(src)
+        parts = shaped.split("<page>")
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0], bidi_line_visual("الصفحة الأولى"))
+        sub_br = parts[1].split("<br>")
+        self.assertEqual(len(sub_br), 2)
+        self.assertEqual(sub_br[0], bidi_line_visual("الصفحة الثانية"))
+        sub_br2 = sub_br[1].split("<br/>")
+        self.assertEqual(len(sub_br2), 2)
+        sub_hpage = sub_br2[1].split("<hpage>")
+        self.assertEqual(sub_hpage[0], bidi_line_visual("الصفحة الثالثة"))
+        self.assertEqual(sub_hpage[1], bidi_line_visual("النهاية"))
+
+        wrapped_src = "<color=#FF0000>سطر أول<br>سطر ثان</color>"
+        wrapped_shaped = process_text(wrapped_src)
+        self.assertTrue(wrapped_shaped.startswith("<color=#FF0000>"))
+        self.assertTrue(wrapped_shaped.endswith("</color>"))
+        inner_parts = wrapped_shaped[len("<color=#FF0000>") : -len("</color>")].split("<br>")
+        self.assertEqual(inner_parts[0], bidi_line_visual("سطر أول"))
+        self.assertEqual(inner_parts[1], bidi_line_visual("سطر ثان"))
+
+        by_source = {}
+        _add_source_mapping(by_source, "Page one<page>Page two", "أول<page>ثان")
+        self.assertEqual(by_source.get("Page one"), "أول")
+        self.assertEqual(by_source.get("Page two"), "ثان")
+
+        _add_source_mapping(by_source, "Line one.<br> Line two.", "سطر أول<br>سطر ثان")
+        self.assertEqual(by_source.get("Line one."), "سطر أول")
+        self.assertEqual(by_source.get("Line two."), "سطر ثان")
+
+    def test_finalize_primary_blocks_and_non_text_monoscript_filters(self) -> None:
+        from engines.unity.assets_extractor import (
+            AssetLocalizationBlock,
+            _finalize_primary_blocks,
+            _is_non_text_monoscript,
+        )
+
+        self.assertTrue(_is_non_text_monoscript(("PlayMakerFSM", "", "Assembly-CSharp")))
+        self.assertTrue(_is_non_text_monoscript(("tk2dSprite", "", "Assembly-CSharp")))
+        self.assertTrue(_is_non_text_monoscript(("LocalizationSettings", "", "Assembly-CSharp")))
+        self.assertTrue(_is_non_text_monoscript(("FsmState", "HutongGames.PlayMaker", "PlayMaker")))
+        self.assertFalse(_is_non_text_monoscript(("DialogueBox", "", "Assembly-CSharp")))
+
+        blocks = [
+            AssetLocalizationBlock("r.assets", "EN_MainMenu", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "EN_Elderbug", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "ES_Elderbug", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "FR_MainMenu", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "DE_Ghosts", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "BP_Prompts", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "SC_UI", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "JP_UI", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "Notes_Elderbug", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "Word Count_Titles", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "OLD ZH_UI", "TextAsset:xml", []),
+            AssetLocalizationBlock("r.assets", "UGUI_resources", "UGUI:Text", []),
+        ]
+        filtered = _finalize_primary_blocks(blocks)
+        names = [b.block_name for b in filtered]
+        self.assertEqual(names, ["EN_MainMenu", "EN_Elderbug", "UGUI_resources"])
+
+        # Non-prefixed games without EN_* blocks keep neutral TextAssets & dev-looking neutral names
+        neutral_blocks = [
+            AssetLocalizationBlock("r.assets", "Dialogues", "TextAsset:json", []),
+            AssetLocalizationBlock("r.assets", "Notes_Guide", "TextAsset:txt", []),
+            AssetLocalizationBlock("r.assets", "French", "TextAsset:json", []),
+        ]
+        neutral_filtered = _finalize_primary_blocks(neutral_blocks)
+        self.assertEqual([b.block_name for b in neutral_filtered], ["Dialogues", "Notes_Guide"])
+
+    def test_two_phase_priority_scan_skips_scenes_when_centralized_db_present(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def _make_two_phase_game(name: str, resources_count: int) -> str:
+                gdir = os.path.join(tmp, name)
+                ddir = os.path.join(gdir, "MyGame_Data")
+                mdir = os.path.join(ddir, "Managed")
+                os.makedirs(mdir)
+                with open(os.path.join(gdir, "MyGame.exe"), "wb") as f:
+                    f.write(_make_minimal_x64_pe())
+                with open(os.path.join(mdir, "Assembly-CSharp.dll"), "wb") as f:
+                    f.write(b"MZ")
+
+                # resources.assets with centralized TextAsset JSON
+                entries_dict = {
+                    f"k_{i}": f"Welcome traveler number {i} to the ancient hollow kingdom."
+                    for i in range(resources_count)
+                }
+                entries_dict.update(
+                    {
+                        "new_game": "New Game",
+                        "continue": "Continue",
+                        "options": "Options",
+                        "settings": "Settings",
+                        "audio": "Audio",
+                        "graphics": "Graphics",
+                        "save": "Save",
+                        "load": "Load",
+                        "quit": "Quit",
+                        "exit": "Exit",
+                        "credits": "Credits",
+                    }
+                )
+                res_blob = build_unity_serialized_file_blob(
+                    [
+                        (
+                            1,
+                            49,
+                            _pack_aligned_string("EN_Strings")
+                            + _pack_aligned_string(json.dumps(entries_dict)),
+                        )
+                    ]
+                )
+                with open(os.path.join(ddir, "resources.assets"), "wb") as f:
+                    f.write(res_blob)
+
+                # Create 35 level files (level0..level34)
+                for lvl in range(35):
+                    lvl_blob = build_unity_serialized_file_blob(
+                        [
+                            (
+                                10 + lvl,
+                                114,
+                                struct.pack("<iq", 0, 0)
+                                + struct.pack("<i", 1)
+                                + struct.pack("<iq", 0, 99)
+                                + _pack_aligned_string(f"RoomDialogue_{lvl}")
+                                + _pack_aligned_string(f"Ancient inscription inside chamber {lvl}.")
+                                + _pack_aligned_string(f"Proceed carefully through gate {lvl}.")
+                                + _pack_aligned_string(f"Beware the lurking guardian {lvl}."),
+                            )
+                        ]
+                    )
+                    with open(os.path.join(ddir, f"level{lvl}"), "wb") as f:
+                        f.write(lvl_blob)
+                return gdir
+
+            g_central = _make_two_phase_game("CentralizedGame", 120)
+            eng_c = UnityDetector().detect(g_central)
+            cands_c, _ = UnityLanguageScanner().scan(eng_c, deep_scan=True)
+            rels_c = {c.relative_path.replace("\\", "/") for c in cands_c}
+            self.assertIn("MyGame_Data/resources.assets", rels_c)
+            self.assertIn("MyGame_Data/level0", rels_c)
+            self.assertNotIn("MyGame_Data/level15", rels_c)
+            self.assertNotIn("MyGame_Data/level34", rels_c)
+
+            g_small = _make_two_phase_game("NoCentralizedGame", 5)
+            eng_s = UnityDetector().detect(g_small)
+            cands_s, _ = UnityLanguageScanner().scan(eng_s, deep_scan=True)
+            rels_s = {c.relative_path.replace("\\", "/") for c in cands_s}
+            self.assertIn("MyGame_Data/level15", rels_s)
+            self.assertIn("MyGame_Data/level34", rels_s)
+
+    def test_has_textcore_without_use_tmp_compiles_legacy_tmp_support(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "LegacyTmpGame")
+            ddir = os.path.join(gdir, "MyGame_Data")
+            mdir = os.path.join(ddir, "Managed")
+            os.makedirs(mdir)
+            with open(os.path.join(gdir, "MyGame.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+
+            mscorlib = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\mscorlib.dll"
+            sys_dll = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.dll"
+            sys_core = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.Core.dll"
+            for src in (mscorlib, sys_dll, sys_core):
+                if os.path.isfile(src):
+                    shutil.copy2(src, os.path.join(mdir, os.path.basename(src)))
+
+            core_cs = os.path.join(tmp, "UnityEngine.CoreModule.cs")
+            with open(core_cs, "w", encoding="utf-8") as f:
+                f.write(
+                    """
+namespace UnityEngine {
+    public enum HideFlags { None = 0, DontSave = 52, HideAndDontSave = 61 }
+    public enum RuntimeInitializeLoadType { AfterSceneLoad = 0 }
+    public enum TextureFormat { Alpha8 = 1 }
+    public struct Color32 { public byte r, g, b, a; }
+    public sealed class RuntimeInitializeOnLoadMethodAttribute : System.Attribute {
+        public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType t) {}
+    }
+    public class Object {
+        public string name { get; set; }
+        public HideFlags hideFlags { get; set; }
+        public int GetInstanceID() { return 1; }
+        public static void DontDestroyOnLoad(Object o) {}
+        public static void Destroy(Object o) {}
+    }
+    public class ScriptableObject : Object {
+        public static ScriptableObject CreateInstance(System.Type t) { return null; }
+        public static T CreateInstance<T>() where T : ScriptableObject { return default(T); }
+    }
+    public class Component : Object {
+        public GameObject gameObject { get { return null; } }
+        public Component transform { get { return this; } }
+    }
+    public class MonoBehaviour : Component {}
+    public class GameObject : Object {
+        public GameObject(string n) {}
+        public bool activeInHierarchy { get { return true; } }
+        public T AddComponent<T>() where T : Component { return default(T); }
+    }
+    public class Camera : Component {
+        public static System.Action<Camera> onPreRender;
+    }
+    public class Application {
+        public static string dataPath { get { return ""; } }
+        public static string streamingAssetsPath { get { return ""; } }
+        public static event System.Action onBeforeRender;
+    }
+    public class Time { public static int frameCount { get { return 1; } } }
+    public class Resources {
+        public static Object[] FindObjectsOfTypeAll(System.Type t) { return new Object[0]; }
+        public static T[] FindObjectsOfTypeAll<T>() where T : Object { return new T[0]; }
+        public static Object GetBuiltinResource(System.Type t, string path) { return null; }
+    }
+    public class Font : Object {
+        public Font(string n) {}
+        public string[] fontNames { get; set; }
+        public bool HasCharacter(char c) { return false; }
+        public void RequestCharactersInTexture(string s) {}
+        public static Font CreateDynamicFontFromOSFont(string[] n, int s) { return null; }
+    }
+    public class Texture : Object {}
+    public class Texture2D : Texture {
+        public Texture2D(int w, int h, TextureFormat fmt, bool mip) {}
+        public void SetPixels32(Color32[] cols) {}
+        public void Apply(bool mips, bool makeNoLongerReadable) {}
+    }
+    public class Shader : Object {
+        public static Shader Find(string name) { return null; }
+    }
+    public class Material : Object {
+        public Shader shader { get { return null; } }
+        public Material(Shader s) {}
+        public void SetTexture(string name, Texture t) {}
+        public void SetFloat(string name, float v) {}
+    }
+    public class Input {
+        public static bool anyKey { get { return false; } }
+        public static bool anyKeyDown { get { return false; } }
+        public static bool GetKeyDown(KeyCode k) { return false; }
+        public static bool GetKeyUp(KeyCode k) { return false; }
+        public static bool GetKey(KeyCode k) { return false; }
+        public static float GetAxis(string n) { return 0f; }
+    }
+    public enum KeyCode { None = 0 }
+}
+"""
+                )
+            tc_cs = os.path.join(tmp, "UnityEngine.TextCoreModule.cs")
+            with open(tc_cs, "w", encoding="utf-8") as f:
+                f.write(
+                    """
+using System.Collections.Generic;
+using UnityEngine;
+namespace UnityEngine.TextCore {
+    public struct FaceInfo {
+        public int pointSize { get; set; }
+        public float ascentLine { get; set; }
+        public float descentLine { get; set; }
+        public float lineHeight { get; set; }
+        public float capLine { get; set; }
+    }
+    public struct GlyphRect {
+        public int x { get; set; }
+        public int y { get; set; }
+        public int width { get; set; }
+        public int height { get; set; }
+        public GlyphRect(int x, int y, int w, int h) : this() { this.x = x; this.y = y; width = w; height = h; }
+    }
+    public struct GlyphMetrics {
+        public float horizontalBearingX { get; set; }
+        public float horizontalBearingY { get; set; }
+        public float horizontalAdvance { get; set; }
+    }
+    public class Glyph {
+        public uint index { get; set; }
+        public int atlasIndex { get; set; }
+        public GlyphRect glyphRect { get; set; }
+        public GlyphMetrics metrics { get; set; }
+    }
+}
+namespace UnityEngine.TextCore.LowLevel {
+    public enum FontEngineError { Success = 0 }
+    public enum GlyphPackingMode { BestShortSideFit = 0 }
+    public enum GlyphRenderMode { SDFAA = 4165 }
+    public static class FontEngine {
+        public static FontEngineError InitializeFontEngine() { return FontEngineError.Success; }
+        public static FontEngineError LoadFontFace(string p, int s) { return FontEngineError.Success; }
+        public static FontEngineError LoadFontFace(byte[] b, int s) { return FontEngineError.Success; }
+        public static UnityEngine.TextCore.FaceInfo GetFaceInfo() { return new UnityEngine.TextCore.FaceInfo(); }
+        public static void ResetAtlasTexture(Texture2D t) {}
+        public static bool TryGetGlyphIndex(uint u, out uint g) { g = 0; return false; }
+        public static bool TryAddGlyphToTexture(uint g, int pad, GlyphPackingMode pm, List<UnityEngine.TextCore.GlyphRect> fr, List<UnityEngine.TextCore.GlyphRect> ur, GlyphRenderMode rm, Texture2D t, out UnityEngine.TextCore.Glyph gl) { gl = null; return false; }
+    }
+}
+"""
+                )
+
+            core_dll = os.path.join(mdir, "UnityEngine.CoreModule.dll")
+            tc_dll = os.path.join(mdir, "UnityEngine.TextCoreModule.dll")
+            subprocess.run(
+                [csc, "/nologo", "/target:library", "/noconfig", "/nostdlib", f"/r:{os.path.join(mdir, 'mscorlib.dll')}", f"/out:{core_dll}", core_cs],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [csc, "/nologo", "/target:library", "/noconfig", "/nostdlib", f"/r:{os.path.join(mdir, 'mscorlib.dll')}", f"/r:{core_dll}", f"/out:{tc_dll}", tc_cs],
+                check=True,
+                capture_output=True,
+            )
+            with open(os.path.join(mdir, "Assembly-CSharp.dll"), "wb") as f:
+                f.write(b"MZ_LegacyTMP_Embedded")
+
+            engine = UnityDetector().detect(gdir)
+            out_inj = os.path.join(tmp, "ArabicRuntimeInjector.dll")
+            ok, msg = UnityInjector().compile_injector(engine, out_inj)
+            self.assertTrue(ok, msg)
+            self.assertTrue(os.path.isfile(out_inj))
+            with open(out_inj, "rb") as f:
+                raw_inj = f.read()
+            self.assertIn(b"BuildLegacyTmpArabicFontAsset", raw_inj)
+            self.assertIn(b"ApplyM2HLocalizationOverrides", raw_inj)
+
+    def test_rtl_wrapper_preserves_page_and_br_tags_across_lines(self) -> None:
+        csc = find_csc_compiler()
+        if not csc:
+            self.skipTest("csc.exe not available")
+
+        root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        inj_cs = os.path.join(root_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+
+        harness_cs = r"""
+using System;
+using System.Text.RegularExpressions;
+using ArabicTranslatorRuntime;
+
+public static class RtlPageTagTestMain
+{
+    private static void AssertTrue(bool cond, string msg)
+    {
+        if (!cond) throw new Exception("ASSERT FAILED: " + msg);
+    }
+
+    private static float MonospaceMeasure(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return 0f;
+        string stripped = Regex.Replace(s, @"\[(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}|-)\]|</?[A-Za-z][^<>]*>", "");
+        return stripped.Length * 10f;
+    }
+
+    public static void Main(string[] args)
+    {
+        // Hollow Knight TUT_TAB_02-style multi-page Arabic lore text with <br> and <page>.
+        string page1Part1 = "\uFE94\uFEE4\uFECB\uFEDF\uFE8D \uFE8D\uFEDF\uFEAA\uFEAE\uFE8D\uFEE7\uFE94 \uFE94\uFECC\uFEE7\uFEDF\uFE8D";
+        string page1Part2 = ".\uFED5\uFEDF\uFE8E\uFEDB\uFEDF\uFE8D\uFEED \uFEDB\uFEDF\uFEE4\uFEDF\uFE8D \uFEBD\uFEAE\uFE83 \uFEDF\uFEA8\uFEAA\uFE97 \uFE94\uFE98\uFED8\uFEE7\uFEDF\uFE8D \uFEEB\uFEAB\uFEEB \uFEAA\uFECC\uFE91";
+        string page2Body = ".\uFE94\uFEF3\uFEAA\uFE91\uFEF7\uFE8D \uFE94\uFEDB\uFEDF\uFEE4\uFEE4\uFEDF\uFE8D \u060C\uFE94\uFEAA\uFEF3\uFEA3\uFEED\uFEDF\uFE8D\uFEED \uFE94\uFEAD\uFEF3\uFEA7\uFEF7\uFE8D \uFE94\uFEAD\uFE8E\uFEBF\uFEA3\uFEDF\uFE8D \uFEF0\uFEDF\uFECC \uFEAA\uFEEB\uFEB7\uFE8D";
+        string lore = page1Part1 + "<br><br>" + page1Part2 + "<br><page>" + page2Body + "<br><br>Hallownest";
+
+        string wrapped = RtlLineWrapper.WrapText(lore, 180f, MonospaceMeasure);
+        AssertTrue(!wrapped.Contains("</page>"), "no-closing-page-tag=" + wrapped);
+        AssertTrue(!wrapped.Contains("</hpage>"), "no-closing-hpage-tag=" + wrapped);
+        AssertTrue(!wrapped.Contains("</br>"), "no-closing-br-tag=" + wrapped);
+        AssertTrue(wrapped.Contains("<br><br>"), "preserves-double-br=" + wrapped);
+        AssertTrue(wrapped.Contains("<br><page>"), "preserves-br-page=" + wrapped);
+        AssertTrue(wrapped.EndsWith("<br><br>Hallownest"), "preserves-trailing-en-after-br=" + wrapped);
+
+        int pageSepIdx = wrapped.IndexOf("<br><page>", StringComparison.Ordinal);
+        string p1Wrapped = wrapped.Substring(0, pageSepIdx);
+        string p2Wrapped = wrapped.Substring(pageSepIdx + "<br><page>".Length);
+        AssertTrue(p1Wrapped.Contains("<br><br>"), "p1-keeps-internal-br=" + p1Wrapped);
+        AssertTrue(p2Wrapped.Contains("\uFEAA\uFEEB\uFEB7\uFE8D") && !p1Wrapped.Contains("\uFEAA\uFEEB\uFEB7\uFE8D"), "page2-stays-on-page2=" + wrapped);
+        AssertTrue(p2Wrapped.Contains("\n"), "page2-still-wraps-long-arabic=" + p2Wrapped);
+        AssertTrue(RtlLineWrapper.WrapText(wrapped, 180f, MonospaceMeasure) == wrapped, "page-wrap-idempotent");
+
+        // Also test <hpage>, <br/>, and uppercase <PAGE> separators + inline <color=red> inside one page.
+        string mixedTags = "<color=red>" + page2Body + "</color><br/><hpage>" + page1Part2 + "<PAGE>End";
+        string wrappedMixed = RtlLineWrapper.WrapText(mixedTags, 180f, MonospaceMeasure);
+        AssertTrue(!wrappedMixed.Contains("</page>") && !wrappedMixed.Contains("</PAGE>"), "no-close-page=" + wrappedMixed);
+        AssertTrue(!wrappedMixed.Contains("</hpage>"), "no-close-hpage=" + wrappedMixed);
+        AssertTrue(wrappedMixed.Contains("<br/><hpage>"), "keeps-br-slash-hpage=" + wrappedMixed);
+        AssertTrue(wrappedMixed.EndsWith("<PAGE>End"), "keeps-uppercase-PAGE=" + wrappedMixed);
+
+        Console.WriteLine("RTL_PAGE_TAG_CHECKS_PASSED");
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            driver_cs = os.path.join(tmp, "RtlPageTagTestMain.cs")
+            with open(driver_cs, "w", encoding="utf-8") as f:
+                f.write(harness_cs)
+            exe_path = os.path.join(tmp, "RtlPageTagTest.exe")
+            p_comp = subprocess.run(
+                [
+                    csc,
+                    "/nologo",
+                    "/target:exe",
+                    "/main:RtlPageTagTestMain",
+                    "/define:IL2CPP_BACKEND",
+                    f"/out:{exe_path}",
+                    inj_cs,
+                    driver_cs,
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(p_comp.returncode, 0, p_comp.stdout + p_comp.stderr)
+            p_run = subprocess.run([exe_path], capture_output=True, text=True)
+            self.assertEqual(p_run.returncode, 0, p_run.stdout + p_run.stderr)
+            self.assertIn("RTL_PAGE_TAG_CHECKS_PASSED", p_run.stdout)
 
 
 if __name__ == "__main__":

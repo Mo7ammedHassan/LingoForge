@@ -180,6 +180,11 @@ def main(argv=None) -> int:
             action="store_true",
             help="تعطيل قاموس مصطلحات الألعاب التلقائي (باستثناء --glossary إن مُرّر)",
         )
+        sp.add_argument(
+            "--clear-cache",
+            action="store_true",
+            help="حذف كاش الترجمة المحفوظ مسبقاً وإعادة الترجمة من الصفر",
+        )
 
     args = parser.parse_args(argv)
     if args.command in (None, "gui"):
@@ -207,42 +212,45 @@ def main(argv=None) -> int:
         return 0 if report.success else 1
 
     if args.command == "scan-worker":
-        def _emit(stage: str, detail: str) -> None:
-            print(
-                json.dumps(
-                    {"type": "status", "stage": stage, "detail": detail},
-                    ensure_ascii=False,
-                ),
-                flush=True,
-            )
+        proto_out = sys.stdout
+        emit_lock = threading.Lock()
 
+        def _emit_scan_json(payload: dict) -> None:
+            line = json.dumps(payload, ensure_ascii=False)
+            with emit_lock:
+                try:
+                    proto_out.write(line + "\n")
+                    proto_out.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    pass
+
+        def _emit(stage: str, detail: str) -> None:
+            _emit_scan_json({"type": "status", "stage": stage, "detail": detail})
+
+        sys.stdout = sys.stderr
         try:
             report = pipeline.scan(args.game_dir, status_cb=_emit)
-            print(
-                json.dumps(
-                    {"type": "done", "report": report.to_dict()},
-                    ensure_ascii=False,
-                ),
-                flush=True,
-            )
+            _emit_scan_json({"type": "done", "report": report.to_dict()})
             return 0
         except Exception as exc:
-            print(
-                json.dumps(
-                    {"type": "error", "message": str(exc)},
-                    ensure_ascii=False,
-                ),
-                flush=True,
-            )
+            _emit_scan_json({"type": "error", "message": str(exc)})
             return 1
+        finally:
+            sys.stdout = proto_out
 
     if args.command == "translate-worker":
+        proto_out = sys.stdout
         cancel_ev = threading.Event()
         emit_lock = threading.Lock()
 
         def _emit_json(payload: dict) -> None:
+            line = json.dumps(payload, ensure_ascii=False)
             with emit_lock:
-                print(json.dumps(payload, ensure_ascii=False), flush=True)
+                try:
+                    proto_out.write(line + "\n")
+                    proto_out.flush()
+                except (BrokenPipeError, OSError, ValueError):
+                    cancel_ev.set()
 
         def _emit_status(stage: str, detail: str) -> None:
             _emit_json({"type": "status", "stage": stage, "detail": detail})
@@ -261,6 +269,7 @@ def main(argv=None) -> int:
 
         threading.Thread(target=_watch_stdin, daemon=True).start()
 
+        sys.stdout = sys.stderr
         try:
             report = pipeline.translate(
                 args.game_dir,
@@ -269,6 +278,7 @@ def main(argv=None) -> int:
                 progress_cb=_emit_progress,
                 cancel_event=cancel_ev,
                 status_cb=_emit_status,
+                clear_cache=getattr(args, "clear_cache", False),
             )
             _emit_json({"type": "done", "report": report.to_dict()})
             if getattr(report, "interrupted", False):
@@ -277,6 +287,8 @@ def main(argv=None) -> int:
         except Exception as exc:
             _emit_json({"type": "error", "message": str(exc)})
             return 1
+        finally:
+            sys.stdout = proto_out
 
     if args.command == "translate":
         def _progress(cur: int, total: int) -> None:
@@ -288,6 +300,7 @@ def main(argv=None) -> int:
                 dry_run=args.dry_run,
                 skip_inject=args.skip_inject,
                 progress_cb=_progress,
+                clear_cache=getattr(args, "clear_cache", False),
             )
         except KeyboardInterrupt:
             print("\n[إيقاف آمن] تم حفظ التقدم المكتمل على القرص ولم تُعدّل ملفات اللعبة.")
@@ -351,11 +364,16 @@ def main(argv=None) -> int:
         def _cap_progress(cur: int, total: int) -> None:
             print(f"جاري ترجمة الملتقطات: الدفعة {cur} / {total}...")
 
-        report = pipeline.translate_captured_texts(
-            args.game_dir,
-            skip_inject=args.skip_inject,
-            progress_cb=_cap_progress,
-        )
+        try:
+            report = pipeline.translate_captured_texts(
+                args.game_dir,
+                skip_inject=args.skip_inject,
+                progress_cb=_cap_progress,
+                clear_cache=getattr(args, "clear_cache", False),
+            )
+        except KeyboardInterrupt:
+            print("\n[إيقاف آمن] تم إيقاف ترجمة النصوص الملتقطة بأمان.")
+            return 130
         _print_scan_report(report)
         if report.stats:
             st = report.stats
@@ -363,6 +381,8 @@ def main(argv=None) -> int:
                 f"\nالنصوص الملتقطة المترجمة: {st.translatable_keys} / {st.total_keys} "
                 f"(من القاموس: {st.glossary_hits})"
             )
+        if getattr(report, "interrupted", False):
+            return 130
         return 0 if report.success else 1
 
     return 1

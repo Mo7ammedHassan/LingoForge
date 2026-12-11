@@ -2,19 +2,199 @@
 """إدارة النسخ الاحتياطي الآمن والاسترجاع مع التحقق من بصمة SHA-256 ومنع إفساد الأصل."""
 
 from datetime import datetime, timezone
+import ctypes
+import errno
 import hashlib
 import json
 import os
 import re
 import shutil
 import stat
+import sys
+import threading
+import time
+import uuid
 from typing import Dict, List, Optional, Tuple
 
 
 ARABIC_CHARS_RE = re.compile(r"[\u0600-\u06FF\uFE70-\uFEFF]")
-TEXT_EXTENSIONS = {".json", ".csv", ".tsv", ".xml", ".ini", ".po", ".pot", ".txt", ".bytes", ".yaml", ".yml"}
+TEXT_EXTENSIONS = {".json", ".csv", ".tsv", ".xml", ".ini", ".po", ".pot", ".txt", ".bytes", ".yaml", ".yml", ".rpy"}
 COMMIT_TMP_SUFFIX = ".arabic_commit.tmp"
 RESTORE_TMP_SUFFIX = ".restore.tmp"
+
+_PROCESS_LOCK_GUARD = threading.Lock()
+_PROCESS_LOCK_REFCNTS: Dict[Tuple[str, int], Tuple[int, int]] = {}
+
+
+def _make_unique_tmp_path(abs_dst: str, tmp_suffix: str) -> str:
+    """توليد مسار ملف مؤقت فريد (PID + UUID) مع الحفاظ على اللاحقة المتوقعة للتنظيف."""
+    return f"{abs_dst}.{os.getpid()}.{uuid.uuid4().hex[:8]}{tmp_suffix}"
+
+
+def _is_transient_windows_lock_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (5, 32, 33):
+        return True
+    return getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM)
+
+
+def _replace_with_retry(src: str, dst: str, max_attempts: int = 5) -> None:
+    """استبدال ذري مع إعادة محاولة قصيرة لأقفال ويندوز العابرة (Defender/OneDrive)."""
+    last_exc: Optional[OSError] = None
+    for attempt in range(max_attempts):
+        try:
+            _ensure_writable_if_exists(dst)
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not _is_transient_windows_lock_error(exc) or attempt + 1 >= max_attempts:
+                raise
+            last_exc = exc
+            time.sleep(0.05 * (2 ** attempt))
+    if last_exc is not None:
+        raise last_exc
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_proc = kernel32.OpenProcess
+            open_proc.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            open_proc.restype = ctypes.c_void_p
+            get_exit_code = kernel32.GetExitCodeProcess
+            get_exit_code.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            get_exit_code.restype = ctypes.c_int
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [ctypes.c_void_p]
+            close_handle.restype = ctypes.c_int
+
+            handle = open_proc(0x1000, 0, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                return err == 5  # ERROR_ACCESS_DENIED => process exists
+            try:
+                exit_code = ctypes.c_ulong(0)
+                ok = get_exit_code(handle, ctypes.byref(exit_code))
+                if not ok:
+                    return True
+                return exit_code.value == 259  # STILL_ACTIVE
+            finally:
+                close_handle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class GameProcessLock:
+    """قفل متزامن لكل مجلد لعبة لمنع تشغيل عمليتي تعريب متداخلتين على نفس اللعبة."""
+
+    LOCK_FILENAME = "process.lock"
+
+    def __init__(self, game_dir: str) -> None:
+        self.game_dir = os.path.abspath(game_dir)
+        self._lock_key = (os.path.normcase(self.game_dir), os.getpid())
+        self.lock_path = os.path.join(
+            BackupManager.get_state_dir(self.game_dir), self.LOCK_FILENAME
+        )
+        self._acquired = False
+
+    def __enter__(self) -> "GameProcessLock":
+        tid = threading.get_ident()
+        with _PROCESS_LOCK_GUARD:
+            cur_entry = _PROCESS_LOCK_REFCNTS.get(self._lock_key)
+            if cur_entry is not None:
+                owner_tid, cur_cnt = cur_entry
+                if owner_tid != tid:
+                    raise RuntimeError(
+                        f"توجد جلسة تعريب أخرى نشطة حالياً على نفس مجلد اللعبة (TID={owner_tid})."
+                    )
+                _PROCESS_LOCK_REFCNTS[self._lock_key] = (tid, cur_cnt + 1)
+                self._acquired = True
+                return self
+
+            os.makedirs(os.path.dirname(self.lock_path), exist_ok=True)
+            for _ in range(6):
+                try:
+                    fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    try:
+                        payload = json.dumps(
+                            {
+                                "pid": os.getpid(),
+                                "tid": tid,
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        ).encode("utf-8")
+                        os.write(fd, payload)
+                    finally:
+                        os.close(fd)
+                    _PROCESS_LOCK_REFCNTS[self._lock_key] = (tid, 1)
+                    self._acquired = True
+                    return self
+                except FileExistsError:
+                    existing_pid: Optional[int] = None
+                    try:
+                        with open(self.lock_path, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                        if isinstance(data, dict) and isinstance(data.get("pid"), int):
+                            existing_pid = int(data["pid"])
+                    except Exception:
+                        existing_pid = None
+
+                    if existing_pid is not None and _is_pid_alive(existing_pid):
+                        raise RuntimeError(
+                            f"توجد جلسة تعريب أخرى نشطة حالياً على نفس مجلد اللعبة (PID={existing_pid})."
+                        )
+                    if existing_pid is None:
+                        try:
+                            if (time.time() - os.path.getmtime(self.lock_path)) < 1.0:
+                                time.sleep(0.05)
+                                continue
+                        except OSError:
+                            pass
+                    try:
+                        os.remove(self.lock_path)
+                    except OSError:
+                        time.sleep(0.05)
+
+            raise RuntimeError("تعذر الحصول على قفل الجلسة لمجلد اللعبة؛ حاول مجدداً بعد لحظة.")
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self._acquired:
+            return
+        tid = threading.get_ident()
+        with _PROCESS_LOCK_GUARD:
+            cur_entry = _PROCESS_LOCK_REFCNTS.get(self._lock_key)
+            if cur_entry is not None:
+                owner_tid, cur_cnt = cur_entry
+                if owner_tid == tid and cur_cnt > 1:
+                    _PROCESS_LOCK_REFCNTS[self._lock_key] = (tid, cur_cnt - 1)
+                    self._acquired = False
+                    return
+                if owner_tid == tid:
+                    _PROCESS_LOCK_REFCNTS.pop(self._lock_key, None)
+            if os.path.isfile(self.lock_path):
+                try:
+                    with open(self.lock_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    owner = data.get("pid") if isinstance(data, dict) else None
+                except Exception:
+                    owner = os.getpid()
+                if owner in (None, os.getpid()):
+                    _remove_file_force(self.lock_path)
+        self._acquired = False
 
 
 def _ensure_writable_if_exists(path: str) -> None:
@@ -26,26 +206,31 @@ def _ensure_writable_if_exists(path: str) -> None:
             pass
 
 
+def _remove_file_force(path: str) -> None:
+    """حذف ملف بأمان مع إزالة سمة القراءة فقط إن وُجدت."""
+    try:
+        _ensure_writable_if_exists(path)
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def atomic_write_bytes(file_path: str, data: bytes, tmp_suffix: str = ".tmp") -> None:
     """كتابة بايتات ذرياً مع flush و fsync قبل الاستبدال لضمان عدم التلف عند انقطاع الكهرباء."""
     abs_dst = os.path.abspath(file_path)
     parent = os.path.dirname(abs_dst)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = abs_dst + tmp_suffix
+    tmp_path = _make_unique_tmp_path(abs_dst, tmp_suffix)
     try:
         with open(tmp_path, "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        _ensure_writable_if_exists(abs_dst)
-        os.replace(tmp_path, abs_dst)
+        _replace_with_retry(tmp_path, abs_dst)
     except Exception:
         if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            _remove_file_force(tmp_path)
         raise
 
 
@@ -61,20 +246,16 @@ def atomic_write_text(
     parent = os.path.dirname(abs_dst)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = abs_dst + tmp_suffix
+    tmp_path = _make_unique_tmp_path(abs_dst, tmp_suffix)
     try:
         with open(tmp_path, "w", encoding=encoding, newline=newline) as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        _ensure_writable_if_exists(abs_dst)
-        os.replace(tmp_path, abs_dst)
+        _replace_with_retry(tmp_path, abs_dst)
     except Exception:
         if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            _remove_file_force(tmp_path)
         raise
 
 
@@ -85,7 +266,7 @@ def atomic_copy_file(src_path: str, dst_path: str, tmp_suffix: str = ".tmp") -> 
     parent = os.path.dirname(abs_dst)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp_path = abs_dst + tmp_suffix
+    tmp_path = _make_unique_tmp_path(abs_dst, tmp_suffix)
     try:
         with open(abs_src, "rb") as src_f, open(tmp_path, "wb") as dst_f:
             while True:
@@ -99,14 +280,10 @@ def atomic_copy_file(src_path: str, dst_path: str, tmp_suffix: str = ".tmp") -> 
             shutil.copystat(abs_src, tmp_path)
         except OSError:
             pass
-        _ensure_writable_if_exists(abs_dst)
-        os.replace(tmp_path, abs_dst)
+        _replace_with_retry(tmp_path, abs_dst)
     except Exception:
         if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            _remove_file_force(tmp_path)
         raise
 
 
@@ -153,15 +330,43 @@ def is_file_likely_arabic(file_path: str, threshold: float = 0.05) -> bool:
         except Exception:
             return False
 
+    if ext in (".csv", ".tsv"):
+        try:
+            from formats.csv_handler import CsvFormatHandler
+
+            csv_doc = CsvFormatHandler().load(file_path)
+            raw_csv = csv_doc.raw_data if isinstance(csv_doc.raw_data, dict) else {}
+            ar_col = raw_csv.get("arabic_col_idx")
+            target_cols = raw_csv.get("target_cols") or []
+            if (ar_col is not None and ar_col not in target_cols) or raw_csv.get("has_arabic_col"):
+                source_samples = [val for _, _, val in csv_doc.entries[:200] if val]
+                return calculate_arabic_ratio("\n".join(source_samples)) > threshold
+        except Exception:
+            pass
+
     if ext not in TEXT_EXTENSIONS:
         return False
     try:
         from formats.base import detect_bytes_encoding
 
+        file_size = os.path.getsize(file_path)
         with open(file_path, "rb") as f:
-            raw = f.read(200000)
-        enc = detect_bytes_encoding(raw)
-        sample = raw.decode(enc, errors="replace")
+            if file_size <= 200_000:
+                raw = f.read(200_000)
+                enc = detect_bytes_encoding(raw)
+                sample = raw.decode(enc, errors="replace")
+            else:
+                head = f.read(80_000)
+                enc = detect_bytes_encoding(head, is_truncated=True)
+                mid_off = max(0, (file_size // 2) - 30_000) & ~3
+                f.seek(mid_off)
+                mid = f.read(60_000)
+                end_off = max(0, file_size - 60_000) & ~3
+                f.seek(end_off)
+                tail = f.read(60_000)
+                sample = "\n".join(
+                    chunk.decode(enc, errors="replace") for chunk in (head, mid, tail)
+                )
         return calculate_arabic_ratio(sample) > threshold
     except OSError:
         return False
@@ -263,6 +468,7 @@ class BackupManager:
             )
 
         chosen_backup: Optional[str] = None
+        bak_created_by_tool = False
         if is_external:
             if rel_path not in files_map or not os.path.exists(internal_backup_path):
                 atomic_copy_file(abs_target, internal_backup_path)
@@ -285,6 +491,7 @@ class BackupManager:
             atomic_copy_file(abs_target, bak_path)
             atomic_copy_file(abs_target, internal_backup_path)
             chosen_backup = bak_path
+            bak_created_by_tool = True
 
         if rel_path not in files_map:
             source_for_hash = chosen_backup if os.path.exists(chosen_backup) else abs_target
@@ -292,6 +499,9 @@ class BackupManager:
                 "original_path": abs_target,
                 "backup_path": chosen_backup,
                 "internal_backup_path": internal_backup_path if os.path.exists(internal_backup_path) else chosen_backup,
+                "internal_backup_rel": internal_rel,
+                "bak_created_by_tool": bak_created_by_tool,
+                "is_pre_arabic_backup": bool(chosen_backup and chosen_backup.endswith(".pre_arabic")),
                 "sha256": compute_sha256(source_for_hash),
                 "was_arabic_at_backup": target_is_arabic,
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -299,6 +509,49 @@ class BackupManager:
             cls.save_manifest(abs_game, manifest)
 
         return chosen_backup, warnings
+
+    @classmethod
+    def _resolve_entry_paths(
+        cls, abs_game: str, rel_path: str, meta: Dict
+    ) -> Tuple[str, List[str], Optional[str], List[str]]:
+        """حل مسارات الأصل والنسخ الاحتياطية نسبياً لمجلد اللعبة الحالي لحماية النقل والنسخ."""
+        is_external = os.path.isabs(rel_path)
+        if not is_external:
+            orig_path = os.path.normpath(os.path.join(abs_game, rel_path))
+            bak_path = orig_path + ".bak"
+            internal_rel = meta.get("internal_backup_rel") or rel_path
+            internal_path = os.path.normpath(
+                os.path.join(cls.get_state_dir(abs_game), "backups", internal_rel)
+            )
+            pre_arabic_path = internal_path + ".pre_arabic"
+            is_pre_arabic = bool(
+                meta.get("is_pre_arabic_backup")
+                or str(meta.get("backup_path") or "").endswith(".pre_arabic")
+            )
+            if is_pre_arabic:
+                candidates = [pre_arabic_path, internal_path, bak_path]
+            else:
+                candidates = [bak_path, internal_path]
+
+            bak_flag = meta.get("bak_created_by_tool")
+            if bak_flag is None:
+                bak_flag = not bool(meta.get("was_arabic_at_backup", False))
+            bak_to_clean = bak_path if bak_flag else None
+            internals_to_clean = [internal_path, pre_arabic_path]
+            return orig_path, candidates, bak_to_clean, internals_to_clean
+
+        # الملفات الخارجية (مثل %LOCALAPPDATA%\...\Saved\Config\...)
+        orig_path = meta.get("original_path") or rel_path
+        internal_rel = meta.get("internal_backup_rel") or cls.make_manifest_key(abs_game, orig_path)[1]
+        internal_path = os.path.normpath(
+            os.path.join(cls.get_state_dir(abs_game), "backups", internal_rel)
+        )
+        candidates: List[str] = [internal_path]
+        for legacy_key in ("internal_backup_path", "backup_path"):
+            lp = meta.get(legacy_key)
+            if lp and lp not in candidates:
+                candidates.append(lp)
+        return orig_path, candidates, None, [internal_path]
 
     @classmethod
     def register_created_file(cls, game_dir: str, created_path: str) -> None:
@@ -322,7 +575,7 @@ class BackupManager:
         """فحص وجود نسخة احتياطية فعّالة محفوظة لمجلد اللعبة حتى بعد إعادة تشغيل البرنامج."""
         abs_game = os.path.abspath(game_dir)
         manifest_path = cls.get_manifest_path(abs_game)
-        if not os.path.isfile(manifest_path):
+        if not os.path.isfile(manifest_path) and not os.path.isfile(manifest_path + ".prev"):
             return {
                 "has_backup": False,
                 "replaced_count": 0,
@@ -343,7 +596,7 @@ class BackupManager:
 
         active_files: List[str] = []
         for rel_path, meta in manifest.get("files", {}).items():
-            candidates = [meta.get("backup_path"), meta.get("internal_backup_path")]
+            _, candidates, _, _ = cls._resolve_entry_paths(abs_game, rel_path, meta)
             if any(p and os.path.exists(p) for p in candidates):
                 active_files.append(rel_path)
 
@@ -372,23 +625,40 @@ class BackupManager:
         warnings: List[str] = []
 
         if not files_map and not created_list:
+            staging_dir = os.path.join(cls.get_state_dir(abs_game), "unreal_staging")
+            if os.path.isdir(staging_dir):
+                shutil.rmtree(staging_dir, ignore_errors=True)
             warnings.append("لا يوجد سجل نسخ احتياطي (backup_manifest.json) داخل مجلد اللعبة.")
             return restored, warnings
 
         remaining_files: Dict = {}
         for rel_path, meta in files_map.items():
-            orig_path = meta.get("original_path") or (
-                rel_path if os.path.isabs(rel_path) else os.path.join(abs_game, rel_path)
+            orig_path, candidates, bak_to_clean, internals_to_clean = cls._resolve_entry_paths(
+                abs_game, rel_path, meta
             )
-            candidates = [meta.get("backup_path"), meta.get("internal_backup_path")]
             src = next((p for p in candidates if p and os.path.exists(p)), None)
             if not src:
                 warnings.append(f"تعذر العثور على النسخة الاحتياطية للملف: {rel_path}")
                 remaining_files[rel_path] = meta
                 continue
-            os.makedirs(os.path.dirname(orig_path), exist_ok=True)
-            atomic_copy_file(src, orig_path, tmp_suffix=RESTORE_TMP_SUFFIX)
+            try:
+                orig_parent = os.path.dirname(orig_path)
+                if orig_parent:
+                    os.makedirs(orig_parent, exist_ok=True)
+                atomic_copy_file(src, orig_path, tmp_suffix=RESTORE_TMP_SUFFIX)
+            except OSError as exc:
+                warnings.append(f"تعذر استعادة الملف '{rel_path}': {exc}")
+                remaining_files[rel_path] = meta
+                continue
+
             restored.append(rel_path)
+            for clean_p in ([bak_to_clean] if bak_to_clean else []) + internals_to_clean:
+                if clean_p and os.path.isfile(clean_p):
+                    try:
+                        _ensure_writable_if_exists(clean_p)
+                        os.remove(clean_p)
+                    except OSError:
+                        pass
 
         remaining_created: List[str] = []
         for rel_path in created_list:
@@ -414,15 +684,16 @@ class BackupManager:
             dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
             for fname in files:
                 if fname.endswith((COMMIT_TMP_SUFFIX, RESTORE_TMP_SUFFIX)):
-                    try:
-                        os.remove(os.path.join(root, fname))
-                    except OSError:
-                        pass
+                    _remove_file_force(os.path.join(root, fname))
 
         manifest["files"] = remaining_files
         manifest["created_files"] = remaining_created
         cls.save_manifest(abs_game, manifest)
         TransactionJournal.clear_session(abs_game, clear_cache=False)
+
+        staging_dir = os.path.join(cls.get_state_dir(abs_game), "unreal_staging")
+        if os.path.isdir(staging_dir):
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
         return restored, warnings
 
@@ -432,6 +703,26 @@ class TransactionJournal:
 
     SESSION_FILE_NAME = "session_state.json"
     STAGING_DIR_NAME = "staging"
+    TMP_CLEANUP_MARKER = "needs_tmp_cleanup"
+
+    @classmethod
+    def mark_tmp_cleanup_needed(cls, game_dir: str) -> None:
+        marker_path = os.path.join(BackupManager.get_state_dir(game_dir), cls.TMP_CLEANUP_MARKER)
+        os.makedirs(os.path.dirname(marker_path), exist_ok=True)
+        try:
+            with open(marker_path, "w", encoding="utf-8") as f:
+                f.write("1\n")
+        except OSError:
+            pass
+
+    @classmethod
+    def clear_tmp_cleanup_marker(cls, game_dir: str) -> None:
+        marker_path = os.path.join(BackupManager.get_state_dir(game_dir), cls.TMP_CLEANUP_MARKER)
+        if os.path.isfile(marker_path):
+            try:
+                os.remove(marker_path)
+            except OSError:
+                pass
 
     @classmethod
     def get_session_path(cls, game_dir: str) -> str:
@@ -457,15 +748,13 @@ class TransactionJournal:
         return None
 
     @classmethod
-    def save_session(cls, game_dir: str, state: Dict) -> None:
+    def save_session(cls, game_dir: str, state: Dict, write_prev: bool = True) -> None:
         state_copy = dict(state)
         state_copy["updated_at"] = datetime.now(timezone.utc).isoformat()
         session_path = cls.get_session_path(game_dir)
-        if os.path.isfile(session_path):
+        if write_prev and os.path.isfile(session_path):
             try:
-                with open(session_path, "r", encoding="utf-8") as f:
-                    existing = json.load(f)
-                if isinstance(existing, dict):
+                if os.path.getsize(session_path) > 2:
                     atomic_copy_file(session_path, session_path + ".prev", tmp_suffix=".prev.tmp")
             except Exception:
                 pass
@@ -485,6 +774,7 @@ class TransactionJournal:
                     os.remove(path)
                 except OSError:
                     pass
+        cls.clear_tmp_cleanup_marker(game_dir)
         staging_dir = cls.get_staging_dir(game_dir)
         if os.path.isdir(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -565,27 +855,54 @@ class TransactionJournal:
         }
 
     @classmethod
+    def _cleanup_targeted_tmp_files(cls, abs_game: str, session: Optional[Dict]) -> None:
+        """تنظيف الملفات المؤقتة في مجلدات الأهداف المسجلة دون مسح شجرة اللعبة كاملة."""
+        dirs_to_check = set()
+        if isinstance(session, dict):
+            for t in session.get("targets") or ():
+                if isinstance(t, dict) and t.get("relative_path"):
+                    rel = str(t["relative_path"]).lstrip("\\/")
+                    p = os.path.dirname(os.path.join(abs_game, rel))
+                    if os.path.isdir(p):
+                        dirs_to_check.add(p)
+        manifest = BackupManager.load_manifest(abs_game)
+        for rel_path, meta in (manifest.get("files") or {}).items():
+            orig = meta.get("original_path") if isinstance(meta, dict) else None
+            p = os.path.dirname(orig or os.path.join(abs_game, rel_path))
+            if p and os.path.isdir(p):
+                dirs_to_check.add(p)
+        for d in dirs_to_check:
+            try:
+                for fname in os.listdir(d):
+                    if fname.endswith((COMMIT_TMP_SUFFIX, RESTORE_TMP_SUFFIX)):
+                        _remove_file_force(os.path.join(d, fname))
+            except OSError:
+                pass
+
+    @classmethod
     def recover_if_interrupted_commit(cls, game_dir: str) -> Tuple[bool, List[str], List[str]]:
         abs_game = os.path.abspath(game_dir)
         state_dir = BackupManager.get_state_dir(abs_game)
+        marker_path = os.path.join(state_dir, cls.TMP_CLEANUP_MARKER)
+        has_marker = os.path.isfile(marker_path)
         session = cls.load_session(abs_game)
-        if not session and not os.path.isdir(state_dir):
+        if not session and not has_marker:
             return False, [], []
 
-        # تنظيف أي ملفات مؤقتة عالقة خارج .arabic_translator حتى لو لم يكن هناك سجل نشط
-        for root, dirs, files in os.walk(abs_game):
-            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
-            for fname in files:
-                if fname.endswith((COMMIT_TMP_SUFFIX, RESTORE_TMP_SUFFIX)):
-                    try:
-                        os.remove(os.path.join(root, fname))
-                    except OSError:
-                        pass
+        status = str(session.get("status") or "") if isinstance(session, dict) else ""
+        if has_marker or status == "committing":
+            for root, dirs, files in os.walk(abs_game):
+                dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+                for fname in files:
+                    if fname.endswith((COMMIT_TMP_SUFFIX, RESTORE_TMP_SUFFIX)):
+                        _remove_file_force(os.path.join(root, fname))
+        elif session:
+            cls._cleanup_targeted_tmp_files(abs_game, session)
 
         if not session:
+            cls.clear_tmp_cleanup_marker(abs_game)
             return False, [], []
 
-        status = str(session.get("status") or "")
         if status == "committing":
             restored, warnings = BackupManager.rollback(abs_game)
             cls.clear_session(abs_game, clear_cache=False)
@@ -597,6 +914,8 @@ class TransactionJournal:
                 shutil.rmtree(staging_dir, ignore_errors=True)
             session["status"] = "paused"
             cls.save_session(abs_game, session)
+            cls.clear_tmp_cleanup_marker(abs_game)
             return False, [], []
 
+        cls.clear_tmp_cleanup_marker(abs_game)
         return False, [], []

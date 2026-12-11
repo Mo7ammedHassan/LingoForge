@@ -76,7 +76,13 @@ class GoogleBatchTranslator(TranslatorProvider):
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-            return "".join(seg[0] for seg in payload[0] if seg and seg[0])
+            if not isinstance(payload, list) or not payload or not isinstance(payload[0], list):
+                raise ValueError(f"استجابة غير صالحة من {endpoint_name}: payload[0]={type(payload)}")
+            return "".join(
+                seg[0]
+                for seg in payload[0]
+                if isinstance(seg, (list, tuple)) and seg and isinstance(seg[0], str)
+            )
 
         if endpoint_name == "clients5":
             url = (
@@ -86,17 +92,61 @@ class GoogleBatchTranslator(TranslatorProvider):
             req = urllib.request.Request(url, data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
-            if isinstance(payload, list) and payload:
-                first = payload[0]
-                if isinstance(first, str):
-                    return first
-                if isinstance(first, list) and first and isinstance(first[0], str):
-                    return first[0]
             if isinstance(payload, str):
                 return payload
+            if isinstance(payload, list) and payload:
+                parts: List[str] = []
+                for item in payload:
+                    if isinstance(item, str):
+                        parts.append(item)
+                    elif isinstance(item, list) and item and isinstance(item[0], str):
+                        parts.append(item[0])
+                if parts:
+                    return "".join(parts)
             raise ValueError(f"تنسيق استجابة غير متوقع من clients5: {type(payload)}")
 
         raise ValueError(f"نقطة نهاية غير معروفة: {endpoint_name}")
+
+    def _split_oversized_line(self, text: str) -> List[str]:
+        """تقسيم سطر واحد يتجاوز max_chars على حدود الجمل أو الكلمات دون كسر المعنى."""
+        limit = max(16, int(self.max_chars))
+        if len(text) <= limit:
+            return [text]
+        chunks: List[str] = []
+        n = len(text)
+        pos = 0
+        min_search_offset = max(1, limit // 3)
+        while pos < n:
+            if n - pos <= limit:
+                chunks.append(text[pos:])
+                break
+            window_end = pos + limit
+            search_start = pos + min_search_offset
+            split_at = -1
+            for sep in (". ", "! ", "? ", "؛ ", "، ", "; ", ": ", ", "):
+                idx = text.rfind(sep, search_start, window_end)
+                if idx != -1:
+                    candidate = idx + len(sep)
+                    if candidate > split_at:
+                        split_at = candidate
+            if split_at == -1:
+                ws_idx = text.rfind(" ", search_start, window_end)
+                if ws_idx != -1:
+                    split_at = ws_idx + 1
+            if split_at <= pos:
+                split_at = window_end
+            chunks.append(text[pos:split_at])
+            pos = split_at
+        return chunks
+
+    def _wait_inter_batch(self, cancel_event: Optional[threading.Event] = None) -> None:
+        if self.inter_batch_delay <= 0:
+            return
+        if cancel_event is not None:
+            if cancel_event.wait(self.inter_batch_delay):
+                raise TranslationInterruptedError(0, 0)
+        else:
+            time.sleep(self.inter_batch_delay)
 
     def build_batches(self, unique_lines: List[str]) -> List[List[str]]:
         """تجميع الأسطر الفريدة في دفعات ضمن حد الأحرف والأسطر لتفادي حظر 429."""
@@ -129,7 +179,26 @@ class GoogleBatchTranslator(TranslatorProvider):
         if not lines:
             return []
 
-        batch_text = "\n".join(lines)
+        if len(lines) == 1 and len(lines[0]) > self.max_chars:
+            sub_chunks = self._split_oversized_line(lines[0])
+            if len(sub_chunks) > 1:
+                translated_parts: List[str] = []
+                for c_idx, chunk in enumerate(sub_chunks):
+                    part = self._translate_batch_with_retry(
+                        [chunk],
+                        source_lang,
+                        target_lang,
+                        endpoint_idx_ref,
+                        cancel_event=cancel_event,
+                    )
+                    translated_parts.append(part[0] if part else "")
+                    if c_idx + 1 < len(sub_chunks):
+                        self._wait_inter_batch(cancel_event)
+                joined_parts = " ".join(p.strip() for p in translated_parts if p.strip())
+                return [joined_parts]
+
+        sanitized = [ln.replace("\r\n", " ").replace("\r", " ").replace("\n", " ") for ln in lines]
+        batch_text = "\n".join(sanitized)
         max_attempts = 9
         last_error: Optional[Exception] = None
 
@@ -148,11 +217,12 @@ class GoogleBatchTranslator(TranslatorProvider):
                     joined = " ".join(ln.strip() for ln in out_lines if ln.strip())
                     return [joined or translated_raw.strip()]
 
-                # الانقسام الثنائي التلقائي عند اختلاف عدد الأسطر من المترجم
+                # الانقسام الثنائي التلقائي عند اختلاف عدد الأسطر من المترجم مع احترام مهلة التأخير
                 mid = len(lines) // 2
                 left = self._translate_batch_with_retry(
                     lines[:mid], source_lang, target_lang, endpoint_idx_ref, cancel_event=cancel_event
                 )
+                self._wait_inter_batch(cancel_event)
                 right = self._translate_batch_with_retry(
                     lines[mid:], source_lang, target_lang, endpoint_idx_ref, cancel_event=cancel_event
                 )
@@ -251,9 +321,7 @@ class GoogleBatchTranslator(TranslatorProvider):
         prev_path = cls._get_prev_cache_path(cache_path)
         if os.path.isfile(cache_path) and prev_path:
             try:
-                with open(cache_path, "r", encoding="utf-8") as f:
-                    existing = json.load(f)
-                if isinstance(existing, dict):
+                if os.path.getsize(cache_path) > 2:
                     atomic_copy_file(cache_path, prev_path, tmp_suffix=".prev.tmp")
             except Exception:
                 pass
@@ -330,18 +398,14 @@ class GoogleBatchTranslator(TranslatorProvider):
                     if progress_cb:
                         progress_cb(idx, total_batches)
 
-                    if idx % 25 == 0:
+                    if idx % 250 == 0:
                         self._save_cache_atomic(cache_path, cache_map)
 
                     if cancel_event is not None and cancel_event.is_set():
                         raise TranslationInterruptedError(completed_in_job, total_in_job)
 
-                    if idx < total_batches and self.inter_batch_delay > 0:
-                        if cancel_event is not None:
-                            if cancel_event.wait(self.inter_batch_delay):
-                                raise TranslationInterruptedError(completed_in_job, total_in_job)
-                        else:
-                            time.sleep(self.inter_batch_delay)
+                    if idx < total_batches:
+                        self._wait_inter_batch(cancel_event)
             except TranslationInterruptedError as exc:
                 raise TranslationInterruptedError(completed_in_job, total_in_job) from exc
             except KeyboardInterrupt as exc:

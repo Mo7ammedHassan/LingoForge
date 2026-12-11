@@ -11,6 +11,9 @@ from formats.base import (
     ParsedDocument,
     PathTuple,
     read_text_file_with_encoding,
+    read_text_file_with_encoding_meta,
+    resolve_output_encoding,
+    write_text_atomic_and_verify,
 )
 
 
@@ -133,22 +136,26 @@ def apply_json_translations(original_data: Any, replacements: Dict[PathTuple, st
     return updated
 
 
-def write_json_atomic_and_verify(file_path: str, data: Any) -> None:
-    """كتابة JSON ذرياً ثم إعادة قراءته والتحقق من سلامته."""
-    parent = os.path.dirname(os.path.abspath(file_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = file_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
+def write_json_atomic_and_verify(
+    file_path: str,
+    data: Any,
+    encoding: str = "utf-8",
+    has_bom: bool = False,
+) -> None:
+    """كتابة JSON ذرياً ثم إعادة قراءته والتحقق من سلامته مع الحفاظ على الترميز والـ BOM."""
+    serialized = json.dumps(data, ensure_ascii=False, indent=2)
 
-    # التحقق الصارم قبل استبدال الملف النهائي
-    with open(tmp_path, "r", encoding="utf-8") as f:
-        json.load(f)
+    def _verify(tmp_path: str) -> None:
+        text, _ = read_text_file_with_encoding(tmp_path)
+        json.loads(text)
 
-    os.replace(tmp_path, file_path)
+    write_text_atomic_and_verify(
+        file_path,
+        serialized,
+        encoding=encoding,
+        has_bom=has_bom,
+        verify_fn=_verify,
+    )
 
 
 class JsonFormatHandler(FormatHandler):
@@ -157,12 +164,15 @@ class JsonFormatHandler(FormatHandler):
     format_names = ("json",)
 
     def load(self, file_path: str) -> ParsedDocument:
-        raw_data = load_json_file(file_path)
+        raw, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        raw_data = json.loads(clean_jsonc(raw))
         entries = flatten_json_strings(raw_data)
         return ParsedDocument(
             format_name="json",
             raw_data=raw_data,
             entries=entries,
+            encoding=detected_enc,
+            has_bom=has_bom,
         )
 
     def save(
@@ -172,4 +182,8 @@ class JsonFormatHandler(FormatHandler):
         replacements: Dict[PathTuple, str],
     ) -> None:
         updated = apply_json_translations(doc.raw_data, replacements)
-        write_json_atomic_and_verify(file_path, updated)
+        out_enc = resolve_output_encoding(getattr(doc, "encoding", "utf-8"))
+        has_bom = bool(getattr(doc, "has_bom", False))
+        write_json_atomic_and_verify(
+            file_path, updated, encoding=out_enc, has_bom=has_bom
+        )

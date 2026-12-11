@@ -10,7 +10,10 @@ from formats.base import (
     ParsedDocument,
     PathTuple,
     read_text_file_with_encoding,
+    read_text_file_with_encoding_meta,
     resolve_output_encoding,
+    split_physical_lines,
+    write_text_atomic_and_verify,
 )
 
 
@@ -52,22 +55,66 @@ def _detect_line_sep(body: str, fmt: str) -> Optional[str]:
 
 
 def _unescape_ini_value(raw_val: str, quote: str) -> str:
-    val = raw_val
-    if quote == '"':
-        val = val.replace('\\"', '"')
-    elif quote == "'":
-        val = val.replace("\\'", "'")
-    return val.replace("\\r\\n", "\n").replace("\\n", "\n")
+    if not quote:
+        return raw_val.replace("\\r\\n", "\n").replace("\\n", "\n")
+    out: List[str] = []
+    i = 0
+    n = len(raw_val)
+    while i < n:
+        ch = raw_val[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw_val[i + 1]
+            if nxt == "\\":
+                out.append("\\")
+                i += 2
+                continue
+            if nxt == quote:
+                out.append(quote)
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "r":
+                if i + 3 < n and raw_val[i + 2 : i + 4] == "\\n":
+                    out.append("\n")
+                    i += 4
+                else:
+                    i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _escape_ini_value(new_val: str, quote: str) -> str:
-    # تحويل أسطر التحرير الفعلية إلى \n نصية حتى لا ينكسر سطر المفتاح الواحد
-    encoded = new_val.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "")
-    if quote == '"':
-        encoded = encoded.replace('\\"', '"').replace('"', '\\"')
-    elif quote == "'":
-        encoded = encoded.replace("\\'", "'").replace("'", "\\'")
-    return encoded
+    # تحويل أسطر التحرير الفعلية إلى \n نصية وتهريب الشرطة المائلة الخلفية قبل علامة الإغلاق
+    encoded = new_val.replace("\r\n", "\n").replace("\r", "")
+    if quote:
+        encoded = encoded.replace("\\", "\\\\").replace(quote, "\\" + quote)
+    return encoded.replace("\n", "\\n")
+
+
+def _parse_ini_quoted_value(val_part: str) -> Tuple[str, str, str]:
+    """استخراج القيمة المقتبسة واللاحقة (التعليق المضمن أو الفراغات) مع احترام الهروب."""
+    if not val_part or val_part[0] not in ('"', "'"):
+        return "", val_part, ""
+    q = val_part[0]
+    i = 1
+    n = len(val_part)
+    while i < n:
+        ch = val_part[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == q:
+            trailing = val_part[i + 1 :]
+            if not trailing or trailing.lstrip(" \t") == "" or trailing.lstrip(" \t").startswith((";", "#")):
+                return q, val_part[1:i], trailing
+            break
+        i += 1
+    return "", val_part, ""
 
 
 class IniFormatHandler(FormatHandler):
@@ -80,9 +127,9 @@ class IniFormatHandler(FormatHandler):
         ext = os.path.splitext(file_path)[1].lower()
         fmt = self.forced_format or ("txt" if ext == ".txt" else "ini")
 
-        raw_text, detected_enc = read_text_file_with_encoding(file_path)
+        raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
 
-        lines = raw_text.splitlines(keepends=True)
+        lines = split_physical_lines(raw_text)
         entries: List[Tuple[PathTuple, str, str]] = []
         meta: Dict[int, Dict[str, str]] = {}
         current_section = ""
@@ -127,11 +174,7 @@ class IniFormatHandler(FormatHandler):
                 lead_after_sep = raw_right[:lead_ws_len]
                 val_part = raw_right[lead_ws_len:]
 
-                quote = ""
-                inner_raw = val_part
-                if len(val_part) >= 2 and val_part[0] == val_part[-1] and val_part[0] in ('"', "'"):
-                    quote = val_part[0]
-                    inner_raw = val_part[1:-1]
+                quote, inner_raw, suffix = _parse_ini_quoted_value(val_part)
 
                 key_name = raw_left.strip()
                 flat_key = f"{current_section}.{key_name}" if current_section else key_name
@@ -141,6 +184,7 @@ class IniFormatHandler(FormatHandler):
                     "kind": "kv",
                     "prefix": raw_left + sep + lead_after_sep,
                     "quote": quote,
+                    "suffix": suffix,
                     "eol": eol,
                 }
                 entries.append(((line_idx,), flat_key, decoded_val))
@@ -153,14 +197,17 @@ class IniFormatHandler(FormatHandler):
                     "kind": "plain",
                     "prefix": prefix,
                     "quote": "",
+                    "suffix": "",
                     "eol": eol,
                 }
                 entries.append(((line_idx,), f"line_{line_idx}", decoded_val))
 
         return ParsedDocument(
             format_name=fmt,
-            raw_data={"lines": lines, "meta": meta, "encoding": detected_enc},
+            raw_data={"lines": lines, "meta": meta, "encoding": detected_enc, "has_bom": has_bom},
             entries=entries,
+            encoding=detected_enc,
+            has_bom=has_bom,
         )
 
     def save(
@@ -171,7 +218,8 @@ class IniFormatHandler(FormatHandler):
     ) -> None:
         orig_lines: List[str] = doc.raw_data["lines"]
         meta: Dict[int, Dict[str, str]] = doc.raw_data["meta"]
-        out_enc = resolve_output_encoding(str(doc.raw_data.get("encoding") or "utf-8"))
+        out_enc = resolve_output_encoding(str(doc.raw_data.get("encoding") or getattr(doc, "encoding", "utf-8")))
+        has_bom = bool(doc.raw_data.get("has_bom", getattr(doc, "has_bom", False)))
         new_lines = list(orig_lines)
 
         for path_tuple, new_val in replacements.items():
@@ -182,31 +230,30 @@ class IniFormatHandler(FormatHandler):
             if not info or not (0 <= line_idx < len(new_lines)):
                 continue
             quote = info["quote"]
+            suffix = info.get("suffix", "")
             encoded = _escape_ini_value(new_val, quote)
             if info["kind"] == "kv":
-                new_lines[line_idx] = f"{info['prefix']}{quote}{encoded}{quote}{info['eol']}"
+                new_lines[line_idx] = f"{info['prefix']}{quote}{encoded}{quote}{suffix}{info['eol']}"
             else:
                 new_lines[line_idx] = f"{info['prefix']}{encoded}{info['eol']}"
 
-        parent = os.path.dirname(os.path.abspath(file_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = file_path + ".tmp"
+        serialized = "".join(new_lines)
 
-        with open(tmp_path, "w", encoding=out_enc, newline="") as f:
-            f.write("".join(new_lines))
-            f.flush()
-            os.fsync(f.fileno())
+        def _verify(tmp_path: str) -> None:
+            reloaded_text, _ = read_text_file_with_encoding(tmp_path)
+            reloaded_lines = split_physical_lines(reloaded_text)
+            if len(reloaded_lines) != len(orig_lines):
+                raise ValueError(
+                    f"فشل التحقق من سلامة INI/TXT بعد الكتابة: عدد الأسطر ({len(reloaded_lines)} != {len(orig_lines)})."
+                )
 
-        verify_enc = out_enc if out_enc.startswith("utf-16") else "utf-8-sig"
-        with open(tmp_path, "r", encoding=verify_enc, newline="") as f:
-            reloaded_lines = f.read().splitlines(keepends=True)
-        if len(reloaded_lines) != len(orig_lines):
-            raise ValueError(
-                f"فشل التحقق من سلامة INI/TXT بعد الكتابة: عدد الأسطر ({len(reloaded_lines)} != {len(orig_lines)})."
-            )
-
-        os.replace(tmp_path, file_path)
+        write_text_atomic_and_verify(
+            file_path,
+            serialized,
+            encoding=out_enc,
+            has_bom=has_bom,
+            verify_fn=_verify,
+        )
 
 
 class TxtFormatHandler(IniFormatHandler):

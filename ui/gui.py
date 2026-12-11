@@ -68,6 +68,10 @@ class TranslatorGUI:
         self._custom_pipeline = pipeline
         self._ui_queue: "queue.Queue[tuple]" = queue.Queue()
         self._is_busy = False
+        self._closing = False
+        self._worker_stage = "idle"
+        self._poll_after_id: Optional[str] = None
+        self._init_scan_after_id: Optional[str] = None
         self._cancel_event = threading.Event()
         self._progress_indeterminate = False
         self._active_scan_proc: Optional[subprocess.Popen] = None
@@ -84,6 +88,7 @@ class TranslatorGUI:
         self.inject_var = tk.BooleanVar(value=True)
         self.rpgmaker_fix_var = tk.BooleanVar(value=True)
         self.deep_scan_var = tk.BooleanVar(value=True)
+        self.clear_cache_var = tk.BooleanVar(value=False)
         self.use_glossary_var = tk.BooleanVar(
             value=getattr(pipeline, "use_glossary", True) if pipeline is not None else True
         )
@@ -129,12 +134,13 @@ class TranslatorGUI:
         self.progress_text_var = tk.StringVar(value="جاهز — اختر مجلد اللعبة للبدء.")
 
         self._build_widgets()
+        self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         if self._owns_root:
             self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
-        self.root.after(50, self._poll_queue)
+        self._poll_after_id = self.root.after(50, self._poll_queue)
 
         if initial_game_dir and os.path.isdir(initial_game_dir):
-            self.root.after(50, self.start_scan_async)
+            self._init_scan_after_id = self.root.after(50, self.start_scan_async)
 
     def _build_widgets(self) -> None:
         main_frame = ttk.Frame(self.root, padding=12)
@@ -217,6 +223,13 @@ class TranslatorGUI:
             variable=self.use_glossary_var,
         )
         self.glossary_chk.pack(anchor="w", pady=2)
+
+        self.clear_cache_chk = ttk.Checkbutton(
+            opts_frame,
+            text="تجاهل كاش الترجمة المحفوظ مسبقاً وإعادة الترجمة من الصفر (--clear-cache)",
+            variable=self.clear_cache_var,
+        )
+        self.clear_cache_chk.pack(anchor="w", pady=2)
 
         font_row = ttk.Frame(opts_frame)
         font_row.pack(fill=tk.X, pady=(4, 2))
@@ -412,22 +425,37 @@ class TranslatorGUI:
             return chosen
         return None
 
-    def _get_pipeline(self) -> AutoTranslatorPipeline:
-        shape_flag = bool(self.shape_var.get())
-        use_glossary = bool(self.use_glossary_var.get())
-        custom_glossary = self.custom_glossary_var.get().strip() or None
-        selected_font = self.get_selected_font_path()
-        engine_options = {
+    def _snapshot_pipeline_config(self) -> Dict[str, object]:
+        """التقاط نسخة عادية من إعدادات الواجهة على الخيط الرئيسي فقط دون لمس tk.Variable في الخلفية."""
+        return {
+            "shape_arabic": bool(self.shape_var.get()),
+            "inject": bool(self.inject_var.get()),
             "rpgmaker_text_fix": bool(self.rpgmaker_fix_var.get()),
             "deep_scan": bool(self.deep_scan_var.get()),
+            "use_glossary": bool(self.use_glossary_var.get()),
+            "clear_cache": bool(self.clear_cache_var.get()),
+            "glossary_path": self.custom_glossary_var.get().strip() or None,
+            "font_path": self.get_selected_font_path(),
+        }
+
+    def _build_pipeline_from_snapshot(
+        self, cfg: Dict[str, object]
+    ) -> AutoTranslatorPipeline:
+        shape_flag = bool(cfg["shape_arabic"])
+        use_glossary = bool(cfg["use_glossary"])
+        custom_glossary = cfg["glossary_path"]
+        selected_font = cfg["font_path"]
+        engine_options: Dict[str, object] = {
+            "rpgmaker_text_fix": bool(cfg["rpgmaker_text_fix"]),
+            "deep_scan": bool(cfg["deep_scan"]),
         }
         if selected_font:
             engine_options["font_path"] = selected_font
         if self._custom_pipeline is not None:
             self._custom_pipeline.shape_arabic = shape_flag
             self._custom_pipeline.use_glossary = use_glossary
-            self._custom_pipeline.glossary_path = custom_glossary
-            self._custom_pipeline.font_path = selected_font
+            self._custom_pipeline.glossary_path = custom_glossary  # type: ignore[assignment]
+            self._custom_pipeline.font_path = selected_font  # type: ignore[assignment]
             if isinstance(getattr(self._custom_pipeline, "engine_options", None), dict):
                 self._custom_pipeline.engine_options.update(engine_options)
             return self._custom_pipeline
@@ -435,9 +463,12 @@ class TranslatorGUI:
             shape_arabic=shape_flag,
             engine_options=engine_options,
             use_glossary=use_glossary,
-            glossary_path=custom_glossary,
-            font_path=selected_font,
+            glossary_path=custom_glossary,  # type: ignore[arg-type]
+            font_path=selected_font,  # type: ignore[arg-type]
         )
+
+    def _get_pipeline(self) -> AutoTranslatorPipeline:
+        return self._build_pipeline_from_snapshot(self._snapshot_pipeline_config())
 
     def _set_busy(self, busy: bool, translating: bool = False) -> None:
         self._is_busy = busy
@@ -453,6 +484,7 @@ class TranslatorGUI:
             self.clear_glossary_btn,
             self.open_game_glossary_btn,
             self.browse_font_btn,
+            self.clear_cache_chk,
         ):
             btn.configure(state=state)
         self.font_combo.configure(state="disabled" if busy else "readonly")
@@ -504,20 +536,50 @@ class TranslatorGUI:
         )
         self.append_log("طلب إيقاف مؤقت آمن — جاري حفظ آخر دفعة مكتملة...")
 
+    def _cancel_scheduled_afters(self) -> None:
+        for attr in ("_poll_after_id", "_init_scan_after_id"):
+            job_id = getattr(self, attr, None)
+            if job_id is not None:
+                setattr(self, attr, None)
+                try:
+                    self.root.after_cancel(job_id)
+                except tk.TclError:
+                    pass
+
+    def _on_root_destroy(self, event=None) -> None:
+        if event is None or getattr(event, "widget", None) is self.root:
+            self._closing = True
+            self._cancel_scheduled_afters()
+
     def _on_window_close(self) -> None:
+        self._closing = True
         self._cancel_event.set()
+        self._cancel_scheduled_afters()
         wproc = self._active_worker_proc
-        if wproc is not None and wproc.poll() is None and wproc.stdin is not None:
+        if wproc is not None and wproc.poll() is None:
+            if wproc.stdin is not None:
+                try:
+                    wproc.stdin.write("cancel\n")
+                    wproc.stdin.flush()
+                except (OSError, ValueError):
+                    pass
             try:
-                wproc.stdin.write("cancel\n")
-                wproc.stdin.flush()
-            except (OSError, ValueError):
+                wproc.wait(timeout=2.5)
+            except subprocess.TimeoutExpired:
+                if self._worker_stage != "commit":
+                    try:
+                        wproc.terminate()
+                        wproc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+            except OSError:
                 pass
         proc = self._active_scan_proc
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
-            except OSError:
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
         try:
             self._set_indeterminate(False)
@@ -831,7 +893,11 @@ class TranslatorGUI:
                 "paused", "اكتمل الفحص مع وجود ملاحظات أو أخطاء.", progress_value=0
             )
 
-    def _build_scan_worker_cmd(self, target: str) -> List[str]:
+    def _build_scan_worker_cmd(
+        self, target: str, cfg: Optional[Dict[str, object]] = None
+    ) -> List[str]:
+        if cfg is None:
+            cfg = self._snapshot_pipeline_config()
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "scan-worker", target]
         else:
@@ -839,11 +905,15 @@ class TranslatorGUI:
                 os.path.join(os.path.dirname(__file__), "..", "main.py")
             )
             cmd = [sys.executable, main_py, "scan-worker", target]
-        if not bool(self.deep_scan_var.get()):
+        if not bool(cfg["deep_scan"]):
             cmd.append("--fast-scan")
         return cmd
 
-    def _build_translate_worker_cmd(self, target: str) -> List[str]:
+    def _build_translate_worker_cmd(
+        self, target: str, cfg: Optional[Dict[str, object]] = None
+    ) -> List[str]:
+        if cfg is None:
+            cfg = self._snapshot_pipeline_config()
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "translate-worker", target]
         else:
@@ -851,21 +921,23 @@ class TranslatorGUI:
                 os.path.join(os.path.dirname(__file__), "..", "main.py")
             )
             cmd = [sys.executable, main_py, "translate-worker", target]
-        if not bool(self.inject_var.get()):
+        if not bool(cfg["inject"]):
             cmd.append("--skip-inject")
-        if not bool(self.shape_var.get()):
+        if not bool(cfg["shape_arabic"]):
             cmd.append("--no-shape")
-        if not bool(self.deep_scan_var.get()):
+        if not bool(cfg["deep_scan"]):
             cmd.append("--fast-scan")
-        if not bool(self.rpgmaker_fix_var.get()):
+        if not bool(cfg["rpgmaker_text_fix"]):
             cmd.append("--no-rpgmaker-text-fix")
-        if not bool(self.use_glossary_var.get()):
+        if not bool(cfg["use_glossary"]):
             cmd.append("--no-glossary")
-        custom_glossary = self.custom_glossary_var.get().strip()
-        if custom_glossary:
+        if bool(cfg.get("clear_cache")):
+            cmd.append("--clear-cache")
+        custom_glossary = cfg.get("glossary_path")
+        if isinstance(custom_glossary, str) and custom_glossary:
             cmd.extend(["--glossary", custom_glossary])
-        selected_font = self.get_selected_font_path()
-        if selected_font:
+        selected_font = cfg.get("font_path")
+        if isinstance(selected_font, str) and selected_font:
             cmd.extend(["--font", selected_font])
         return cmd
 
@@ -905,19 +977,23 @@ class TranslatorGUI:
         if not target:
             return
 
+        cfg = self._snapshot_pipeline_config()
+        use_subprocess = self._custom_pipeline is None
+
         self._cancel_event.clear()
+        self._worker_stage = "scan"
         self._set_busy(True)
         self._set_activity_status(
             "scan", "جاري فحص اللعبة واكتشاف مصادر النصوص...", progress_value=0
         )
 
         def _worker() -> None:
-            if self._custom_pipeline is None:
+            if use_subprocess:
                 proc: Optional[subprocess.Popen] = None
                 finished = False
                 stderr_tail: List[str] = []
                 try:
-                    cmd = self._build_scan_worker_cmd(target)
+                    cmd = self._build_scan_worker_cmd(target, cfg)
                     env = os.environ.copy()
                     env["PYTHONIOENCODING"] = "utf-8"
                     env["PYTHONUTF8"] = "1"
@@ -958,10 +1034,11 @@ class TranslatorGUI:
                                 continue
                             msg_type = payload.get("type")
                             if msg_type == "status":
+                                self._worker_stage = str(payload.get("stage", "scan"))
                                 self._ui_queue.put(
                                     (
                                         "status",
-                                        str(payload.get("stage", "scan")),
+                                        self._worker_stage,
                                         str(payload.get("detail", "")),
                                     )
                                 )
@@ -1001,7 +1078,7 @@ class TranslatorGUI:
 
             _lower_current_thread_priority()
             try:
-                pipeline = self._get_pipeline()
+                pipeline = self._build_pipeline_from_snapshot(cfg)
                 report = pipeline.scan(
                     target,
                     status_cb=lambda st, msg: self._ui_queue.put(("status", st, msg)),
@@ -1076,6 +1153,7 @@ class TranslatorGUI:
             skip_inject=not bool(self.inject_var.get()),
             progress_cb=_sync_progress,
             status_cb=self._set_activity_status,
+            clear_cache=bool(self.clear_cache_var.get()),
         )
         self._apply_translate_completion(report)
         return report
@@ -1088,11 +1166,15 @@ class TranslatorGUI:
         if not target:
             return
 
-        shape_flag = bool(self.shape_var.get())
-        inject_flag = bool(self.inject_var.get())
-        pipeline = self._get_pipeline() if self._custom_pipeline is not None else None
+        cfg = self._snapshot_pipeline_config()
+        shape_flag = bool(cfg["shape_arabic"])
+        inject_flag = bool(cfg["inject"])
+        clear_cache_flag = bool(cfg["clear_cache"])
+        use_subprocess = self._custom_pipeline is None
+        pipeline = None if use_subprocess else self._build_pipeline_from_snapshot(cfg)
 
         self._cancel_event.clear()
+        self._worker_stage = "scan"
         self._set_busy(True, translating=True)
         self._set_activity_status(
             "scan", "جاري فحص وقراءة ملفات اللعبة قبل الترجمة...", progress_value=0
@@ -1100,13 +1182,13 @@ class TranslatorGUI:
         self.append_log(f"بدء التعريب التلقائي للمجلد: {target}")
 
         def _worker() -> None:
-            if self._custom_pipeline is None:
+            if use_subprocess:
                 proc: Optional[subprocess.Popen] = None
                 finished = False
                 launched = False
                 stderr_tail: List[str] = []
                 try:
-                    cmd = self._build_translate_worker_cmd(target)
+                    cmd = self._build_translate_worker_cmd(target, cfg)
                     env = os.environ.copy()
                     env["PYTHONIOENCODING"] = "utf-8"
                     env["PYTHONUTF8"] = "1"
@@ -1155,10 +1237,11 @@ class TranslatorGUI:
                                 continue
                             msg_type = payload.get("type")
                             if msg_type == "status":
+                                self._worker_stage = str(payload.get("stage", "scan"))
                                 self._ui_queue.put(
                                     (
                                         "status",
-                                        str(payload.get("stage", "scan")),
+                                        self._worker_stage,
                                         str(payload.get("detail", "")),
                                     )
                                 )
@@ -1224,11 +1307,17 @@ class TranslatorGUI:
 
             _lower_current_thread_priority()
             try:
-                active_pipe = pipeline if pipeline is not None else self._get_pipeline()
+                active_pipe = (
+                    pipeline if pipeline is not None else self._build_pipeline_from_snapshot(cfg)
+                )
                 active_pipe.shape_arabic = shape_flag
 
                 def _bg_progress(cur: int, total: int) -> None:
                     self._ui_queue.put(("progress", cur, total))
+
+                def _bg_status(st: str, msg: str) -> None:
+                    self._worker_stage = st
+                    self._ui_queue.put(("status", st, msg))
 
                 report = active_pipe.translate(
                     target,
@@ -1236,7 +1325,8 @@ class TranslatorGUI:
                     skip_inject=not inject_flag,
                     progress_cb=_bg_progress,
                     cancel_event=self._cancel_event,
-                    status_cb=lambda st, msg: self._ui_queue.put(("status", st, msg)),
+                    status_cb=_bg_status,
+                    clear_cache=clear_cache_flag,
                 )
                 self._ui_queue.put(("translate_done", report))
             except Exception as exc:
@@ -1337,15 +1427,21 @@ class TranslatorGUI:
         target = self._resolve_target_dir(None)
         if not target:
             return
-        self._set_busy(True)
+        cfg = self._snapshot_pipeline_config()
+        pipeline = self._build_pipeline_from_snapshot(cfg)
+        skip_inject = not bool(cfg["inject"])
+        clear_cache_flag = bool(cfg["clear_cache"])
+
+        self._cancel_event.clear()
+        self._worker_stage = "read"
+        self._set_busy(True, translating=True)
         self._set_activity_status(
             "read", "جاري قراءة وترجمة النصوص الملتقطة وقت التشغيل...", progress_value=0
         )
-        pipeline = self._get_pipeline()
-        skip_inject = not bool(self.inject_var.get())
 
         def _worker() -> None:
             _lower_current_thread_priority()
+
             def _bg_progress(cur: int, total: int) -> None:
                 self._ui_queue.put(("progress", cur, total))
 
@@ -1355,6 +1451,8 @@ class TranslatorGUI:
                     skip_inject=skip_inject,
                     progress_cb=_bg_progress,
                     status_cb=lambda st, msg: self._ui_queue.put(("status", st, msg)),
+                    cancel_event=self._cancel_event,
+                    clear_cache=clear_cache_flag,
                 )
                 self._ui_queue.put(("captured_done", report))
             except Exception as exc:
@@ -1363,6 +1461,14 @@ class TranslatorGUI:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        self._poll_after_id = None
+        if self._closing:
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
         pending_status: Optional[Tuple[str, str]] = None
         processed = 0
         try:
@@ -1452,6 +1558,12 @@ class TranslatorGUI:
                             "تمت ترجمة النصوص الملتقطة ودمجها في ArabicOverride.json بنجاح.",
                             progress_value=100,
                         )
+                    elif getattr(report, "interrupted", False):
+                        self._set_activity_status(
+                            "paused",
+                            "تم إيقاف ترجمة النصوص الملتقطة بأمان وحفظ التقدم في الكاش.",
+                            progress_value=0,
+                        )
                     else:
                         self._set_activity_status(
                             "error",
@@ -1471,11 +1583,12 @@ class TranslatorGUI:
         if pending_status is not None:
             self._set_activity_status(pending_status[0], pending_status[1])
 
-        try:
-            if self.root.winfo_exists():
-                self.root.after(50, self._poll_queue)
-        except tk.TclError:
-            pass
+        if not self._closing:
+            try:
+                if self.root.winfo_exists():
+                    self._poll_after_id = self.root.after(50, self._poll_queue)
+            except tk.TclError:
+                pass
 
 
 def launch_gui(initial_game_dir: str = "") -> int:

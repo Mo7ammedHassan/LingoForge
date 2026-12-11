@@ -335,6 +335,13 @@ def _load_glossary_json(path: str) -> Dict[str, object]:
     return data
 
 
+_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9_]+")
+
+
+def _is_ascii_word_char(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ("0" <= ch <= "9") or ch == "_"
+
+
 @dataclass
 class InlineTermRule:
     """قاعدة مصطلح مضمّن داخل الجمل (ترجمة ثابتة أو إبقاء كما هو)."""
@@ -355,8 +362,11 @@ class GamingGlossary:
         protect_keyboard_context: bool = False,
     ) -> None:
         self._exact_ui: Dict[str, str] = {}
-        self._inline_rules: Dict[str, InlineTermRule] = {}
+        self._inline_rules: Dict[Tuple[str, bool], InlineTermRule] = {}
         self._inline_pattern: Optional[re.Pattern] = None
+        self._non_wb_pattern: Optional[re.Pattern] = None
+        self._wb_by_first_word: Dict[str, List[Tuple[InlineTermRule, str, int]]] = {}
+        self._has_inline_rules: bool = False
         self._inline_cs: Dict[str, InlineTermRule] = {}
         self._inline_ci: Dict[str, InlineTermRule] = {}
         self._protect_keyboard_context: bool = bool(protect_keyboard_context)
@@ -411,34 +421,37 @@ class GamingGlossary:
                 term = str(raw_k).strip()
                 if not term:
                     continue
-                norm_k = term.lower()
+                norm_lower = term.lower()
                 if raw_v is None:
-                    self._inline_rules[norm_k] = InlineTermRule(
+                    self._inline_rules[(norm_lower, False)] = InlineTermRule(
                         term=term, replacement=None, case_sensitive=False
                     )
                 elif isinstance(raw_v, str):
                     val = raw_v.strip()
                     if not val:
-                        self._inline_rules.pop(norm_k, None)
-                    elif val.lower() == norm_k:
-                        self._inline_rules[norm_k] = InlineTermRule(
+                        self._inline_rules.pop((norm_lower, False), None)
+                        self._inline_rules.pop((term, True), None)
+                    elif val.lower() == norm_lower:
+                        self._inline_rules[(norm_lower, False)] = InlineTermRule(
                             term=term, replacement=None, case_sensitive=False
                         )
                     else:
-                        self._inline_rules[norm_k] = InlineTermRule(
+                        self._inline_rules[(norm_lower, False)] = InlineTermRule(
                             term=term, replacement=val, case_sensitive=False
                         )
                 elif isinstance(raw_v, dict):
                     cs = bool(raw_v.get("case_sensitive", False))
+                    rule_key = (term if cs else norm_lower, cs)
                     if raw_v.get("keep_as_is") is True or raw_v.get("translation") is None:
                         replacement: Optional[str] = None
                     else:
                         tr = str(raw_v.get("translation", "")).strip()
                         if not tr:
-                            self._inline_rules.pop(norm_k, None)
+                            self._inline_rules.pop(rule_key, None)
                             continue
-                        replacement = None if tr.lower() == norm_k else tr
-                    self._inline_rules[norm_k] = InlineTermRule(
+                        same_as_src = (tr == term) if cs else (tr.lower() == norm_lower)
+                        replacement = None if same_as_src else tr
+                    self._inline_rules[rule_key] = InlineTermRule(
                         term=term, replacement=replacement, case_sensitive=cs
                     )
 
@@ -447,28 +460,45 @@ class GamingGlossary:
     def _compile_inline_pattern(self) -> None:
         self._inline_cs = {}
         self._inline_ci = {}
+        self._wb_by_first_word = {}
+        self._non_wb_pattern = None
+        self._inline_pattern = None
+        self._has_inline_rules = bool(self._inline_rules)
         if not self._inline_rules:
-            self._inline_pattern = None
             return
 
         rules = sorted(
             self._inline_rules.values(),
-            key=lambda r: (-len(r.term), not r.case_sensitive, r.term.lower()),
+            key=lambda r: (-len(r.term), not r.case_sensitive, r.term.lower(), r.term),
         )
-        parts: List[str] = []
+        non_wb_parts: List[str] = []
         for rule in rules:
             if rule.case_sensitive:
                 self._inline_cs[rule.term] = rule
             else:
                 self._inline_ci[rule.term.lower()] = rule
 
-            left_b = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", rule.term[0]) else ""
-            right_b = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", rule.term[-1]) else ""
-            escaped = re.escape(rule.term)
-            core = escaped if rule.case_sensitive else f"(?i:{escaped})"
-            parts.append(f"{left_b}{core}{right_b}")
+            m_first = _WORD_TOKEN_RE.match(rule.term)
+            if (
+                m_first is not None
+                and _is_ascii_word_char(rule.term[0])
+                and _is_ascii_word_char(rule.term[-1])
+            ):
+                fw_key = m_first.group(0).lower()
+                cmp_key = rule.term if rule.case_sensitive else rule.term.lower()
+                self._wb_by_first_word.setdefault(fw_key, []).append(
+                    (rule, cmp_key, len(rule.term))
+                )
+            else:
+                left_b = r"(?<![A-Za-z0-9_])" if _is_ascii_word_char(rule.term[0]) else ""
+                right_b = r"(?![A-Za-z0-9_])" if _is_ascii_word_char(rule.term[-1]) else ""
+                escaped = re.escape(rule.term)
+                core = escaped if rule.case_sensitive else f"(?i:{escaped})"
+                non_wb_parts.append(f"{left_b}{core}{right_b}")
 
-        self._inline_pattern = re.compile("|".join(parts))
+        if non_wb_parts:
+            self._non_wb_pattern = re.compile("|".join(non_wb_parts))
+            self._inline_pattern = self._non_wb_pattern
 
     @classmethod
     def load(
@@ -847,10 +877,63 @@ class GamingGlossary:
             )
         return by_seg
 
+    def _find_inline_spans(self, sub: str) -> List[Tuple[int, int, str]]:
+        wb_spans: List[Tuple[int, int, str]] = []
+        if self._wb_by_first_word:
+            sub_len = len(sub)
+            skip_until = 0
+            for m in _WORD_TOKEN_RE.finditer(sub):
+                pos = m.start()
+                if pos < skip_until:
+                    continue
+                bucket = self._wb_by_first_word.get(m.group(0).lower())
+                if not bucket:
+                    continue
+                for rule, cmp_key, tlen in bucket:
+                    end_pos = pos + tlen
+                    if end_pos > sub_len:
+                        continue
+                    if end_pos < sub_len and _is_ascii_word_char(sub[end_pos]):
+                        continue
+                    raw_match = sub[pos:end_pos]
+                    if rule.case_sensitive:
+                        if raw_match != cmp_key:
+                            continue
+                    elif raw_match.lower() != cmp_key:
+                        continue
+                    restored = raw_match if rule.replacement is None else rule.replacement
+                    wb_spans.append((pos, end_pos, restored))
+                    skip_until = end_pos
+                    break
+
+        if self._non_wb_pattern is None:
+            return wb_spans
+
+        non_wb_spans: List[Tuple[int, int, str]] = []
+        for m in self._non_wb_pattern.finditer(sub):
+            raw_match = m.group(0)
+            rule = self._inline_cs.get(raw_match) or self._inline_ci.get(raw_match.lower())
+            if rule is None:
+                continue
+            restored = raw_match if rule.replacement is None else rule.replacement
+            non_wb_spans.append((m.start(), m.end(), restored))
+
+        if not wb_spans:
+            return non_wb_spans
+
+        merged: List[Tuple[int, int, str]] = []
+        cursor = 0
+        for s, e, val in sorted(wb_spans + non_wb_spans, key=lambda x: (x[0], -(x[1] - x[0]))):
+            if s < cursor:
+                continue
+            merged.append((s, e, val))
+            cursor = e
+        return merged
+
     def apply_inline_terms(self, masked_line: MaskedLine) -> Tuple[MaskedLine, bool]:
         """حماية واستبدال مصطلحات inline_terms ومفاتيح لوحة المفاتيح السياقية دون المساس بالوسوم."""
         if (
-            self._inline_pattern is None and not self._protect_keyboard_context
+            not self._has_inline_rules and not self._protect_keyboard_context
         ) or not masked_line.masked:
             return masked_line, False
 
@@ -876,23 +959,14 @@ class GamingGlossary:
                     if changed:
                         matched_any = True
 
-            if self._inline_pattern is not None:
+            if self._has_inline_rules:
                 sub_parts = _TOKEN_SPLIT_RE.split(cur_seg)
                 rebuilt: List[str] = []
                 for s_idx, sub in enumerate(sub_parts):
                     if s_idx % 2 == 1 or not sub:
                         rebuilt.append(sub)
                         continue
-                    inline_spans: List[Tuple[int, int, str]] = []
-                    for m in self._inline_pattern.finditer(sub):
-                        raw_match = m.group(0)
-                        rule = self._inline_cs.get(raw_match) or self._inline_ci.get(
-                            raw_match.lower()
-                        )
-                        if rule is None:
-                            continue
-                        restored = raw_match if rule.replacement is None else rule.replacement
-                        inline_spans.append((m.start(), m.end(), restored))
+                    inline_spans = self._find_inline_spans(sub)
                     if inline_spans:
                         sub_out, changed = self._replace_spans_in_segment(
                             sub, inline_spans, new_placeholders

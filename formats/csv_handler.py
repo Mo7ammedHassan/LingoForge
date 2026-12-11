@@ -6,6 +6,7 @@ import csv
 import io
 import os
 import re
+import sys
 from typing import Dict, List, Optional, Tuple
 
 from formats.base import (
@@ -13,8 +14,15 @@ from formats.base import (
     ParsedDocument,
     PathTuple,
     read_text_file_with_encoding,
+    read_text_file_with_encoding_meta,
     resolve_output_encoding,
+    write_text_atomic_and_verify,
 )
+
+try:
+    csv.field_size_limit(min(sys.maxsize, 16 * 1024 * 1024))
+except (OverflowError, ValueError):
+    pass
 
 
 # أسماء أعمدة اللغة الإنجليزية حسب أولوية الاختيار
@@ -126,12 +134,12 @@ def _strip_col_tag(name: str) -> str:
 
 
 def _detect_delimiter(raw_text: str, ext: str) -> str:
-    """تحديد الفاصل المستخدم في CSV/TSV بدقة دون الارتباك من الفواصل داخل علامات التنصيص."""
+    """تحديد الفاصل المستخدم في CSV/TSV عبر مسح السجلات المنطقية مع حفظ حالة الاقتباس عبر الأسطر."""
     if ext == ".tsv":
         return "\t"
 
-    sample_lines = [ln for ln in raw_text.splitlines()[:12] if ln.strip()]
-    if not sample_lines:
+    head = raw_text[:32768]
+    if not head.strip():
         return ","
 
     candidates = (",", ";", "\t")
@@ -140,15 +148,38 @@ def _detect_delimiter(raw_text: str, ext: str) -> str:
 
     for delim in candidates:
         counts: List[int] = []
-        for ln in sample_lines:
-            in_quotes = False
-            cnt = 0
-            for ch in ln:
-                if ch == '"':
-                    in_quotes = not in_quotes
-                elif ch == delim and not in_quotes:
-                    cnt += 1
-            counts.append(cnt)
+        in_quotes = False
+        cur_cnt = 0
+        has_content = False
+        i = 0
+        n = len(head)
+        while i < n and len(counts) < 12:
+            ch = head[i]
+            if ch == '"':
+                has_content = True
+                if in_quotes and i + 1 < n and head[i + 1] == '"':
+                    i += 2
+                    continue
+                in_quotes = not in_quotes
+            elif not in_quotes and ch == delim:
+                has_content = True
+                cur_cnt += 1
+            elif not in_quotes and ch in ("\r", "\n"):
+                if ch == "\r" and i + 1 < n and head[i + 1] == "\n":
+                    i += 1
+                if has_content:
+                    counts.append(cur_cnt)
+                    cur_cnt = 0
+                    has_content = False
+            elif ch not in (" ", "\t"):
+                has_content = True
+            i += 1
+        is_truncated_head = len(raw_text) > len(head)
+        if has_content and len(counts) < 12 and (
+            (not in_quotes and not is_truncated_head) or not counts
+        ):
+            counts.append(cur_cnt)
+
         if not counts or max(counts) == 0:
             continue
         positive = [c for c in counts if c > 0]
@@ -163,6 +194,13 @@ def _detect_delimiter(raw_text: str, ext: str) -> str:
     return best_delim
 
 
+def _find_arabic_col_idx(normed: List[str], stripped: List[str]) -> Optional[int]:
+    for idx, (n, s) in enumerate(zip(normed, stripped)):
+        if n in ARABIC_COL_NAMES or s in ("arabic", "ar"):
+            return idx
+    return None
+
+
 def _analyze_header(rows: List[List[str]]) -> Tuple[int, int, List[int], Optional[int]]:
     """تحليل صف الرأس وتحديد صف البداية وعمود المفتاح والأعمدة المستهدفة وعمود العربية."""
     if not rows:
@@ -172,11 +210,7 @@ def _analyze_header(rows: List[List[str]]) -> Tuple[int, int, List[int], Optiona
     normed = [_norm_col(c) for c in header]
     stripped = [_strip_col_tag(c) for c in header]
 
-    arabic_col_idx: Optional[int] = None
-    for idx, (n, s) in enumerate(zip(normed, stripped)):
-        if n in ARABIC_COL_NAMES or s in ("arabic", "ar"):
-            arabic_col_idx = idx
-            break
+    arabic_col_idx = _find_arabic_col_idx(normed, stripped)
 
     has_tech_col = any(n in TECH_COL_NAMES for n in normed) or (
         len(normed) >= 2
@@ -228,7 +262,8 @@ def _analyze_header(rows: List[List[str]]) -> Tuple[int, int, List[int], Optiona
         ]
         if not target_cols:
             target_cols = [idx for idx in range(len(header)) if idx != key_col_idx]
-        return 1, key_col_idx, target_cols, arabic_col_idx
+        effective_arabic_col = arabic_col_idx if len(target_cols) == 1 else None
+        return 1, key_col_idx, target_cols, effective_arabic_col
 
     # حالة 3: ملف بدون رأس لغات متعدد، العمود 0 هو المفتاح والبقية نصوص
     if len(header) == 1:
@@ -247,7 +282,7 @@ class CsvFormatHandler(FormatHandler):
         ext = os.path.splitext(file_path)[1].lower()
         fmt = "tsv" if ext == ".tsv" else "csv"
 
-        raw_text, detected_enc = read_text_file_with_encoding(file_path)
+        raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
 
         lineterminator = "\r\n" if "\r\n" in raw_text else "\n"
         delimiter = _detect_delimiter(raw_text, ext)
@@ -263,13 +298,26 @@ class CsvFormatHandler(FormatHandler):
                     "delimiter": delimiter,
                     "lineterminator": lineterminator,
                     "arabic_col_idx": None,
+                    "target_cols": [],
+                    "has_arabic_col": False,
                     "encoding": detected_enc,
+                    "has_bom": has_bom,
                 },
                 entries=entries,
+                encoding=detected_enc,
+                has_bom=has_bom,
             )
 
         start_row, key_col_idx, target_cols, arabic_col_idx = _analyze_header(rows)
         header = rows[0] if start_row == 1 else []
+        raw_ar_col = (
+            _find_arabic_col_idx(
+                [_norm_col(c) for c in header],
+                [_strip_col_tag(c) for c in header],
+            )
+            if header
+            else None
+        )
 
         for row_idx in range(start_row, len(rows)):
             row = rows[row_idx]
@@ -301,9 +349,14 @@ class CsvFormatHandler(FormatHandler):
                 "delimiter": delimiter,
                 "lineterminator": lineterminator,
                 "arabic_col_idx": arabic_col_idx,
+                "target_cols": target_cols,
+                "has_arabic_col": raw_ar_col is not None and raw_ar_col not in target_cols,
                 "encoding": detected_enc,
+                "has_bom": has_bom,
             },
             entries=entries,
+            encoding=detected_enc,
+            has_bom=has_bom,
         )
 
     def save(
@@ -317,7 +370,11 @@ class CsvFormatHandler(FormatHandler):
         delimiter: str = raw["delimiter"]
         lineterminator: str = raw["lineterminator"]
         arabic_col_idx: Optional[int] = raw.get("arabic_col_idx")
-        out_enc = resolve_output_encoding(str(raw.get("encoding") or "utf-8"))
+        target_cols: List[int] = list(raw.get("target_cols") or [])
+        if len(target_cols) > 1:
+            arabic_col_idx = None
+        out_enc = resolve_output_encoding(str(raw.get("encoding") or getattr(doc, "encoding", "utf-8")))
+        has_bom = bool(raw.get("has_bom", getattr(doc, "has_bom", False)))
 
         for path_tuple, new_val in replacements.items():
             if len(path_tuple) != 2:
@@ -334,25 +391,23 @@ class CsvFormatHandler(FormatHandler):
                     row.append("")
                 row[arabic_col_idx] = new_val
 
-        parent = os.path.dirname(os.path.abspath(file_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = file_path + ".tmp"
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, delimiter=delimiter, lineterminator=lineterminator)
+        writer.writerows(rows_copy)
+        serialized = buf.getvalue()
 
-        with open(tmp_path, "w", encoding=out_enc, newline="") as f:
-            writer = csv.writer(
-                f, delimiter=delimiter, lineterminator=lineterminator
-            )
-            writer.writerows(rows_copy)
-            f.flush()
-            os.fsync(f.fileno())
+        def _verify(tmp_path: str) -> None:
+            reloaded_text, _ = read_text_file_with_encoding(tmp_path)
+            reloaded = list(csv.reader(io.StringIO(reloaded_text, newline=""), delimiter=delimiter))
+            if len(reloaded) != len(rows_copy):
+                raise ValueError(
+                    f"فشل التحقق من سلامة CSV بعد الكتابة: عدد الصفوف ({len(reloaded)} != {len(rows_copy)})."
+                )
 
-        verify_enc = out_enc if out_enc.startswith("utf-16") else "utf-8-sig"
-        with open(tmp_path, "r", encoding=verify_enc, newline="") as f:
-            reloaded = list(csv.reader(f, delimiter=delimiter))
-        if len(reloaded) != len(rows_copy):
-            raise ValueError(
-                f"فشل التحقق من سلامة CSV بعد الكتابة: عدد الصفوف ({len(reloaded)} != {len(rows_copy)})."
-            )
-
-        os.replace(tmp_path, file_path)
+        write_text_atomic_and_verify(
+            file_path,
+            serialized,
+            encoding=out_enc,
+            has_bom=has_bom,
+            verify_fn=_verify,
+        )

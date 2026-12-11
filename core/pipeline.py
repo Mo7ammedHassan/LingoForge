@@ -13,6 +13,7 @@ from arabic.shaper import process_text
 from core.backup import (
     COMMIT_TMP_SUFFIX,
     BackupManager,
+    GameProcessLock,
     TransactionJournal,
     atomic_copy_file,
     compute_sha256,
@@ -37,6 +38,15 @@ from translators.google_batch import (
 
 
 ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+_OVERLAY_FORMATS = (
+    "unity_assets",
+    "unity_code",
+    "godot_pck",
+    "unreal_pak",
+    "unreal_exe_loctext",
+    "unreal_uasset_ftext",
+    "unreal_uasset_datatable",
+)
 
 
 class AutoTranslatorPipeline:
@@ -184,10 +194,7 @@ class AutoTranslatorPipeline:
         self, candidate: CandidateFile, warnings: List[str]
     ) -> Tuple[Optional[str], Optional[str]]:
         """تحديد ملف المصدر النظيف للقراءة مع حماية النسخة الإنجليزية لو كان الملف الحالي معرباً."""
-        if candidate.skip_backup or candidate.format_name in (
-            "unity_assets",
-            "unity_code",
-        ):
+        if candidate.skip_backup or candidate.format_name in _OVERLAY_FORMATS:
             return candidate.path, None
 
         bak_path = candidate.path + ".bak"
@@ -197,11 +204,36 @@ class AutoTranslatorPipeline:
                     f"الملف '{candidate.relative_path}' يحتوي عربية مسبقاً؛ تم استخدام النسخة النظيفة '{os.path.basename(bak_path)}' كمصدر للترجمة."
                 )
                 return bak_path, None
+            if os.path.isfile(candidate.path) and not is_file_likely_arabic(candidate.path):
+                return candidate.path, None
             return None, (
                 f"الملف '{candidate.relative_path}' معرّب مسبقاً ولا توجد نسخة .bak إنجليزية نظيفة بجانبه؛ "
                 "تم الإيقاف الآمن لعدم إتلاف الترجمة الموجودة."
             )
         return candidate.path, None
+
+    @staticmethod
+    def _resolve_safe_staging_path(
+        game_dir: str, staging_dir: str, selected: CandidateFile
+    ) -> str:
+        """ضمان بقاء مسار التجهيز المؤقت داخل مجلد staging/ ومنع اجتياز المسار أو الكتابة خارج المنطقة المعزولة."""
+        abs_staging = os.path.abspath(staging_dir)
+        _manifest_key, safe_rel = BackupManager.make_manifest_key(game_dir, selected.path)
+        _drv, no_drv = os.path.splitdrive(safe_rel)
+        clean_parts = [
+            p for p in re.split(r"[\\/]+", no_drv) if p and p not in (".", "..")
+        ]
+        if not clean_parts:
+            clean_parts = [os.path.basename(selected.path) or "staged_file"]
+        candidate = os.path.abspath(os.path.join(abs_staging, *clean_parts))
+        try:
+            if os.path.commonpath([abs_staging, candidate]) == abs_staging:
+                return candidate
+        except ValueError:
+            pass
+        return os.path.abspath(
+            os.path.join(abs_staging, "_external", os.path.basename(selected.path) or "staged_file")
+        )
 
     def translate(
         self,
@@ -211,8 +243,47 @@ class AutoTranslatorPipeline:
         progress_cb: Optional[Callable[[int, int], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         status_cb: Optional[Callable[[str, str], None]] = None,
+        clear_cache: bool = False,
     ) -> PipelineReport:
         """تشغيل دورة التعريب بنظام الالتزام الآمن على مرحلتين لحماية اللعبة عند انقطاع الكهرباء."""
+        if dry_run:
+            return self._translate_impl(
+                game_dir,
+                dry_run=True,
+                skip_inject=skip_inject,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                status_cb=status_cb,
+                clear_cache=False,
+            )
+
+        try:
+            with GameProcessLock(game_dir):
+                return self._translate_impl(
+                    game_dir,
+                    dry_run=False,
+                    skip_inject=skip_inject,
+                    progress_cb=progress_cb,
+                    cancel_event=cancel_event,
+                    status_cb=status_cb,
+                    clear_cache=clear_cache,
+                )
+        except RuntimeError as exc:
+            report = PipelineReport(engine=EngineInfo(game_dir=os.path.abspath(game_dir), supported=False))
+            report.errors.append(str(exc))
+            report.success = False
+            return report
+
+    def _translate_impl(
+        self,
+        game_dir: str,
+        dry_run: bool = False,
+        skip_inject: bool = False,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        clear_cache: bool = False,
+    ) -> PipelineReport:
         pre_warnings: List[str] = []
         if not dry_run:
             recovered, rec_files, rec_warns = TransactionJournal.recover_if_interrupted_commit(game_dir)
@@ -221,6 +292,8 @@ class AutoTranslatorPipeline:
                     f"تم اكتشاف انقطاع أثناء الالتزام السابق واستعادة ({len(rec_files)}) ملفاً لحالتها الأصلية بأمان مع الحفاظ على الكاش."
                 )
             pre_warnings.extend(rec_warns)
+            if clear_cache:
+                TransactionJournal.clear_session(game_dir, clear_cache=True)
 
         # المرحلة 0: الفحص والقراءة فقط دون لمس ملفات اللعبة
         report = self.scan(game_dir, status_cb=status_cb)
@@ -248,6 +321,7 @@ class AutoTranslatorPipeline:
         glossary = self._resolve_glossary(game_dir, report.warnings)
         glossary_direct_seen: set = set()
         glossary_inline_seen: set = set()
+        extra_placeholder_re = adapter.get_extra_placeholder_pattern(report.engine)
 
         for idx, selected in enumerate(targets, start=1):
             handler = get_format_handler(selected.format_name)
@@ -293,6 +367,7 @@ class AutoTranslatorPipeline:
                     glossary=glossary,
                     glossary_direct_seen=glossary_direct_seen,
                     glossary_inline_seen=glossary_inline_seen,
+                    extra_placeholder_re=extra_placeholder_re,
                 )
                 parsed_entries.append((path_tuple, orig_val, line_records))
 
@@ -341,7 +416,7 @@ class AutoTranslatorPipeline:
 
         def _on_batch_saved(done_count: int, total_count: int) -> None:
             session_state["completed_lines"] = done_count
-            TransactionJournal.save_session(game_dir, session_state)
+            TransactionJournal.save_session(game_dir, session_state, write_prev=False)
 
         tr_kwargs: Dict[str, object] = {
             "source_lang": "en",
@@ -432,7 +507,11 @@ class AutoTranslatorPipeline:
         staged_files_meta: List[Dict[str, str]] = []
 
         try:
-            for selected, handler, doc, parsed_entries in prepared_files:
+            for pf_idx in range(len(prepared_files)):
+                item = prepared_files[pf_idx]
+                if item is None:
+                    continue
+                selected, handler, doc, parsed_entries = item
                 replacements: Dict[PathTuple, str] = {}
                 for path_tuple, orig_val, line_records in parsed_entries:
                     assembled_val = self._assemble_line_records(
@@ -444,19 +523,16 @@ class AutoTranslatorPipeline:
                         report.warnings,
                         key_label=".".join(map(str, path_tuple)),
                     )
-                    replacements[path_tuple] = assembled_val
+                    replacements[path_tuple] = adapter.postprocess_translated_entry(
+                        report.engine, doc, path_tuple, assembled_val
+                    )
 
-                is_overlay = selected.skip_backup or selected.format_name in (
-                    "unity_assets",
-                    "unity_code",
-                    "godot_pck",
-                    "unreal_pak",
-                )
+                is_overlay = selected.skip_backup or selected.format_name in _OVERLAY_FORMATS
                 if is_overlay:
                     overlay_ops.append((selected, handler, doc, replacements))
+                    prepared_files[pf_idx] = None  # type: ignore[call-overload]
                 else:
-                    rel_clean = selected.relative_path.lstrip("\\/")
-                    staged_path = os.path.join(staging_dir, rel_clean)
+                    staged_path = self._resolve_safe_staging_path(game_dir, staging_dir, selected)
                     os.makedirs(os.path.dirname(staged_path), exist_ok=True)
                     handler.save(staged_path, doc, replacements)
                     if not os.path.isfile(staged_path) or os.path.getsize(staged_path) == 0:
@@ -471,6 +547,7 @@ class AutoTranslatorPipeline:
                             "sha256": compute_sha256(staged_path),
                         }
                     )
+                    prepared_files[pf_idx] = None  # type: ignore[call-overload]
         except Exception as exc:
             shutil.rmtree(staging_dir, ignore_errors=True)
             session_state["status"] = "paused"
@@ -489,6 +566,7 @@ class AutoTranslatorPipeline:
             "جاري حفظ النسخة الاحتياطية وتطبيق الملفات وحقن الخط...",
         )
         session_state["status"] = "committing"
+        TransactionJournal.mark_tmp_cleanup_needed(game_dir)
         TransactionJournal.save_session(game_dir, session_state)
 
         try:
@@ -498,6 +576,19 @@ class AutoTranslatorPipeline:
 
             for selected, staged_path in direct_ops:
                 atomic_copy_file(staged_path, selected.path, tmp_suffix=COMMIT_TMP_SUFFIX)
+
+            if any(
+                sel.format_name in (
+                    "unreal_pak",
+                    "unreal_exe_loctext",
+                    "unreal_uasset_ftext",
+                    "unreal_uasset_datatable",
+                )
+                for sel, _, _, _ in overlay_ops
+            ):
+                from formats.unreal_pak_handler import clear_unreal_staging
+
+                clear_unreal_staging(game_dir)
 
             for selected, handler, doc, replacements in overlay_ops:
                 handler.save(selected.path, doc, replacements)
@@ -516,6 +607,8 @@ class AutoTranslatorPipeline:
 
         TransactionJournal.clear_session(game_dir, clear_cache=False)
         report.injection = injection
+        if getattr(injection, "warnings", None):
+            report.warnings.extend(injection.warnings)
         if not injection.success:
             report.warnings.append(injection.message)
         report.success = True
@@ -529,15 +622,16 @@ class AutoTranslatorPipeline:
         glossary: Optional[GamingGlossary] = None,
         glossary_direct_seen: Optional[set] = None,
         glossary_inline_seen: Optional[set] = None,
+        extra_placeholder_re: Optional[re.Pattern] = None,
     ) -> list:
-        parts = re.split(r"(\r?\n)", orig_val)
+        parts = re.split(r"(\r\n|\n|\r)", orig_val)
         line_records = []
         for idx, part in enumerate(parts):
             if idx % 2 == 1:
                 line_records.append(("sep", part))
                 continue
 
-            masked_obj = mask_line(part)
+            masked_obj = mask_line(part, extra_re=extra_placeholder_re)
             if not ASCII_LETTER_RE.search(masked_obj.masked):
                 line_records.append(("raw", part))
                 continue
@@ -617,16 +711,43 @@ class AutoTranslatorPipeline:
         skip_inject: bool = False,
         progress_cb: Optional[Callable[[int, int], None]] = None,
         status_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        clear_cache: bool = False,
     ) -> PipelineReport:
         """استيراد وترجمة النصوص الملتقطة وقت التشغيل (arabic_captured_texts.txt) ودمجها في ArabicOverride.json."""
+        abs_dir = os.path.abspath(game_dir)
+        try:
+            with GameProcessLock(abs_dir):
+                return self._translate_captured_texts_impl(
+                    abs_dir,
+                    skip_inject=skip_inject,
+                    progress_cb=progress_cb,
+                    status_cb=status_cb,
+                    cancel_event=cancel_event,
+                    clear_cache=clear_cache,
+                )
+        except RuntimeError as exc:
+            report = PipelineReport(engine=EngineInfo(game_dir=abs_dir, supported=False))
+            report.errors.append(str(exc))
+            report.success = False
+            return report
+
+    def _translate_captured_texts_impl(
+        self,
+        abs_dir: str,
+        skip_inject: bool = False,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+        status_cb: Optional[Callable[[str, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+        clear_cache: bool = False,
+    ) -> PipelineReport:
         self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
-        adapter, engine = self._resolve_adapter(game_dir)
+        adapter, engine = self._resolve_adapter(abs_dir)
         report = PipelineReport(engine=engine, success=False)
         if not engine.supported:
             report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
             return report
 
-        abs_dir = os.path.abspath(game_dir)
         captured_path = os.path.join(abs_dir, CAPTURED_TEXTS_FILENAME)
         if not os.path.isfile(captured_path):
             report.errors.append(
@@ -634,6 +755,17 @@ class AutoTranslatorPipeline:
                 "شغّل اللعبة أولاً لالتقاط أي نصوص ديناميكية غير مترجمة."
             )
             return report
+
+        if os.path.isdir(BackupManager.get_state_dir(abs_dir)):
+            did_rec, restored, rec_warnings = TransactionJournal.recover_if_interrupted_commit(abs_dir)
+            report.warnings.extend(rec_warnings)
+            if did_rec and restored:
+                report.warnings.append(
+                    f"تمت استعادة {len(restored)} ملفاً تلقائياً بعد توقف التزام سابق قبل ترجمة النصوص الملتقطة."
+                )
+
+        if clear_cache:
+            TransactionJournal.clear_session(abs_dir, clear_cache=True)
 
         self._emit_status(
             status_cb,
@@ -648,6 +780,7 @@ class AutoTranslatorPipeline:
         glossary = self._resolve_glossary(abs_dir, report.warnings)
         glossary_direct_seen: set = set()
         glossary_inline_seen: set = set()
+        extra_placeholder_re = adapter.get_extra_placeholder_pattern(engine)
 
         self._emit_status(
             status_cb,
@@ -665,6 +798,7 @@ class AutoTranslatorPipeline:
                 glossary=glossary,
                 glossary_direct_seen=glossary_direct_seen,
                 glossary_inline_seen=glossary_inline_seen,
+                extra_placeholder_re=extra_placeholder_re,
             )
             prepared.append((text, records))
 
@@ -677,33 +811,71 @@ class AutoTranslatorPipeline:
 
         stats.glossary_hits = len(glossary_direct_seen) + len(glossary_inline_seen)
         stats.unique_lines = len(unique_lines) + len(glossary_direct_seen)
+        report.stats = stats
+
+        if cancel_event is not None and cancel_event.is_set():
+            report.interrupted = True
+            report.success = False
+            report.warnings.append("تم إيقاف ترجمة النصوص الملتقطة بأمان قبل الإرسال.")
+            return report
+
         cache_path = os.path.join(
             BackupManager.get_state_dir(abs_dir), "translation_cache.json"
         )
-        if unique_lines:
-            self._emit_status(
-                status_cb,
-                "translate",
-                f"جاري ترجمة {len(unique_lines)} نصاً ملتقطاً...",
+        tr_kwargs: Dict[str, object] = {
+            "source_lang": "en",
+            "target_lang": "ar",
+            "cache_path": cache_path,
+            "progress_cb": progress_cb,
+        }
+        try:
+            sig_params = inspect.signature(self.translator.translate_lines).parameters
+            has_kwargs = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
             )
-            translated_map, batches_sent, cached_count = self.translator.translate_lines(
-                unique_lines,
-                source_lang="en",
-                target_lang="ar",
-                cache_path=cache_path,
-                progress_cb=progress_cb,
+            if has_kwargs or "cancel_event" in sig_params:
+                tr_kwargs["cancel_event"] = cancel_event
+        except (TypeError, ValueError):
+            pass
+
+        try:
+            if unique_lines:
+                self._emit_status(
+                    status_cb,
+                    "translate",
+                    f"جاري ترجمة {len(unique_lines)} نصاً ملتقطاً...",
+                )
+                translated_map, batches_sent, cached_count = self.translator.translate_lines(
+                    unique_lines, **tr_kwargs
+                )
+            else:
+                translated_map, batches_sent, cached_count = {}, 0, 0
+        except (TranslationInterruptedError, KeyboardInterrupt):
+            report.interrupted = True
+            report.success = False
+            report.warnings.append(
+                "تم حفظ التقدم المحقق في الكاش وإيقاف ترجمة النصوص الملتقطة بأمان."
             )
-        else:
-            translated_map, batches_sent, cached_count = {}, 0, 0
+            return report
+        except Exception as exc:
+            report.errors.append(f"تعذر إكمال ترجمة النصوص الملتقطة: {exc}")
+            report.success = False
+            return report
+
+        if cancel_event is not None and cancel_event.is_set():
+            report.interrupted = True
+            report.success = False
+            report.warnings.append("تم حفظ الترجمات المكتملة في الكاش وإيقاف الدمج بأمان.")
+            return report
+
         stats.batches_sent = batches_sent
         stats.cached_lines = cached_count
         stats.translated_lines = len(translated_map) + len(glossary_direct_seen)
-        report.stats = stats
 
         should_shape = self.shape_arabic and adapter.requires_arabic_shaping(engine)
         new_by_source: Dict[str, str] = {}
         for idx, (orig_val, records) in enumerate(prepared):
-            new_by_source[orig_val] = self._assemble_line_records(
+            assembled_val = self._assemble_line_records(
                 orig_val,
                 records,
                 translated_map,
@@ -712,26 +884,36 @@ class AutoTranslatorPipeline:
                 report.warnings,
                 key_label=f"captured_{idx}",
             )
+            new_by_source[orig_val] = adapter.postprocess_translated_text(engine, assembled_val)
 
-        self._emit_status(
-            status_cb,
-            "commit",
-            "جاري دمج الترجمات في ArabicOverride.json...",
-        )
-        override_path = merge_translations_into_override(
-            abs_dir,
-            new_by_source=new_by_source,
-            source_label=CAPTURED_TEXTS_FILENAME,
-        )
-        report.warnings.append(
-            f"تم دمج {len(new_by_source)} نصاً مترجماً من {CAPTURED_TEXTS_FILENAME} في {os.path.basename(override_path)}."
-        )
+        try:
+            self._emit_status(
+                status_cb,
+                "commit",
+                "جاري دمج الترجمات في ArabicOverride.json...",
+            )
+            override_path = merge_translations_into_override(
+                abs_dir,
+                new_by_source=new_by_source,
+                source_label=CAPTURED_TEXTS_FILENAME,
+                warnings=report.warnings,
+            )
+            report.warnings.append(
+                f"تم دمج {len(new_by_source)} نصاً مترجماً من {CAPTURED_TEXTS_FILENAME} في {os.path.basename(override_path)}."
+            )
 
-        if not skip_inject:
-            injection = adapter.inject(engine, None, skip_runtime_font=False)
-            report.injection = injection
-            if not injection.success:
-                report.warnings.append(injection.message)
+            if not skip_inject:
+                injection = adapter.inject(engine, None, skip_runtime_font=False)
+                report.injection = injection
+                if getattr(injection, "warnings", None):
+                    report.warnings.extend(injection.warnings)
+                if not injection.success:
+                    report.warnings.append(injection.message)
+        except Exception as exc:
+            report.errors.append(f"حدث خطأ أثناء دمج النصوص الملتقطة: {exc}")
+            report.success = False
+            return report
+
         report.success = True
         return report
 
@@ -745,6 +927,8 @@ class AutoTranslatorPipeline:
         chosen_font = font_path if font_path is not None else self.font_path
         injection = adapter.update_font(engine, custom_font_path=chosen_font)
         report.injection = injection
+        if getattr(injection, "warnings", None):
+            report.warnings.extend(injection.warnings)
         report.success = injection.success
         if not injection.success:
             report.errors.append(injection.message)
