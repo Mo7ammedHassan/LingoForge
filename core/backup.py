@@ -615,7 +615,80 @@ class BackupManager:
         }
 
     @classmethod
-    def rollback(cls, game_dir: str) -> Tuple[List[str], List[str]]:
+    def has_translation_cache(cls, game_dir: str) -> bool:
+        """التحقق من وجود ملف كاش ترجمة محفوظ (أو ملحقاته) داخل مجلد حالة اللعبة."""
+        state_dir = cls.get_state_dir(os.path.abspath(game_dir))
+        cache_path = os.path.join(state_dir, "translation_cache.json")
+        return any(
+            os.path.isfile(p)
+            for p in (cache_path, cache_path + ".prev", cache_path + ".wal.jsonl")
+        )
+
+    @classmethod
+    def _cleanup_empty_state_dir(cls, game_dir: str) -> None:
+        """حذف سجل النسخ الفارغ ومجلد .arabic_translator إذا لم يتبق فيه بيانات."""
+        abs_game = os.path.abspath(game_dir)
+        state_dir = cls.get_state_dir(abs_game)
+        if not os.path.isdir(state_dir):
+            return
+
+        manifest = cls.load_manifest(abs_game)
+        if not manifest.get("files") and not manifest.get("created_files"):
+            manifest_path = cls.get_manifest_path(abs_game)
+            for mpath in (manifest_path, manifest_path + ".prev", manifest_path + ".tmp"):
+                if os.path.isfile(mpath):
+                    try:
+                        _ensure_writable_if_exists(mpath)
+                        os.remove(mpath)
+                    except OSError:
+                        pass
+
+        backups_dir = os.path.join(state_dir, "backups")
+        if os.path.isdir(backups_dir):
+            for root, dirs, files in os.walk(backups_dir, topdown=False):
+                if not dirs and not files:
+                    try:
+                        os.rmdir(root)
+                    except OSError:
+                        pass
+            if os.path.isdir(backups_dir):
+                try:
+                    if not os.listdir(backups_dir):
+                        os.rmdir(backups_dir)
+                except OSError:
+                    pass
+
+        try:
+            if not os.listdir(state_dir):
+                os.rmdir(state_dir)
+        except OSError:
+            pass
+
+    @classmethod
+    def clear_translation_cache(cls, game_dir: str) -> bool:
+        """حذف ملف كاش الترجمة وملفاته المساعدة من مجلد حالة اللعبة."""
+        cache_path = os.path.join(
+            cls.get_state_dir(os.path.abspath(game_dir)), "translation_cache.json"
+        )
+        removed_any = False
+        for cpath in (
+            cache_path,
+            cache_path + ".prev",
+            cache_path + ".tmp",
+            cache_path + ".wal.jsonl",
+        ):
+            if os.path.isfile(cpath):
+                try:
+                    _ensure_writable_if_exists(cpath)
+                    os.remove(cpath)
+                    removed_any = True
+                except OSError:
+                    pass
+        cls._cleanup_empty_state_dir(game_dir)
+        return removed_any
+
+    @classmethod
+    def rollback(cls, game_dir: str, clear_cache: bool = False) -> Tuple[List[str], List[str]]:
         """استرجاع جميع الملفات المعدّلة وحذف الملفات المضافة المسجلة في backup_manifest.json."""
         abs_game = os.path.abspath(game_dir)
         manifest = cls.load_manifest(abs_game)
@@ -623,11 +696,17 @@ class BackupManager:
         created_list = list(manifest.get("created_files", []))
         restored: List[str] = []
         warnings: List[str] = []
+        had_cache = bool(clear_cache and cls.has_translation_cache(abs_game))
 
         if not files_map and not created_list:
             staging_dir = os.path.join(cls.get_state_dir(abs_game), "unreal_staging")
             if os.path.isdir(staging_dir):
                 shutil.rmtree(staging_dir, ignore_errors=True)
+            if clear_cache:
+                TransactionJournal.clear_session(abs_game, clear_cache=True)
+                if had_cache and not cls.has_translation_cache(abs_game):
+                    restored.append("حذف (كاش الترجمة): translation_cache.json")
+            cls._cleanup_empty_state_dir(abs_game)
             warnings.append("لا يوجد سجل نسخ احتياطي (backup_manifest.json) داخل مجلد اللعبة.")
             return restored, warnings
 
@@ -689,12 +768,18 @@ class BackupManager:
         manifest["files"] = remaining_files
         manifest["created_files"] = remaining_created
         cls.save_manifest(abs_game, manifest)
-        TransactionJournal.clear_session(abs_game, clear_cache=False)
+        TransactionJournal.clear_session(abs_game, clear_cache=clear_cache)
+        if had_cache:
+            if not cls.has_translation_cache(abs_game):
+                restored.append("حذف (كاش الترجمة): translation_cache.json")
+            else:
+                warnings.append("تعذر حذف بعض ملفات كاش الترجمة (translation_cache.json).")
 
         staging_dir = os.path.join(cls.get_state_dir(abs_game), "unreal_staging")
         if os.path.isdir(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
 
+        cls._cleanup_empty_state_dir(abs_game)
         return restored, warnings
 
 
@@ -779,20 +864,7 @@ class TransactionJournal:
         if os.path.isdir(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
         if clear_cache:
-            cache_path = os.path.join(
-                BackupManager.get_state_dir(game_dir), "translation_cache.json"
-            )
-            for cpath in (
-                cache_path,
-                cache_path + ".prev",
-                cache_path + ".tmp",
-                cache_path + ".wal.jsonl",
-            ):
-                if os.path.isfile(cpath):
-                    try:
-                        os.remove(cpath)
-                    except OSError:
-                        pass
+            BackupManager.clear_translation_cache(game_dir)
 
     @classmethod
     def get_interrupted_session_summary(cls, game_dir: str) -> Dict[str, object]:

@@ -144,6 +144,11 @@ def main(argv=None) -> int:
 
     p_rb = sub.add_parser("rollback", help="استرجاع النسخة الأصلية للملفات المعدّلة")
     p_rb.add_argument("game_dir", help="مسار مجلد اللعبة")
+    p_rb.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help="حذف كاش الترجمة المحفوظ (translation_cache.json) أيضاً مع الاسترجاع",
+    )
 
     p_rec = sub.add_parser(
         "recover",
@@ -325,7 +330,9 @@ def main(argv=None) -> int:
         return 0 if report.success else 1
 
     if args.command == "rollback":
-        restored, warnings = pipeline.rollback(args.game_dir)
+        restored, warnings = pipeline.rollback(
+            args.game_dir, clear_cache=getattr(args, "clear_cache", False)
+        )
         print(f"الملفات المسترجعة ({len(restored)}):")
         for rel in restored:
             print(f"  ✓ {rel}")

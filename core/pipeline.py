@@ -935,8 +935,8 @@ class AutoTranslatorPipeline:
         return report
 
     @staticmethod
-    def rollback(game_dir: str) -> Tuple[List[str], List[str]]:
-        return BackupManager.rollback(game_dir)
+    def rollback(game_dir: str, clear_cache: bool = False) -> Tuple[List[str], List[str]]:
+        return BackupManager.rollback(game_dir, clear_cache=clear_cache)
 
     @staticmethod
     def recover(game_dir: str) -> Tuple[bool, List[str], List[str]]:

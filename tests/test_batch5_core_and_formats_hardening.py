@@ -535,6 +535,162 @@ class Batch5CoreHardeningTests(unittest.TestCase):
         self.assertTrue(report.interrupted, f"errors={report.errors}, warnings={report.warnings}")
         self.assertFalse(report.success)
 
+    def test_rollback_clear_cache_cli_backup_and_gui_prompt(self) -> None:
+        from translators.google_batch import GoogleBatchTranslator
+        from ui.gui import TranslatorGUI
+        import tkinter as tk
+        import time
+
+        # 1) CLI rollback --clear-cache يمرر clear_cache=True إلى pipeline.rollback
+        observed_rb = []
+
+        class _RollbackCapturePipeline:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def rollback(self, game_dir, **kwargs):
+                observed_rb.append((game_dir, kwargs.get("clear_cache")))
+                return [], []
+
+        with patch.object(cli_main, "AutoTranslatorPipeline", _RollbackCapturePipeline):
+            self.assertEqual(cli_main.main(["rollback", self.root]), 0)
+            self.assertEqual(cli_main.main(["rollback", self.root, "--clear-cache"]), 0)
+        self.assertEqual(observed_rb, [(self.root, False), (self.root, True)])
+
+        # 2) BackupManager.rollback يحفظ الكاش افتراضياً ويحذفه عند clear_cache=True
+        g1 = os.path.join(self.root, "rb_cache_keep")
+        g2 = os.path.join(self.root, "rb_cache_wipe")
+        for gdir in (g1, g2):
+            os.makedirs(gdir, exist_ok=True)
+            state_dir = BackupManager.get_state_dir(gdir)
+            os.makedirs(state_dir, exist_ok=True)
+            cache_path = os.path.join(state_dir, "translation_cache.json")
+            GoogleBatchTranslator._save_cache_atomic(cache_path, {"Hello": "مرحباً"})
+            GoogleBatchTranslator._append_wal_batch(cache_path, [("World", "العالم")])
+
+        BackupManager.rollback(g1, clear_cache=False)
+        self.assertTrue(BackupManager.has_translation_cache(g1))
+
+        restored_wipe, warns_wipe = BackupManager.rollback(g2, clear_cache=True)
+        self.assertFalse(BackupManager.has_translation_cache(g2))
+        self.assertFalse(os.path.exists(BackupManager.get_state_dir(g2)))
+        self.assertIn("حذف (كاش الترجمة): translation_cache.json", restored_wipe)
+        self.assertTrue(any("backup_manifest.json" in w for w in warns_wipe))
+
+        # 3) في الواجهة الرسومية: الاكتفاء بزر حذف الكاش المستقل + زر داخل نافذة النسخ الاحتياطي وتنظيف .arabic_translator
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"تعذر تهيئة Tkinter في هذه البيئة: {exc}")
+        root.withdraw()
+        try:
+            gdir = os.path.join(self.root, "gui_rb_cache_keep")
+            os.makedirs(gdir, exist_ok=True)
+            target_file = os.path.join(gdir, "strings.json")
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write('{"Play": "Play"}')
+            BackupManager.backup_file(gdir, target_file)
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write('{"Play": "لعب"}')
+            cache_path = os.path.join(BackupManager.get_state_dir(gdir), "translation_cache.json")
+            GoogleBatchTranslator._save_cache_atomic(cache_path, {"Play": "لعب"})
+
+            app = TranslatorGUI(root=root, initial_game_dir="", pipeline=AutoTranslatorPipeline())
+            self.assertFalse(hasattr(app, "clear_cache_chk"))
+            self.assertFalse(hasattr(app, "rollback_clear_cache_chk"))
+            app.game_dir_var.set(gdir)
+            with patch("ui.gui.messagebox.askyesno", return_value=True) as mock_ask:
+                app.on_rollback_click()
+                self.assertEqual(mock_ask.call_count, 1)
+
+            deadline = time.monotonic() + 5.0
+            while app._is_busy and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.02)
+            root.update()
+
+            self.assertTrue(BackupManager.has_translation_cache(gdir))
+            with open(target_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"Play": "Play"}')
+
+            # حذف الكاش بعد الاسترجاع ينظف مجلد .arabic_translator الفارغ بالكامل
+            with patch("ui.gui.messagebox.askyesno", return_value=True):
+                app.on_delete_cache_click()
+            self.assertFalse(BackupManager.has_translation_cache(gdir))
+            self.assertFalse(os.path.exists(BackupManager.get_state_dir(gdir)))
+
+            # اختبار زر حذف الكاش المستقل على لعبة لم يُجرَ لها Rollback
+            g_btn = os.path.join(self.root, "gui_delete_cache_btn")
+            os.makedirs(g_btn, exist_ok=True)
+            btn_file = os.path.join(g_btn, "strings.json")
+            with open(btn_file, "w", encoding="utf-8") as f:
+                f.write('{"Start": "ابدأ"}')
+            btn_cache = os.path.join(BackupManager.get_state_dir(g_btn), "translation_cache.json")
+            GoogleBatchTranslator._save_cache_atomic(btn_cache, {"Start": "ابدأ"})
+            GoogleBatchTranslator._append_wal_batch(btn_cache, [("Quit", "خروج")])
+
+            app.game_dir_var.set(g_btn)
+            with patch("ui.gui.messagebox.askyesno", return_value=False):
+                app.on_delete_cache_click()
+            self.assertTrue(BackupManager.has_translation_cache(g_btn))
+
+            with patch("ui.gui.messagebox.askyesno", return_value=True):
+                app.on_delete_cache_click()
+            self.assertFalse(BackupManager.has_translation_cache(g_btn))
+            self.assertFalse(os.path.exists(BackupManager.get_state_dir(g_btn)))
+            with open(btn_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"Start": "ابدأ"}')
+
+            with patch("ui.gui.messagebox.showinfo") as mock_info:
+                app.on_delete_cache_click()
+                self.assertTrue(mock_info.called)
+
+            # اختبار النافذة المنبثقة «تم اكتشاف نسخة احتياطية سابقة» (زر حذف الكاش فقط دون checkboxes)
+            g_dlg = os.path.join(self.root, "gui_backup_dialog_cache")
+            os.makedirs(g_dlg, exist_ok=True)
+            dlg_file = os.path.join(g_dlg, "strings.json")
+            with open(dlg_file, "w", encoding="utf-8") as f:
+                f.write('{"Play": "Play"}')
+            BackupManager.backup_file(g_dlg, dlg_file)
+            with open(dlg_file, "w", encoding="utf-8") as f:
+                f.write('{"Play": "لعب"}')
+            dlg_cache = os.path.join(BackupManager.get_state_dir(g_dlg), "translation_cache.json")
+            GoogleBatchTranslator._save_cache_atomic(dlg_cache, {"Play": "لعب"})
+
+            app_dlg = TranslatorGUI(root=root, initial_game_dir="", pipeline=AutoTranslatorPipeline())
+
+            def _drive_delete_cache_then_keep() -> None:
+                dlg = app_dlg._last_backup_dialog
+                w = dlg._dialog_widgets
+                self.assertNotIn("cache_chk", w)
+                w["delete_cache_btn"].invoke()
+                self.assertFalse(BackupManager.has_translation_cache(g_dlg))
+                # النسخة الاحتياطية لا تزال موجودة لذا مجلد .arabic_translator يجب أن يبقى
+                self.assertTrue(os.path.isdir(BackupManager.get_state_dir(g_dlg)))
+                self.assertEqual(str(w["delete_cache_btn"].cget("state")), "disabled")
+                w["keep_btn"].invoke()
+
+            root.after(50, _drive_delete_cache_then_keep)
+            restored_dlg = app_dlg.prompt_backup_decision_if_present(g_dlg, async_rollback=False)
+            self.assertFalse(restored_dlg)
+            self.assertTrue(BackupManager.get_backup_summary(g_dlg)["has_backup"])
+            self.assertFalse(BackupManager.has_translation_cache(g_dlg))
+
+            # الاسترجاع بعد حذف الكاش يزيل .arabic_translator بالكامل
+            def _drive_restore() -> None:
+                app_dlg._last_backup_dialog._dialog_widgets["restore_btn"].invoke()
+
+            root.after(50, _drive_restore)
+            restored_dlg2 = app_dlg.prompt_backup_decision_if_present(g_dlg, async_rollback=False)
+            self.assertTrue(restored_dlg2)
+            self.assertFalse(BackupManager.get_backup_summary(g_dlg)["has_backup"])
+            self.assertFalse(os.path.exists(BackupManager.get_state_dir(g_dlg)))
+            with open(dlg_file, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"Play": "Play"}')
+        finally:
+            root.destroy()
+
+
 class Batch5FormatHandlersHardeningTests(unittest.TestCase):
     """اختبارات CORE-11 .. CORE-16 (معالجات الصيغ والترميز والـ BOM والتحقق الذري)."""
 

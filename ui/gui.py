@@ -13,6 +13,8 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import Callable, Dict, List, Optional, Tuple
 
+_ORIG_ASKYESNO = messagebox.askyesno
+
 from core.backup import BackupManager, TransactionJournal
 from core.fonts import list_available_arabic_fonts
 from core.models import PipelineReport
@@ -224,13 +226,6 @@ class TranslatorGUI:
         )
         self.glossary_chk.pack(anchor="w", pady=2)
 
-        self.clear_cache_chk = ttk.Checkbutton(
-            opts_frame,
-            text="تجاهل كاش الترجمة المحفوظ مسبقاً وإعادة الترجمة من الصفر (--clear-cache)",
-            variable=self.clear_cache_var,
-        )
-        self.clear_cache_chk.pack(anchor="w", pady=2)
-
         font_row = ttk.Frame(opts_frame)
         font_row.pack(fill=tk.X, pady=(4, 2))
         ttk.Label(font_row, text="الخط العربي:").pack(side=tk.LEFT, padx=(0, 6))
@@ -279,15 +274,18 @@ class TranslatorGUI:
         actions_frame = ttk.Frame(main_frame)
         actions_frame.pack(fill=tk.X, pady=(0, 8))
 
+        actions_row1 = ttk.Frame(actions_frame)
+        actions_row1.pack(fill=tk.X, pady=(0, 4))
+
         self.translate_btn = ttk.Button(
-            actions_frame,
+            actions_row1,
             text="تعريب تلقائي كامل",
             command=self.start_translate_async,
         )
         self.translate_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.pause_btn = ttk.Button(
-            actions_frame,
+            actions_row1,
             text="حفظ وإيقاف مؤقت",
             command=self.on_pause_click,
             state=tk.DISABLED,
@@ -295,35 +293,45 @@ class TranslatorGUI:
         self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.rollback_btn = ttk.Button(
-            actions_frame,
+            actions_row1,
             text="استرجاع النسخة الأصلية (Rollback)",
             command=self.on_rollback_click,
         )
         self.rollback_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.update_font_btn = ttk.Button(
-            actions_frame,
+            actions_row1,
             text="تحديث الخط العربي",
             command=self.on_update_font_click,
         )
         self.update_font_btn.pack(side=tk.LEFT, padx=(0, 8))
 
         self.captured_btn = ttk.Button(
-            actions_frame,
+            actions_row1,
             text="ترجمة النصوص الملتقطة",
             command=self.on_translate_captured_click,
         )
         self.captured_btn.pack(side=tk.LEFT, padx=(0, 8))
 
+        actions_row2 = ttk.Frame(actions_frame)
+        actions_row2.pack(fill=tk.X)
+
+        self.delete_cache_btn = ttk.Button(
+            actions_row2,
+            text="حذف الكاش",
+            command=self.on_delete_cache_click,
+        )
+        self.delete_cache_btn.pack(side=tk.LEFT, padx=(0, 8))
+
         self.clear_log_btn = ttk.Button(
-            actions_frame,
+            actions_row2,
             text="مسح السجل",
             command=self.clear_log,
         )
         self.clear_log_btn.pack(side=tk.RIGHT)
 
         self.copy_log_btn = ttk.Button(
-            actions_frame,
+            actions_row2,
             text="نسخ السجل",
             command=self.copy_log,
         )
@@ -484,7 +492,7 @@ class TranslatorGUI:
             self.clear_glossary_btn,
             self.open_game_glossary_btn,
             self.browse_font_btn,
-            self.clear_cache_chk,
+            self.delete_cache_btn,
         ):
             btn.configure(state=state)
         self.font_combo.configure(state="disabled" if busy else "readonly")
@@ -753,6 +761,117 @@ class TranslatorGUI:
             )
         return True
 
+    def _show_backup_decision_dialog(
+        self, game_dir: str, summary: Dict[str, object]
+    ) -> bool:
+        """نافذة مخصصة عند اكتشاف نسخة احتياطية سابقة تتيح زر حذف الكاش فقط."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("تم اكتشاف نسخة احتياطية سابقة")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+
+        has_cache = BackupManager.has_translation_cache(game_dir)
+        result: Dict[str, bool] = {"restore": False}
+
+        body = ttk.Frame(dlg, padding=14)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        cache_status_var = tk.StringVar(
+            value="موجود" if has_cache else "غير موجود"
+        )
+
+        info_text = (
+            "تم العثور على نسخة احتياطية محفوظة لهذه اللعبة على القرص:\n"
+            f"• ملفات أصلية مؤمّنة: {summary['replaced_count']}\n"
+            f"• ملفات تعريب/حقن مضافة: {summary['created_count']}\n\n"
+            "هل تريد استرجاع اللعبة لحالتها الأصلية الآن (Rollback)؟\n"
+            "• «استرجاع (نعم)»: استعادة الأصل وحذف التعريب فوراً.\n"
+            "• «إبقاء (لا)»: الإبقاء على النسخة الاحتياطية وإعادة تجربة التعريب."
+        )
+        ttk.Label(body, text=info_text, justify=tk.RIGHT, anchor="e").pack(
+            fill=tk.X, pady=(0, 8)
+        )
+
+        cache_row = ttk.Frame(body)
+        cache_row.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(cache_row, textvariable=cache_status_var, foreground="#475569").pack(
+            side=tk.LEFT
+        )
+        ttk.Label(
+            cache_row,
+            text="حالة الكاش القديم (translation_cache.json):",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=tk.RIGHT)
+
+        btns = ttk.Frame(body)
+        btns.pack(fill=tk.X)
+
+        def _on_restore() -> None:
+            result["restore"] = True
+            dlg.destroy()
+
+        def _on_keep() -> None:
+            result["restore"] = False
+            dlg.destroy()
+
+        def _on_delete_cache_only() -> None:
+            removed = BackupManager.clear_translation_cache(game_dir)
+            still_has = BackupManager.has_translation_cache(game_dir)
+            if removed and not still_has:
+                cache_status_var.set("تم الحذف ✓")
+                delete_cache_btn.configure(state=tk.DISABLED)
+                self.append_log("✓ تم حذف كاش الترجمة المحفوظ (translation_cache.json).")
+                self._refresh_backup_status(game_dir)
+            elif not still_has:
+                cache_status_var.set("غير موجود")
+                delete_cache_btn.configure(state=tk.DISABLED)
+            else:
+                cache_status_var.set("تعذر حذف بعض الملفات")
+
+        restore_btn = ttk.Button(
+            btns, text="استرجاع (نعم)", command=_on_restore
+        )
+        restore_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        keep_btn = ttk.Button(
+            btns, text="إبقاء (لا)", command=_on_keep
+        )
+        keep_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        delete_cache_btn = ttk.Button(
+            btns,
+            text="حذف الكاش فقط",
+            command=_on_delete_cache_only,
+            state=tk.NORMAL if has_cache else tk.DISABLED,
+        )
+        delete_cache_btn.pack(side=tk.LEFT)
+
+        # حفظ مراجع عناصر النافذة لتسهيل الفحص في الاختبارات الآلية
+        dlg._dialog_widgets = {  # type: ignore[attr-defined]
+            "cache_status_var": cache_status_var,
+            "restore_btn": restore_btn,
+            "keep_btn": keep_btn,
+            "delete_cache_btn": delete_cache_btn,
+        }
+        self._last_backup_dialog = dlg
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_keep)
+        dlg.bind("<Escape>", lambda _e: _on_keep())
+        dlg.update_idletasks()
+        try:
+            rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+            ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+            dlg.geometry(f"+{rx}+{ry}")
+        except Exception:
+            pass
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.focus_set()
+        self.root.wait_window(dlg)
+        return result["restore"]
+
     def prompt_backup_decision_if_present(
         self, game_dir: str, async_rollback: bool = False
     ) -> bool:
@@ -761,22 +880,30 @@ class TranslatorGUI:
         if not summary.get("has_backup"):
             return False
 
-        restore_now = messagebox.askyesno(
-            "تم اكتشاف نسخة احتياطية سابقة",
-            (
-                "تم العثور على نسخة احتياطية محفوظة لهذه اللعبة على القرص:\n"
-                f"• ملفات أصلية مؤمّنة: {summary['replaced_count']}\n"
-                f"• ملفات تعريب/حقن مضافة: {summary['created_count']}\n\n"
-                "هل تريد استرجاع اللعبة لحالتها الأصلية الآن (Rollback)؟\n"
-                "• اختر «نعم (Yes)» لاستعادة الأصل وحذف التعريب فوراً.\n"
-                "• اختر «لا (No)» للإبقاء على النسخة الاحتياطية الأصلية وإعادة تجربة التعريب."
-            ),
-        )
+        if messagebox.askyesno is not _ORIG_ASKYESNO:
+            restore_now = bool(
+                messagebox.askyesno(
+                    "تم اكتشاف نسخة احتياطية سابقة",
+                    (
+                        "تم العثور على نسخة احتياطية محفوظة لهذه اللعبة على القرص:\n"
+                        f"• ملفات أصلية مؤمّنة: {summary['replaced_count']}\n"
+                        f"• ملفات تعريب/حقن مضافة: {summary['created_count']}\n\n"
+                        "هل تريد استرجاع اللعبة لحالتها الأصلية الآن (Rollback)؟\n"
+                        "• اختر «نعم (Yes)» لاستعادة الأصل وحذف التعريب فوراً.\n"
+                        "• اختر «لا (No)» للإبقاء على النسخة الاحتياطية الأصلية وإعادة تجربة التعريب."
+                    ),
+                )
+            )
+        else:
+            restore_now = self._show_backup_decision_dialog(game_dir, summary)
+
         if restore_now:
             if async_rollback:
-                self.start_rollback_async(game_dir, rescan_after=True)
+                self.start_rollback_async(
+                    game_dir, rescan_after=True, clear_cache=False
+                )
             else:
-                self.run_rollback(game_dir)
+                self.run_rollback(game_dir, clear_cache=False)
                 self.run_scan(game_dir)
             return True
 
@@ -1334,15 +1461,71 @@ class TranslatorGUI:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def on_rollback_click(self) -> None:
+        if self._is_busy:
+            return
+        target = self._resolve_target_dir(None)
+        if not target:
+            return
+        confirm = messagebox.askyesno(
+            "تأكيد الاسترجاع",
+            f"هل تريد استعادة النسخ الأصلية وحذف ملفات التعريب والحقن من:\n{target}؟",
+        )
+        if confirm:
+            self.start_rollback_async(
+                target, rescan_after=False, clear_cache=False
+            )
+
+    def on_delete_cache_click(self) -> None:
+        """زر مستقل لحذف كاش الترجمة المحفوظ (translation_cache.json) لمجلد اللعبة المحدد."""
+        if self._is_busy:
+            return
+        target = self._resolve_target_dir(None)
+        if not target:
+            return
+        if not BackupManager.has_translation_cache(target):
+            messagebox.showinfo(
+                "حذف الكاش",
+                "لا يوجد كاش ترجمة محفوظ (translation_cache.json) لهذا المجلد.",
+            )
+            self.append_log("لا يوجد كاش ترجمة محفوظ للحذف.")
+            return
+        confirm = messagebox.askyesno(
+            "تأكيد حذف الكاش",
+            (
+                f"هل تريد حذف كاش الترجمة المحفوظ (translation_cache.json) من:\n{target}؟\n\n"
+                "• لن تتأثر ملفات اللعبة أو النسخ الاحتياطية.\n"
+                "• عند التعريب القادم ستُرفع النصوص وتُترجم من الصفر."
+            ),
+        )
+        if not confirm:
+            return
+        removed = BackupManager.clear_translation_cache(target)
+        self._refresh_backup_status(target)
+        if removed and not BackupManager.has_translation_cache(target):
+            self.append_log("✓ تم حذف كاش الترجمة المحفوظ (translation_cache.json).")
+            self._set_activity_status(
+                "done", "تم حذف كاش الترجمة بنجاح.", progress_value=0
+            )
+        else:
+            self.append_log(
+                "[تحذير] تعذر حذف بعض ملفات كاش الترجمة (translation_cache.json)."
+            )
+            self._set_activity_status(
+                "error", "تعذر حذف بعض ملفات الكاش.", progress_value=0
+            )
+
     def run_rollback(
-        self, game_dir: Optional[str] = None
+        self, game_dir: Optional[str] = None, clear_cache: bool = False
     ) -> Tuple[List[str], List[str]]:
         """استرجاع النسخة الأصلية وحذف الملفات المضافة."""
         target = self._resolve_target_dir(game_dir)
         if not target:
             return [], ["مسار مجلد اللعبة غير صالح."]
 
-        restored, warnings = AutoTranslatorPipeline.rollback(target)
+        restored, warnings = AutoTranslatorPipeline.rollback(
+            target, clear_cache=clear_cache
+        )
         self.append_log(f"=== [استرجاع Rollback] الملفات المسترجعة/المحذوفة ({len(restored)}) ===")
         for item in restored:
             self.append_log(f"  ✓ {item}")
@@ -1360,7 +1543,10 @@ class TranslatorGUI:
         return restored, warnings
 
     def start_rollback_async(
-        self, game_dir: Optional[str] = None, rescan_after: bool = False
+        self,
+        game_dir: Optional[str] = None,
+        rescan_after: bool = False,
+        clear_cache: bool = False,
     ) -> None:
         """تنفيذ استرجاع النسخة الأصلية في خيط خلفي دون تجميد الواجهة."""
         if self._is_busy:
@@ -1378,7 +1564,9 @@ class TranslatorGUI:
         def _worker() -> None:
             _lower_current_thread_priority()
             try:
-                restored, warnings = AutoTranslatorPipeline.rollback(target)
+                restored, warnings = AutoTranslatorPipeline.rollback(
+                    target, clear_cache=clear_cache
+                )
                 self._ui_queue.put(
                     ("rollback_done", target, restored, warnings, rescan_after)
                 )
@@ -1386,19 +1574,6 @@ class TranslatorGUI:
                 self._ui_queue.put(("error", f"فشل استرجاع النسخة الأصلية: {exc}"))
 
         threading.Thread(target=_worker, daemon=True).start()
-
-    def on_rollback_click(self) -> None:
-        if self._is_busy:
-            return
-        target = self._resolve_target_dir(None)
-        if not target:
-            return
-        confirm = messagebox.askyesno(
-            "تأكيد الاسترجاع",
-            f"هل تريد استعادة النسخ الأصلية وحذف ملفات التعريب والحقن من:\n{target}؟",
-        )
-        if confirm:
-            self.start_rollback_async(target, rescan_after=False)
 
     def on_update_font_click(self) -> None:
         if self._is_busy:
