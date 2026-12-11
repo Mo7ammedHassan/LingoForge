@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""الواجهة الرسومية (GUI) لأداة التعريب التلقائية باستخدام Tkinter."""
+"""الواجهة الرسومية الحديثة (GUI) لأداة التعريب التلقائية LingoForge باستخدام Tkinter."""
 
 import ctypes
 import json
@@ -9,9 +9,8 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
-from typing import Callable, Dict, List, Optional, Tuple
+from tkinter import colorchooser, filedialog, messagebox, ttk
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _ORIG_ASKYESNO = messagebox.askyesno
 
@@ -20,6 +19,25 @@ from core.fonts import list_available_arabic_fonts
 from core.models import PipelineReport
 from core.pipeline import AutoTranslatorPipeline
 from translators.glossary import ensure_game_glossary_template
+from ui.theme import (
+    CUSTOMIZABLE_COLOR_FIELDS,
+    DEFAULT_THEME_NAME,
+    THEMES,
+    THEME_ORDER,
+    ThemedButton,
+    ThemedCheckbutton,
+    apply_windows_titlebar_theme,
+    build_stage_styles,
+    configure_ttk_styles,
+    enable_windows_dpi_awareness,
+    get_theme_config_path,
+    get_window_dpi_scale,
+    load_bundled_ui_fonts,
+    load_theme_config,
+    resolve_palette,
+    resolve_preview_font_family,
+    save_theme_config,
+)
 
 
 def _lower_current_thread_priority() -> None:
@@ -54,6 +72,7 @@ class TranslatorGUI:
     }
 
     _CUSTOM_FONT_LABEL = "خط مخصص من الجهاز..."
+    _PREVIEW_SAMPLE_TEXT = "مرحباً بك في عالم اللعبة — استعد للمغامرة!"
 
     def __init__(
         self,
@@ -62,10 +81,34 @@ class TranslatorGUI:
         pipeline: Optional[AutoTranslatorPipeline] = None,
     ) -> None:
         self._owns_root = root is None
+        if root is None:
+            enable_windows_dpi_awareness()
         self.root = root if root is not None else tk.Tk()
-        self.root.title("أداة التعريب التلقائية للألعاب والبرامج — Auto Translator")
-        self.root.geometry("860x730")
-        self.root.minsize(740, 600)
+        self._dpi_scale = get_window_dpi_scale(self.root)
+        self.root.title("LingoForge — أداة التعريب التلقائية للألعاب")
+        try:
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+        except tk.TclError:
+            sw, sh = 1920, 1080
+        win_w = min(self._s(960), max(820, sw - 60))
+        win_h = min(self._s(760), max(620, sh - 80))
+        min_w = min(self._s(820), max(640, sw - 80))
+        min_h = min(self._s(620), max(500, sh - 100))
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.minsize(min_w, min_h)
+
+        self._ui_font = load_bundled_ui_fonts(self.root)
+        self._theme_name, self._theme_overrides = load_theme_config()
+        self._palette = resolve_palette(self._theme_name, self._theme_overrides)
+        self._stage_styles = build_stage_styles(self._palette)
+        self._current_stage = "idle"
+        self._active_tab = "quick"
+        self._log_expanded = True
+        self._engine_supported_state: Optional[bool] = None
+        self._backup_state_kind = "clean"
+        self._theme_dialog: Optional[tk.Toplevel] = None
+        self._style = ttk.Style(self.root)
 
         self._custom_pipeline = pipeline
         self._ui_queue: "queue.Queue[tuple]" = queue.Queue()
@@ -86,6 +129,12 @@ class TranslatorGUI:
         self.file_label_var = tk.StringVar(value="—")
         self.score_label_var = tk.StringVar(value="—")
         self.backup_label_var = tk.StringVar(value="—")
+        self.header_engine_var = tk.StringVar(value="جاهز للفحص")
+        self.card_score_badge_var = tk.StringVar(value="—")
+        self.progress_pct_var = tk.StringVar(value="")
+        self.theme_btn_var = tk.StringVar(value="")
+        self.log_toggle_var = tk.StringVar(value="▾  السجل المباشر")
+
         self.shape_var = tk.BooleanVar(value=True)
         self.inject_var = tk.BooleanVar(value=True)
         self.rpgmaker_fix_var = tk.BooleanVar(value=True)
@@ -135,7 +184,12 @@ class TranslatorGUI:
         self.stage_badge_var = tk.StringVar(value="جاهز")
         self.progress_text_var = tk.StringVar(value="جاهز — اختر مجلد اللعبة للبدء.")
 
+        self._themed_buttons: List[ThemedButton] = []
+        self._themed_checks: List[ThemedCheckbutton] = []
         self._build_widgets()
+        self.apply_theme(self._theme_name, self._theme_overrides, persist=False)
+        self._update_font_preview()
+
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         if self._owns_root:
             self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
@@ -144,91 +198,354 @@ class TranslatorGUI:
         if initial_game_dir and os.path.isdir(initial_game_dir):
             self._init_scan_after_id = self.root.after(50, self.start_scan_async)
 
+    # ------------------------------------------------------------------
+    # بناء الواجهة الحديثة (RTL Flat-Modern Cards + 2 Tabs + Collapsible Log)
+    # ------------------------------------------------------------------
+
+    def _s(self, px: int) -> int:
+        """تحويل القياس بالبكسل حسب معامل DPI للشاشة للحفاظ على تناسق المساحات."""
+        return max(1, int(round(px * self._dpi_scale)))
+
+    def _make_check(
+        self,
+        parent: tk.Misc,
+        text: str,
+        variable: tk.BooleanVar,
+    ) -> ThemedCheckbutton:
+        chk = ThemedCheckbutton(
+            parent,
+            text=text,
+            variable=variable,
+            palette=self._palette,
+            font=(self._ui_font, 9),
+            dpi_scale=self._dpi_scale,
+        )
+        self._themed_checks.append(chk)
+        return chk
+
+    def _make_btn(
+        self,
+        parent: tk.Misc,
+        text: str = "",
+        command: Optional[Callable[[], Any]] = None,
+        variant: str = "secondary",
+        **kwargs: Any,
+    ) -> ThemedButton:
+        if "padx" in kwargs:
+            kwargs["padx"] = self._s(int(kwargs["padx"]))
+        if "pady" in kwargs:
+            kwargs["pady"] = self._s(int(kwargs["pady"]))
+        btn = ThemedButton(
+            parent,
+            text=text,
+            command=command,
+            variant=variant,
+            palette=self._palette,
+            font=kwargs.pop("font", (self._ui_font, 9, "bold" if variant == "primary" else "normal")),
+            **kwargs,
+        )
+        self._themed_buttons.append(btn)
+        return btn
+
+    def _make_card(self, parent: tk.Misc) -> tk.Frame:
+        return tk.Frame(parent, bd=0, highlightthickness=1)
+
     def _build_widgets(self) -> None:
-        main_frame = ttk.Frame(self.root, padding=12)
-        main_frame.pack(fill=tk.BOTH, expand=True)
+        ui = self._ui_font
 
-        # 1. قسم اختيار مجلد اللعبة
-        path_frame = ttk.LabelFrame(main_frame, text="1. مجلد اللعبة أو البرنامج", padding=8)
-        path_frame.pack(fill=tk.X, pady=(0, 8))
+        # 0. الشريط العلوي (Header Bar)
+        self._header_bar = tk.Frame(self.root, padx=16, pady=10)
+        self._header_bar.pack(fill=tk.X)
+        self._header_divider = tk.Frame(self.root, height=1)
+        self._header_divider.pack(fill=tk.X)
 
-        self.dir_entry = ttk.Entry(path_frame, textvariable=self.game_dir_var)
-        self.dir_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        # الجانب الأيمن: الشعار والعنوان
+        brand_box = tk.Frame(self._header_bar)
+        brand_box.pack(side=tk.RIGHT)
+        self._brand_box = brand_box
 
-        self.browse_btn = ttk.Button(
-            path_frame, text="استعراض...", command=self.browse_game_dir
+        self._logo_badge = tk.Label(
+            brand_box,
+            text="LF",
+            font=(ui, 10, "bold"),
+            padx=8,
+            pady=3,
         )
-        self.browse_btn.pack(side=tk.LEFT, padx=(0, 6))
+        self._logo_badge.pack(side=tk.RIGHT, padx=(8, 0))
 
-        self.scan_btn = ttk.Button(
-            path_frame, text="فحص اللعبة", command=self.start_scan_async
+        self._brand_title = tk.Label(
+            brand_box,
+            text="LingoForge",
+            font=(ui, 13, "bold"),
         )
-        self.scan_btn.pack(side=tk.LEFT)
+        self._brand_title.pack(side=tk.RIGHT, padx=(8, 0))
 
-        # 2. قسم معلومات المحرك والملف المرشح
-        info_frame = ttk.LabelFrame(
-            main_frame, text="2. نتائج الفحص التلقائي (بدون موديل)", padding=8
+        self._brand_subtitle = tk.Label(
+            brand_box,
+            text="معرّب الألعاب التلقائي",
+            font=(ui, 8),
+            padx=8,
+            pady=2,
         )
-        info_frame.pack(fill=tk.X, pady=(0, 8))
-        info_frame.columnconfigure(1, weight=1)
+        self._brand_subtitle.pack(side=tk.RIGHT)
 
-        info_rows = (
-            ("المحرك:", self.engine_label_var),
-            ("المعمارية / الواجهة:", self.arch_label_var),
-            ("مصدر النصوص الفائز:", self.file_label_var),
-            ("درجة الثقة / القابل للترجمة:", self.score_label_var),
-            ("حالة النسخ الاحتياطي:", self.backup_label_var),
+        # الجانب الأيسر: شارة المحرك + تبديل السمة + تخصيص الألوان
+        tools_box = tk.Frame(self._header_bar)
+        tools_box.pack(side=tk.LEFT)
+        self._header_tools_box = tools_box
+
+        self.customize_colors_btn = self._make_btn(
+            tools_box,
+            text="ألوان",
+            command=self._open_theme_customizer_dialog,
+            variant="ghost",
+            font=(ui, 8),
+            padx=9,
+            pady=4,
         )
-        for idx, (label_txt, var) in enumerate(info_rows):
-            ttk.Label(info_frame, text=label_txt, anchor="e").grid(
-                row=idx, column=0, sticky="w", padx=(0, 10), pady=2
-            )
-            ttk.Label(info_frame, textvariable=var, anchor="w").grid(
-                row=idx, column=1, sticky="ew", pady=2
-            )
+        self.customize_colors_btn.pack(side=tk.LEFT, padx=(0, 6))
 
-        # 3. قسم خيارات المعالجة والحقن
-        opts_frame = ttk.LabelFrame(main_frame, text="3. خيارات التعريب", padding=8)
-        opts_frame.pack(fill=tk.X, pady=(0, 8))
-
-        self.shape_chk = ttk.Checkbutton(
-            opts_frame,
-            text="تشبيك الحروف العربية وعكس الاتجاه (Visual BiDi — مناسب لمحركات LTR)",
-            variable=self.shape_var,
+        self.theme_cycle_btn = self._make_btn(
+            tools_box,
+            textvariable=self.theme_btn_var,
+            command=self.cycle_theme,
+            variant="ghost",
+            font=(ui, 8),
+            padx=9,
+            pady=4,
         )
-        self.shape_chk.pack(anchor="w", pady=2)
+        self.theme_cycle_btn.pack(side=tk.LEFT, padx=(0, 8))
 
-        self.inject_chk = ttk.Checkbutton(
-            opts_frame,
-            text="بناء وحقن دعم الخط العربي وقت التشغيل (عند توفره للمحرك)",
-            variable=self.inject_var,
+        self._header_engine_pill = tk.Label(
+            tools_box,
+            textvariable=self.header_engine_var,
+            font=(ui, 8, "bold"),
+            padx=10,
+            pady=4,
         )
-        self.inject_chk.pack(anchor="w", pady=2)
+        self._header_engine_pill.pack(side=tk.LEFT)
 
-        self.rpgmaker_fix_chk = ttk.Checkbutton(
-            opts_frame,
-            text="RPG Maker: رسم الحوار العربي متصلاً بدل حرفاً حرفاً (إضافة JS قابلة للاسترجاع)",
-            variable=self.rpgmaker_fix_var,
+        # الحاوية الرئيسية
+        self._main_frame = tk.Frame(self.root, padx=14, pady=12)
+        self._main_frame.pack(fill=tk.BOTH, expand=True)
+
+        # 1. بطاقة اختيار مجلد اللعبة (RTL: التسمية يميناً -> الإدخال -> استعراض -> فحص يساراً)
+        self._path_card = self._make_card(self._main_frame)
+        self._path_card.pack(fill=tk.X, pady=(0, 10))
+        self._path_inner = tk.Frame(self._path_card, padx=12, pady=10)
+        self._path_inner.pack(fill=tk.X)
+
+        self._path_title_lbl = tk.Label(
+            self._path_inner,
+            text="مجلد اللعبة:",
+            font=(ui, 10, "bold"),
+            anchor="e",
         )
-        self.rpgmaker_fix_chk.pack(anchor="w", pady=2)
+        self._path_title_lbl.pack(side=tk.RIGHT, padx=(10, 0))
 
-        self.deep_scan_chk = ttk.Checkbutton(
-            opts_frame,
-            text="فحص عميق ذكي لمصادر Unity (الأصول والمشاهد وAddressables — سريع بالفهارس ويمكن تعطيله)",
-            variable=self.deep_scan_var,
+        self._dir_entry_wrap = tk.Frame(self._path_inner, highlightthickness=1, padx=6, pady=4)
+        self._dir_entry_wrap.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(8, 0))
+
+        self.dir_entry = tk.Entry(
+            self._dir_entry_wrap,
+            textvariable=self.game_dir_var,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            font=(ui, 10),
         )
-        self.deep_scan_chk.pack(anchor="w", pady=2)
+        self.dir_entry.pack(fill=tk.X, expand=True)
 
-        self.glossary_chk = ttk.Checkbutton(
-            opts_frame,
-            text="تفعيل قاموس مصطلحات الألعاب (تصحيح القوائم وحماية الأسماء والمصطلحات المخصصة)",
-            variable=self.use_glossary_var,
+        self.browse_btn = self._make_btn(
+            self._path_inner,
+            text="استعراض...",
+            command=self.browse_game_dir,
+            variant="secondary",
+            font=(ui, 9),
+            padx=12,
+            pady=5,
         )
-        self.glossary_chk.pack(anchor="w", pady=2)
+        self.browse_btn.pack(side=tk.RIGHT, padx=(6, 0))
 
-        font_row = ttk.Frame(opts_frame)
-        font_row.pack(fill=tk.X, pady=(4, 2))
-        ttk.Label(font_row, text="الخط العربي:").pack(side=tk.LEFT, padx=(0, 6))
+        self.scan_btn = self._make_btn(
+            self._path_inner,
+            text="فحص اللعبة",
+            command=self.start_scan_async,
+            variant="accent",
+            font=(ui, 9, "bold"),
+            padx=14,
+            pady=5,
+        )
+        self.scan_btn.pack(side=tk.RIGHT)
+
+        # 2. شريط بطاقات الملخص الذكية (4 بطاقات متساوية من اليمين إلى اليسار)
+        self._summary_grid = tk.Frame(self._main_frame)
+        self._summary_grid.pack(fill=tk.X, pady=(0, 10))
+        for col in range(4):
+            self._summary_grid.columnconfigure(col, weight=1, uniform="summary")
+
+        # البطاقة 1 (أقصى اليمين — العمود 3): المحرك والمعمارية
+        self._card_engine = self._make_card(self._summary_grid)
+        self._card_engine.grid(row=0, column=3, sticky="nsew", padx=(6, 0))
+        self._card_engine_in = tk.Frame(self._card_engine, padx=10, pady=8)
+        self._card_engine_in.pack(fill=tk.BOTH, expand=True)
+        self._card_engine_hdr = tk.Frame(self._card_engine_in)
+        self._card_engine_hdr.pack(fill=tk.X)
+        self._card_engine_title = tk.Label(
+            self._card_engine_hdr, text="المحرك", font=(ui, 8, "bold"), anchor="e"
+        )
+        self._card_engine_title.pack(side=tk.RIGHT)
+        self._engine_dot = tk.Label(self._card_engine_hdr, text="●", font=(ui, 9))
+        self._engine_dot.pack(side=tk.LEFT)
+        self._card_engine_val = tk.Label(
+            self._card_engine_in,
+            textvariable=self.engine_label_var,
+            font=(ui, 10, "bold"),
+            anchor="e",
+            justify=tk.RIGHT,
+        )
+        self._card_engine_val.pack(fill=tk.X, pady=(3, 1))
+        self._card_arch_val = tk.Label(
+            self._card_engine_in,
+            textvariable=self.arch_label_var,
+            font=(ui, 8),
+            anchor="e",
+            justify=tk.RIGHT,
+            wraplength=self._s(200),
+        )
+        self._card_arch_val.pack(fill=tk.X)
+
+        # البطاقة 2 (العمود 2): مصدر النصوص الفائز
+        self._card_file = self._make_card(self._summary_grid)
+        self._card_file.grid(row=0, column=2, sticky="nsew", padx=4)
+        self._card_file_in = tk.Frame(self._card_file, padx=10, pady=8)
+        self._card_file_in.pack(fill=tk.BOTH, expand=True)
+        self._card_file_hdr = tk.Frame(self._card_file_in)
+        self._card_file_hdr.pack(fill=tk.X)
+        self._card_file_title = tk.Label(
+            self._card_file_hdr, text="مصدر النصوص", font=(ui, 8, "bold"), anchor="e"
+        )
+        self._card_file_title.pack(side=tk.RIGHT)
+        self._score_pill = tk.Label(
+            self._card_file_hdr,
+            textvariable=self.card_score_badge_var,
+            font=(ui, 8, "bold"),
+            padx=6,
+            pady=1,
+        )
+        self._score_pill.pack(side=tk.LEFT)
+        self._card_file_val = tk.Label(
+            self._card_file_in,
+            textvariable=self.file_label_var,
+            font=(ui, 9, "bold"),
+            anchor="e",
+            justify=tk.RIGHT,
+            wraplength=self._s(200),
+        )
+        self._card_file_val.pack(fill=tk.X, pady=(3, 0))
+
+        # البطاقة 3 (العمود 1): درجة الثقة والكمية
+        self._card_score = self._make_card(self._summary_grid)
+        self._card_score.grid(row=0, column=1, sticky="nsew", padx=4)
+        self._card_score_in = tk.Frame(self._card_score, padx=10, pady=8)
+        self._card_score_in.pack(fill=tk.BOTH, expand=True)
+        self._card_score_title = tk.Label(
+            self._card_score_in, text="الثقة والقابل للترجمة", font=(ui, 8, "bold"), anchor="e"
+        )
+        self._card_score_title.pack(fill=tk.X)
+        self._card_score_val = tk.Label(
+            self._card_score_in,
+            textvariable=self.score_label_var,
+            font=(ui, 9),
+            anchor="e",
+            justify=tk.RIGHT,
+            wraplength=self._s(200),
+        )
+        self._card_score_val.pack(fill=tk.X, pady=(4, 0))
+
+        # البطاقة 4 (أقصى اليسار — العمود 0): النسخ الاحتياطي والأمان
+        self._card_backup = self._make_card(self._summary_grid)
+        self._card_backup.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self._card_backup_in = tk.Frame(self._card_backup, padx=10, pady=8)
+        self._card_backup_in.pack(fill=tk.BOTH, expand=True)
+        self._card_backup_hdr = tk.Frame(self._card_backup_in)
+        self._card_backup_hdr.pack(fill=tk.X)
+        self._card_backup_title = tk.Label(
+            self._card_backup_hdr, text="النسخ الاحتياطي", font=(ui, 8, "bold"), anchor="e"
+        )
+        self._card_backup_title.pack(side=tk.RIGHT)
+        self._backup_dot = tk.Label(self._card_backup_hdr, text="●", font=(ui, 9))
+        self._backup_dot.pack(side=tk.LEFT)
+        self._card_backup_val = tk.Label(
+            self._card_backup_in,
+            textvariable=self.backup_label_var,
+            font=(ui, 9),
+            anchor="e",
+            justify=tk.RIGHT,
+            wraplength=self._s(200),
+        )
+        self._card_backup_val.pack(fill=tk.X, pady=(4, 0))
+
+        # 3. منطقة العمل الرئيسية بنظام تبويبين (التعريب السريع / خيارات متقدمة وأدوات)
+        self._workspace_card = self._make_card(self._main_frame)
+        self._workspace_card.pack(fill=tk.X, pady=(0, 10))
+
+        self._tab_bar = tk.Frame(self._workspace_card, padx=12)
+        self._tab_bar.pack(fill=tk.X)
+        self._tab_divider = tk.Frame(self._workspace_card, height=1)
+        self._tab_divider.pack(fill=tk.X)
+
+        self._tab_quick_wrap = tk.Frame(self._tab_bar)
+        self._tab_quick_wrap.pack(side=tk.RIGHT, padx=(10, 0))
+        self._tab_quick_btn = tk.Button(
+            self._tab_quick_wrap,
+            text="التعريب السريع",
+            command=lambda: self._select_tab("quick"),
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=(ui, 9, "bold"),
+            padx=10,
+            pady=8,
+        )
+        self._tab_quick_btn.pack(fill=tk.X)
+        self._tab_quick_ind = tk.Frame(self._tab_quick_wrap, height=2)
+        self._tab_quick_ind.pack(fill=tk.X)
+
+        self._tab_adv_wrap = tk.Frame(self._tab_bar)
+        self._tab_adv_wrap.pack(side=tk.RIGHT)
+        self._tab_adv_btn = tk.Button(
+            self._tab_adv_wrap,
+            text="خيارات متقدمة وأدوات",
+            command=lambda: self._select_tab("advanced"),
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=(ui, 9),
+            padx=10,
+            pady=8,
+        )
+        self._tab_adv_btn.pack(fill=tk.X)
+        self._tab_adv_ind = tk.Frame(self._tab_adv_wrap, height=2)
+        self._tab_adv_ind.pack(fill=tk.X)
+
+        self._tab_body = tk.Frame(self._workspace_card, padx=14, pady=12)
+        self._tab_body.pack(fill=tk.X)
+
+        # --- محتوى التبويب الأول: التعريب السريع ---
+        self._quick_pane = tk.Frame(self._tab_body)
+        self._quick_pane.pack(fill=tk.X)
+
+        # صف الخط العربي + المعاينة الحية للخط
+        font_row = tk.Frame(self._quick_pane)
+        font_row.pack(fill=tk.X, pady=(0, 8))
+        self._font_row = font_row
+
+        self._font_lbl = tk.Label(font_row, text="الخط العربي:", font=(ui, 9, "bold"))
+        self._font_lbl.pack(side=tk.RIGHT, padx=(8, 0))
+
         font_values = [opt["display_name"] for opt in self._font_options] + [
             self._CUSTOM_FONT_LABEL
         ]
@@ -237,153 +554,790 @@ class TranslatorGUI:
             textvariable=self.font_choice_var,
             values=font_values,
             state="readonly",
-            width=30,
+            style="Modern.TCombobox",
+            width=26,
         )
-        self.font_combo.pack(side=tk.LEFT, padx=(0, 6))
+        self.font_combo.pack(side=tk.RIGHT, padx=(6, 0))
         self.font_combo.bind("<<ComboboxSelected>>", self._on_font_combo_selected)
-        self.browse_font_btn = ttk.Button(
-            font_row, text="اختيار ملف خط...", command=self.browse_custom_font
-        )
-        self.browse_font_btn.pack(side=tk.LEFT, padx=(0, 8))
-        self.font_desc_label = ttk.Label(
-            font_row, textvariable=self.font_desc_var, anchor="w"
-        )
-        self.font_desc_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        glossary_row = ttk.Frame(opts_frame)
-        glossary_row.pack(fill=tk.X, pady=(4, 2))
-        ttk.Label(glossary_row, text="قاموس إضافي (اختياري):").pack(side=tk.LEFT, padx=(0, 6))
-        self.glossary_entry = ttk.Entry(glossary_row, textvariable=self.custom_glossary_var)
-        self.glossary_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.browse_glossary_btn = ttk.Button(
-            glossary_row, text="اختيار ملف...", command=self.browse_custom_glossary
+        self.browse_font_btn = self._make_btn(
+            font_row,
+            text="ملف خط...",
+            command=self.browse_custom_font,
+            variant="secondary",
+            font=(ui, 9),
+            padx=10,
+            pady=4,
         )
-        self.browse_glossary_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.clear_glossary_btn = ttk.Button(
-            glossary_row, text="مسح", command=self.clear_custom_glossary
+        self.browse_font_btn.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self._font_preview_box = tk.Frame(font_row, highlightthickness=1, padx=10, pady=4)
+        self._font_preview_box.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+        self._font_preview_label = tk.Label(
+            self._font_preview_box,
+            text=self._PREVIEW_SAMPLE_TEXT,
+            font=(ui, 11),
+            anchor="e",
+            justify=tk.RIGHT,
         )
-        self.clear_glossary_btn.pack(side=tk.LEFT, padx=(0, 6))
-        self.open_game_glossary_btn = ttk.Button(
-            glossary_row,
-            text="فتح/إنشاء قاموس اللعبة",
+        self._font_preview_label.pack(fill=tk.X, expand=True)
+
+        self.font_desc_label = tk.Label(
+            self._quick_pane,
+            textvariable=self.font_desc_var,
+            font=(ui, 8),
+            anchor="e",
+        )
+        self.font_desc_label.pack(fill=tk.X, pady=(0, 8))
+
+        # صف القاموس السريع
+        quick_glossary_row = tk.Frame(self._quick_pane)
+        quick_glossary_row.pack(fill=tk.X, pady=(0, 10))
+        self._quick_glossary_row = quick_glossary_row
+
+        self.glossary_chk = self._make_check(
+            quick_glossary_row,
+            text="تفعيل قاموس مصطلحات الألعاب (تصحيح القوائم وحماية الأسماء)",
+            variable=self.use_glossary_var,
+        )
+        self.glossary_chk.pack(side=tk.RIGHT)
+
+        self.open_game_glossary_btn = self._make_btn(
+            quick_glossary_row,
+            text="فتح / إنشاء قاموس اللعبة",
             command=self.open_or_create_game_glossary,
+            variant="secondary",
+            font=(ui, 9),
+            padx=11,
+            pady=4,
         )
         self.open_game_glossary_btn.pack(side=tk.LEFT)
 
-        # 4. أزرار التنفيذ الرئيسية
-        actions_frame = ttk.Frame(main_frame)
-        actions_frame.pack(fill=tk.X, pady=(0, 8))
+        self._quick_divider = tk.Frame(self._quick_pane, height=1)
+        self._quick_divider.pack(fill=tk.X, pady=(0, 10))
 
-        actions_row1 = ttk.Frame(actions_frame)
-        actions_row1.pack(fill=tk.X, pady=(0, 4))
+        # شريط التنفيذ الرئيسي (أخضر للتعريب يميناً، كهرماني للإيقاف، أحمر محدد للاسترجاع يساراً)
+        actions_row = tk.Frame(self._quick_pane)
+        actions_row.pack(fill=tk.X)
+        self._quick_actions_row = actions_row
 
-        self.translate_btn = ttk.Button(
-            actions_row1,
-            text="تعريب تلقائي كامل",
+        self.translate_btn = self._make_btn(
+            actions_row,
+            text="▶   تعريب تلقائي كامل",
             command=self.start_translate_async,
+            variant="primary",
+            font=(ui, 10, "bold"),
+            padx=18,
+            pady=7,
         )
-        self.translate_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.translate_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
-        self.pause_btn = ttk.Button(
-            actions_row1,
-            text="حفظ وإيقاف مؤقت",
+        self.pause_btn = self._make_btn(
+            actions_row,
+            text="⏸   حفظ وإيقاف مؤقت",
             command=self.on_pause_click,
+            variant="warning",
             state=tk.DISABLED,
+            font=(ui, 9, "bold"),
+            padx=14,
+            pady=7,
         )
-        self.pause_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.pause_btn.pack(side=tk.RIGHT)
 
-        self.rollback_btn = ttk.Button(
-            actions_row1,
-            text="استرجاع النسخة الأصلية (Rollback)",
+        self.rollback_btn = self._make_btn(
+            actions_row,
+            text="↺   استرجاع النسخة الأصلية (Rollback)",
             command=self.on_rollback_click,
+            variant="danger",
+            font=(ui, 9, "bold"),
+            padx=12,
+            pady=7,
         )
-        self.rollback_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.rollback_btn.pack(side=tk.LEFT)
 
-        self.update_font_btn = ttk.Button(
-            actions_row1,
+        # --- محتوى التبويب الثاني: خيارات متقدمة وأدوات ---
+        self._adv_pane = tk.Frame(self._tab_body)
+
+        self._adv_opts_title = tk.Label(
+            self._adv_pane,
+            text="خيارات المعالجة والمحركات",
+            font=(ui, 9, "bold"),
+            anchor="e",
+        )
+        self._adv_opts_title.pack(fill=tk.X, pady=(0, 4))
+
+        self.shape_chk = self._make_check(
+            self._adv_pane,
+            text="تشبيك الحروف العربية وعكس الاتجاه (Visual BiDi — مناسب لمحركات LTR)",
+            variable=self.shape_var,
+        )
+        self.shape_chk.pack(anchor="e", pady=2)
+
+        self.inject_chk = self._make_check(
+            self._adv_pane,
+            text="بناء وحقن دعم الخط العربي وقت التشغيل (عند توفره للمحرك)",
+            variable=self.inject_var,
+        )
+        self.inject_chk.pack(anchor="e", pady=2)
+
+        self.rpgmaker_fix_chk = self._make_check(
+            self._adv_pane,
+            text="RPG Maker: رسم الحوار العربي متصلاً بدل حرفاً حرفاً (إضافة JS قابلة للاسترجاع)",
+            variable=self.rpgmaker_fix_var,
+        )
+        self.rpgmaker_fix_chk.pack(anchor="e", pady=2)
+
+        self.deep_scan_chk = self._make_check(
+            self._adv_pane,
+            text="فحص عميق ذكي لمصادر Unity (الأصول والمشاهد وAddressables — سريع بالفهارس)",
+            variable=self.deep_scan_var,
+        )
+        self.deep_scan_chk.pack(anchor="e", pady=(2, 8))
+
+        # صف القاموس الإضافي
+        adv_glossary_row = tk.Frame(self._adv_pane)
+        adv_glossary_row.pack(fill=tk.X, pady=(0, 10))
+        self._adv_glossary_row = adv_glossary_row
+
+        self._glossary_lbl = tk.Label(
+            adv_glossary_row, text="قاموس إضافي (JSON):", font=(ui, 9)
+        )
+        self._glossary_lbl.pack(side=tk.RIGHT, padx=(8, 0))
+
+        self._glossary_entry_wrap = tk.Frame(
+            adv_glossary_row, highlightthickness=1, padx=6, pady=3
+        )
+        self._glossary_entry_wrap.pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(6, 0))
+
+        self.glossary_entry = tk.Entry(
+            self._glossary_entry_wrap,
+            textvariable=self.custom_glossary_var,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            font=(ui, 9),
+        )
+        self.glossary_entry.pack(fill=tk.X, expand=True)
+
+        self.browse_glossary_btn = self._make_btn(
+            adv_glossary_row,
+            text="اختيار ملف...",
+            command=self.browse_custom_glossary,
+            variant="secondary",
+            font=(ui, 9),
+            padx=10,
+            pady=4,
+        )
+        self.browse_glossary_btn.pack(side=tk.RIGHT, padx=(6, 0))
+
+        self.clear_glossary_btn = self._make_btn(
+            adv_glossary_row,
+            text="مسح",
+            command=self.clear_custom_glossary,
+            variant="ghost",
+            font=(ui, 9),
+            padx=10,
+            pady=4,
+        )
+        self.clear_glossary_btn.pack(side=tk.RIGHT)
+
+        self._adv_divider = tk.Frame(self._adv_pane, height=1)
+        self._adv_divider.pack(fill=tk.X, pady=(0, 8))
+
+        # صف أدوات الصيانة الثانوية
+        adv_tools_row = tk.Frame(self._adv_pane)
+        adv_tools_row.pack(fill=tk.X)
+        self._adv_tools_row = adv_tools_row
+
+        self.update_font_btn = self._make_btn(
+            adv_tools_row,
             text="تحديث الخط العربي",
             command=self.on_update_font_click,
+            variant="secondary",
+            font=(ui, 9),
+            padx=12,
+            pady=5,
         )
-        self.update_font_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.update_font_btn.pack(side=tk.RIGHT, padx=(8, 0))
 
-        self.captured_btn = ttk.Button(
-            actions_row1,
+        self.captured_btn = self._make_btn(
+            adv_tools_row,
             text="ترجمة النصوص الملتقطة",
             command=self.on_translate_captured_click,
+            variant="secondary",
+            font=(ui, 9),
+            padx=12,
+            pady=5,
         )
-        self.captured_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.captured_btn.pack(side=tk.RIGHT)
 
-        actions_row2 = ttk.Frame(actions_frame)
-        actions_row2.pack(fill=tk.X)
-
-        self.delete_cache_btn = ttk.Button(
-            actions_row2,
+        self.delete_cache_btn = self._make_btn(
+            adv_tools_row,
             text="حذف الكاش",
             command=self.on_delete_cache_click,
+            variant="danger",
+            font=(ui, 9),
+            padx=12,
+            pady=5,
         )
-        self.delete_cache_btn.pack(side=tk.LEFT, padx=(0, 8))
+        self.delete_cache_btn.pack(side=tk.LEFT)
 
-        self.clear_log_btn = ttk.Button(
-            actions_row2,
-            text="مسح السجل",
-            command=self.clear_log,
-        )
-        self.clear_log_btn.pack(side=tk.RIGHT)
-
-        self.copy_log_btn = ttk.Button(
-            actions_row2,
-            text="نسخ السجل",
-            command=self.copy_log,
-        )
-        self.copy_log_btn.pack(side=tk.RIGHT, padx=(0, 8))
-
-        # 5. شريط النشاط المباشر والتقدم
-        prog_frame = ttk.Frame(main_frame)
-        prog_frame.pack(fill=tk.X, pady=(0, 8))
+        # 4. شريط النشاط المباشر والتقدم
+        self._prog_frame = tk.Frame(self._main_frame)
+        self._prog_frame.pack(fill=tk.X, pady=(0, 8))
 
         self.activity_bar = tk.Frame(
-            prog_frame, bg="#eef2f7", bd=1, relief=tk.SOLID, padx=8, pady=5
+            self._prog_frame, bd=0, highlightthickness=1, padx=10, pady=6
         )
-        self.activity_bar.pack(fill=tk.X, pady=(0, 5))
+        self.activity_bar.pack(fill=tk.X, pady=(0, 6))
 
         self.stage_badge_label = tk.Label(
             self.activity_bar,
             textvariable=self.stage_badge_var,
-            font=("Segoe UI", 9, "bold"),
-            fg="#ffffff",
-            bg="#64748b",
-            padx=8,
+            font=(ui, 9, "bold"),
+            fg="#FFFFFF",
+            bg="#64748B",
+            padx=10,
             pady=2,
         )
-        self.stage_badge_label.pack(side=tk.LEFT, padx=(0, 8))
+        self.stage_badge_label.pack(side=tk.RIGHT, padx=(10, 0))
 
         self.progress_status_label = tk.Label(
             self.activity_bar,
             textvariable=self.progress_text_var,
-            font=("Segoe UI", 9),
-            fg="#1e293b",
-            bg="#eef2f7",
-            anchor="w",
+            font=(ui, 9),
+            anchor="e",
+            justify=tk.RIGHT,
         )
-        self.progress_status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.progress_status_label.pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        self.progress_pct_label = tk.Label(
+            self.activity_bar,
+            textvariable=self.progress_pct_var,
+            font=(ui, 9, "bold"),
+            padx=6,
+        )
+        self.progress_pct_label.pack(side=tk.LEFT)
 
         self.progress_bar = ttk.Progressbar(
-            prog_frame, mode="determinate", maximum=100, value=0
+            self._prog_frame,
+            mode="determinate",
+            maximum=100,
+            value=0,
+            style="Modern.Horizontal.TProgressbar",
         )
         self.progress_bar.pack(fill=tk.X)
 
-        # 6. السجل المباشر
-        log_frame = ttk.LabelFrame(main_frame, text="4. السجل المباشر", padding=6)
-        log_frame.pack(fill=tk.BOTH, expand=True)
+        # 5. السجل المباشر الملوّن والقابل للطي
+        self._log_card = self._make_card(self._main_frame)
+        self._log_card.pack(fill=tk.BOTH, expand=True)
 
-        self.log_text = ScrolledText(
-            log_frame,
-            height=13,
+        self._log_header = tk.Frame(self._log_card, padx=10, pady=6)
+        self._log_header.pack(fill=tk.X)
+
+        self._log_toggle_btn = tk.Button(
+            self._log_header,
+            textvariable=self.log_toggle_var,
+            command=self._toggle_log_panel,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=(ui, 9, "bold"),
+            padx=4,
+            pady=2,
+        )
+        self._log_toggle_btn.pack(side=tk.RIGHT)
+
+        self.clear_log_btn = self._make_btn(
+            self._log_header,
+            text="مسح",
+            command=self.clear_log,
+            variant="ghost",
+            font=(ui, 8),
+            padx=10,
+            pady=2,
+        )
+        self.clear_log_btn.pack(side=tk.LEFT)
+
+        self.copy_log_btn = self._make_btn(
+            self._log_header,
+            text="نسخ السجل",
+            command=self.copy_log,
+            variant="ghost",
+            font=(ui, 8),
+            padx=10,
+            pady=2,
+        )
+        self.copy_log_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._log_divider = tk.Frame(self._log_card, height=1)
+        self._log_divider.pack(fill=tk.X)
+
+        self._log_body = tk.Frame(self._log_card, padx=2, pady=2)
+        self._log_body.pack(fill=tk.BOTH, expand=True)
+
+        self._log_scroll = ttk.Scrollbar(
+            self._log_body, orient=tk.VERTICAL, style="Modern.Vertical.TScrollbar"
+        )
+        self._log_scroll.pack(side=tk.LEFT, fill=tk.Y)
+
+        self.log_text = tk.Text(
+            self._log_body,
+            height=11,
             wrap=tk.WORD,
             state=tk.DISABLED,
             font=("Consolas", 9),
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            padx=10,
+            pady=8,
+            yscrollcommand=self._log_scroll.set,
         )
-        self.log_text.pack(fill=tk.BOTH, expand=True)
+        self.log_text.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
+        self._log_scroll.configure(command=self.log_text.yview)
+
+    # ------------------------------------------------------------------
+    # إدارة التبويبات وطي السجل والمعاينة الحية للخط
+    # ------------------------------------------------------------------
+
+    def _select_tab(self, tab_name: str) -> None:
+        self._active_tab = "advanced" if tab_name == "advanced" else "quick"
+        if self._active_tab == "quick":
+            self._adv_pane.pack_forget()
+            self._quick_pane.pack(fill=tk.X)
+        else:
+            self._quick_pane.pack_forget()
+            self._adv_pane.pack(fill=tk.X)
+        self._sync_tab_styles()
+
+    def _sync_tab_styles(self) -> None:
+        p = self._palette
+        ui = self._ui_font
+        is_quick = self._active_tab == "quick"
+        self._tab_quick_btn.configure(
+            bg=p["surface"],
+            fg=p["accent"] if is_quick else p["text_muted"],
+            activebackground=p["surface_hover"],
+            activeforeground=p["text"],
+            font=(ui, 9, "bold" if is_quick else "normal"),
+        )
+        self._tab_quick_ind.configure(bg=p["accent"] if is_quick else p["surface"])
+
+        self._tab_adv_btn.configure(
+            bg=p["surface"],
+            fg=p["accent"] if not is_quick else p["text_muted"],
+            activebackground=p["surface_hover"],
+            activeforeground=p["text"],
+            font=(ui, 9, "bold" if not is_quick else "normal"),
+        )
+        self._tab_adv_ind.configure(bg=p["accent"] if not is_quick else p["surface"])
+
+    def _toggle_log_panel(self) -> None:
+        self._log_expanded = not self._log_expanded
+        if self._log_expanded:
+            self._log_divider.pack(fill=tk.X)
+            self._log_body.pack(fill=tk.BOTH, expand=True)
+            self._log_card.pack_configure(fill=tk.BOTH, expand=True)
+            self.log_toggle_var.set("▾  السجل المباشر")
+        else:
+            self._log_body.pack_forget()
+            self._log_divider.pack_forget()
+            self._log_card.pack_configure(fill=tk.X, expand=False)
+            self.log_toggle_var.set("▸  السجل المباشر")
+
+    def _update_font_preview(self) -> None:
+        selected = self.get_selected_font_path()
+        fam = resolve_preview_font_family(selected, self._ui_font, root=self.root)
+        try:
+            self._font_preview_label.configure(font=(fam, 11))
+        except tk.TclError:
+            self._font_preview_label.configure(font=(self._ui_font, 11))
+
+    # ------------------------------------------------------------------
+    # نظام السمات والألوان القابل للتغيير بسلاسة
+    # ------------------------------------------------------------------
+
+    def apply_theme(
+        self,
+        theme_name: Optional[str] = None,
+        overrides: Optional[Dict[str, str]] = None,
+        persist: bool = False,
+    ) -> None:
+        """تطبيق السمة والألوان على كل عناصر الواجهة فوراً دون إعادة تشغيل."""
+        if theme_name is not None:
+            self._theme_name = theme_name if theme_name in THEMES else DEFAULT_THEME_NAME
+        if overrides is not None:
+            self._theme_overrides = dict(overrides)
+
+        self._palette = resolve_palette(self._theme_name, self._theme_overrides)
+        self._stage_styles = build_stage_styles(self._palette)
+        p = self._palette
+
+        if persist:
+            save_theme_config(self._theme_name, self._theme_overrides)
+
+        label_text = str(p.get("label", self._theme_name)).split("(")[0].strip()
+        self.theme_btn_var.set(f"المظهر: {label_text}")
+
+        configure_ttk_styles(self.root, self._style, p, self._ui_font, dpi_scale=self._dpi_scale)
+        apply_windows_titlebar_theme(self.root, bool(p.get("is_dark", True)))
+
+        try:
+            self.root.configure(bg=p["bg"])
+        except tk.TclError:
+            pass
+
+        # الشريط العلوي
+        self._header_bar.configure(bg=p["header_bg"])
+        self._header_divider.configure(bg=p["border"])
+        self._brand_box.configure(bg=p["header_bg"])
+        self._header_tools_box.configure(bg=p["header_bg"])
+        self._logo_badge.configure(bg=p["primary"], fg=p["on_primary"])
+        self._brand_title.configure(bg=p["header_bg"], fg=p["text"])
+        self._brand_subtitle.configure(bg=p["surface"], fg=p["text_muted"])
+        self._header_engine_pill.configure(
+            bg=p["badge_engine_bg"], fg=p["badge_engine_fg"]
+        )
+
+        self._main_frame.configure(bg=p["bg"])
+
+        # بطاقة المسار
+        self._path_card.configure(bg=p["surface"], highlightbackground=p["border"], highlightcolor=p["border"])
+        self._path_inner.configure(bg=p["surface"])
+        self._path_title_lbl.configure(bg=p["surface"], fg=p["text"])
+        self._dir_entry_wrap.configure(
+            bg=p["inset"],
+            highlightbackground=p["border"],
+            highlightcolor=p["accent"],
+        )
+        self.dir_entry.configure(
+            bg=p["inset"],
+            fg=p["text"],
+            insertbackground=p["accent"],
+            selectbackground=p["accent"],
+            selectforeground=p["on_accent"],
+        )
+
+        # بطاقات الملخص الـ 4
+        self._summary_grid.configure(bg=p["bg"])
+        for card, inner in (
+            (self._card_engine, self._card_engine_in),
+            (self._card_file, self._card_file_in),
+            (self._card_score, self._card_score_in),
+            (self._card_backup, self._card_backup_in),
+        ):
+            card.configure(bg=p["surface"], highlightbackground=p["border"], highlightcolor=p["border"])
+            inner.configure(bg=p["surface"])
+
+        self._card_engine_hdr.configure(bg=p["surface"])
+        self._card_engine_title.configure(bg=p["surface"], fg=p["text_muted"])
+        self._card_engine_val.configure(bg=p["surface"], fg=p["text"])
+        self._card_arch_val.configure(bg=p["surface"], fg=p["text_muted"])
+
+        self._card_file_hdr.configure(bg=p["surface"])
+        self._card_file_title.configure(bg=p["surface"], fg=p["text_muted"])
+        self._score_pill.configure(bg=p["accent_bg"], fg=p["accent"])
+        self._card_file_val.configure(bg=p["surface"], fg=p["text"])
+
+        self._card_score_title.configure(bg=p["surface"], fg=p["text_muted"])
+        self._card_score_val.configure(bg=p["surface"], fg=p["text_secondary"])
+
+        self._card_backup_hdr.configure(bg=p["surface"])
+        self._card_backup_title.configure(bg=p["surface"], fg=p["text_muted"])
+        self._card_backup_val.configure(bg=p["surface"], fg=p["text_secondary"])
+
+        self._sync_status_dots()
+
+        # منطقة التبويبات والخيارات
+        self._workspace_card.configure(bg=p["surface"], highlightbackground=p["border"], highlightcolor=p["border"])
+        self._tab_bar.configure(bg=p["surface"])
+        self._tab_quick_wrap.configure(bg=p["surface"])
+        self._tab_adv_wrap.configure(bg=p["surface"])
+        self._tab_divider.configure(bg=p["border"])
+        self._tab_body.configure(bg=p["surface"])
+        self._sync_tab_styles()
+
+        for pane in (
+            self._quick_pane,
+            self._font_row,
+            self._quick_glossary_row,
+            self._quick_actions_row,
+            self._adv_pane,
+            self._adv_glossary_row,
+            self._adv_tools_row,
+        ):
+            pane.configure(bg=p["surface"])
+
+        self._font_lbl.configure(bg=p["surface"], fg=p["text"])
+        self._font_preview_box.configure(
+            bg=p["inset"],
+            highlightbackground=p["border"],
+            highlightcolor=p["border"],
+        )
+        self._font_preview_label.configure(bg=p["inset"], fg=p["text"])
+        self.font_desc_label.configure(bg=p["surface"], fg=p["text_muted"])
+        self._quick_divider.configure(bg=p["border"])
+
+        self._adv_opts_title.configure(bg=p["surface"], fg=p["text"])
+        self._glossary_lbl.configure(bg=p["surface"], fg=p["text_secondary"])
+        self._glossary_entry_wrap.configure(
+            bg=p["inset"],
+            highlightbackground=p["border"],
+            highlightcolor=p["accent"],
+        )
+        self.glossary_entry.configure(
+            bg=p["inset"],
+            fg=p["text"],
+            insertbackground=p["accent"],
+            selectbackground=p["accent"],
+            selectforeground=p["on_accent"],
+        )
+        self._adv_divider.configure(bg=p["border"])
+
+        # شريط التقدم
+        self._prog_frame.configure(bg=p["bg"])
+        self.activity_bar.configure(highlightbackground=p["border"], highlightcolor=p["border"])
+        self._set_activity_status(
+            self._current_stage,
+            self.progress_text_var.get(),
+            progress_value=None if self._progress_indeterminate else int(float(self.progress_bar["value"])),
+        )
+
+        # السجل المباشر
+        self._log_card.configure(bg=p["inset"], highlightbackground=p["border"], highlightcolor=p["border"])
+        self._log_header.configure(bg=p["surface_alt"])
+        self._log_toggle_btn.configure(
+            bg=p["surface_alt"],
+            fg=p["text"],
+            activebackground=p["surface_hover"],
+            activeforeground=p["text"],
+        )
+        self._log_divider.configure(bg=p["border"])
+        self._log_body.configure(bg=p["inset"])
+        self.log_text.configure(
+            bg=p["inset"],
+            fg=p["text_secondary"],
+            insertbackground=p["text"],
+            selectbackground=p["accent"],
+            selectforeground=p["on_accent"],
+        )
+        self.log_text.tag_configure("log_header", foreground=p["log_header"], font=("Consolas", 9, "bold"))
+        self.log_text.tag_configure("log_info", foreground=p["log_info"])
+        self.log_text.tag_configure("log_success", foreground=p["log_success"])
+        self.log_text.tag_configure("log_warning", foreground=p["log_warning"])
+        self.log_text.tag_configure("log_error", foreground=p["log_error"], font=("Consolas", 9, "bold"))
+        self.log_text.tag_configure("log_muted", foreground=p["log_muted"])
+
+        # تحديث جميع الأزرار ومربعات الاختيار المنسّقة
+        alive_buttons: List[ThemedButton] = []
+        for btn in self._themed_buttons:
+            try:
+                if btn.winfo_exists():
+                    btn.apply_theme(p)
+                    alive_buttons.append(btn)
+            except tk.TclError:
+                pass
+        self._themed_buttons = alive_buttons
+
+        alive_checks: List[ThemedCheckbutton] = []
+        for chk in self._themed_checks:
+            try:
+                if chk.winfo_exists():
+                    chk.apply_theme(p)
+                    alive_checks.append(chk)
+            except tk.TclError:
+                pass
+        self._themed_checks = alive_checks
+
+    def _sync_status_dots(self) -> None:
+        p = self._palette
+        if self._engine_supported_state is True:
+            eng_dot_color = p["success"]
+        elif self._engine_supported_state is False:
+            eng_dot_color = p["danger"]
+        else:
+            eng_dot_color = p["text_muted"]
+        self._engine_dot.configure(bg=p["surface"], fg=eng_dot_color)
+
+        if self._backup_state_kind == "ok":
+            bkp_dot_color = p["success"]
+        elif self._backup_state_kind == "warn":
+            bkp_dot_color = p["warning"]
+        else:
+            bkp_dot_color = p["text_muted"]
+        self._backup_dot.configure(bg=p["surface"], fg=bkp_dot_color)
+
+    def cycle_theme(self) -> None:
+        """التبديل السلس بين القوالب الأربعة وحفظ الاختيار."""
+        try:
+            idx = THEME_ORDER.index(self._theme_name)
+            next_name = THEME_ORDER[(idx + 1) % len(THEME_ORDER)]
+        except ValueError:
+            next_name = DEFAULT_THEME_NAME
+        self.apply_theme(next_name, overrides={}, persist=True)
+
+    def _open_theme_customizer_dialog(self) -> None:
+        """نافذة بسيطة لتبديل القالب أو تعديل الألوان الأساسية لحظياً."""
+        if self._theme_dialog is not None:
+            try:
+                if self._theme_dialog.winfo_exists():
+                    self._theme_dialog.lift()
+                    self._theme_dialog.focus_set()
+                    return
+            except tk.TclError:
+                pass
+
+        p = self._palette
+        ui = self._ui_font
+        dlg = tk.Toplevel(self.root)
+        self._theme_dialog = dlg
+        dlg.title("تخصيص المظهر والألوان")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.configure(bg=p["bg"])
+        apply_windows_titlebar_theme(dlg, bool(p.get("is_dark", True)))
+
+        body = tk.Frame(dlg, bg=p["bg"], padx=self._s(16), pady=self._s(14))
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body,
+            text="اختر مظهراً جاهزاً أو عدّل أي لون وشاهده مباشرة:",
+            bg=p["bg"],
+            fg=p["text"],
+            font=(ui, 10, "bold"),
+            anchor="e",
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        # 1. بطاقات القوالب الجاهزة
+        presets_frame = tk.Frame(body, bg=p["bg"])
+        presets_frame.pack(fill=tk.X, pady=(0, 12))
+        for col in range(2):
+            presets_frame.columnconfigure(col, weight=1, uniform="preset")
+
+        def _refresh_dialog_colors() -> None:
+            cp = self._palette
+            dlg.configure(bg=cp["bg"])
+            body.configure(bg=cp["bg"])
+            apply_windows_titlebar_theme(dlg, bool(cp.get("is_dark", True)))
+            for key, swatch in swatch_buttons.items():
+                swatch.configure(bg=cp[key], highlightbackground=cp["border_strong"])
+                hex_labels[key].configure(text=cp[key], bg=cp["surface"], fg=cp["text_muted"])
+
+        def _choose_preset(name: str) -> None:
+            self.apply_theme(name, overrides={}, persist=True)
+            _refresh_dialog_colors()
+
+        for idx, tname in enumerate(THEME_ORDER):
+            spec = THEMES[tname]
+            btn = ThemedButton(
+                presets_frame,
+                text=str(spec["label"]),
+                command=lambda n=tname: _choose_preset(n),
+                variant="secondary",
+                palette=p,
+                font=(ui, 9),
+                padx=10,
+                pady=6,
+            )
+            btn.grid(row=idx // 2, column=1 - (idx % 2), sticky="ew", padx=4, pady=4)
+            self._themed_buttons.append(btn)
+
+        # 2. مربعات الألوان الأساسية القابلة للنقر
+        swatches_card = tk.Frame(
+            body, bg=p["surface"], highlightthickness=1, highlightbackground=p["border"], padx=self._s(12), pady=self._s(10)
+        )
+        swatches_card.pack(fill=tk.X, pady=(0, 12))
+
+        swatch_buttons: Dict[str, tk.Button] = {}
+        hex_labels: Dict[str, tk.Label] = {}
+
+        def _pick_color(key: str, title: str) -> None:
+            initial = self._palette.get(key, "#0F172A")
+            picked = colorchooser.askcolor(color=initial, title=f"اختر {title}", parent=dlg)
+            if picked and picked[1]:
+                new_hex = str(picked[1]).upper()
+                new_ov = dict(self._theme_overrides)
+                new_ov[key] = new_hex
+                self.apply_theme(self._theme_name, overrides=new_ov, persist=True)
+                _refresh_dialog_colors()
+
+        for key, ar_label in CUSTOMIZABLE_COLOR_FIELDS:
+            row = tk.Frame(swatches_card, bg=p["surface"])
+            row.pack(fill=tk.X, pady=4)
+            tk.Label(
+                row, text=ar_label, bg=p["surface"], fg=p["text"], font=(ui, 9), anchor="e"
+            ).pack(side=tk.RIGHT)
+            sw = tk.Button(
+                row,
+                text="",
+                width=4,
+                relief=tk.FLAT,
+                bd=0,
+                highlightthickness=1,
+                highlightbackground=p["border_strong"],
+                bg=p[key],
+                cursor="hand2",
+                command=lambda k=key, lbl=ar_label: _pick_color(k, lbl),
+            )
+            sw.pack(side=tk.LEFT, padx=(0, 8))
+            swatch_buttons[key] = sw
+            hlbl = tk.Label(
+                row,
+                text=p[key],
+                bg=p["surface"],
+                fg=p["text_muted"],
+                font=("Consolas", 9),
+            )
+            hlbl.pack(side=tk.LEFT, padx=(0, 8))
+            hex_labels[key] = hlbl
+
+        # 3. أزرار التحكم السفلية
+        footer = tk.Frame(body, bg=p["bg"])
+        footer.pack(fill=tk.X)
+
+        def _reset_default() -> None:
+            self.apply_theme(DEFAULT_THEME_NAME, overrides={}, persist=True)
+            _refresh_dialog_colors()
+
+        def _open_json() -> None:
+            cfg_path = get_theme_config_path()
+            if not os.path.isfile(cfg_path):
+                save_theme_config(self._theme_name, self._theme_overrides, cfg_path)
+            self._open_file_in_os(cfg_path)
+
+        close_btn = ThemedButton(
+            footer, text="إغلاق", command=dlg.destroy, variant="primary", palette=p, font=(ui, 9, "bold")
+        )
+        close_btn.pack(side=tk.LEFT)
+        self._themed_buttons.append(close_btn)
+
+        reset_btn = ThemedButton(
+            footer, text="استعادة الافتراضي", command=_reset_default, variant="secondary", palette=p, font=(ui, 9)
+        )
+        reset_btn.pack(side=tk.RIGHT, padx=(6, 0))
+        self._themed_buttons.append(reset_btn)
+
+        json_btn = ThemedButton(
+            footer, text="فتح ui_theme.json", command=_open_json, variant="ghost", palette=p, font=(ui, 9)
+        )
+        json_btn.pack(side=tk.RIGHT)
+        self._themed_buttons.append(json_btn)
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.update_idletasks()
+        try:
+            rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+            ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+            dlg.geometry(f"+{rx}+{ry}")
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # إدارة الخطوط وإعدادات Pipeline
+    # ------------------------------------------------------------------
 
     def get_selected_font_path(self) -> Optional[str]:
         """إرجاع معرّف الخط المدمج المختار أو مسار ملف الخط المخصص."""
@@ -408,6 +1362,7 @@ class TranslatorGUI:
                 self.font_desc_var.set(
                     os.path.basename(self.custom_font_path_var.get().strip())
                 )
+            self._update_font_preview()
             return
         self.custom_font_path_var.set("")
         for opt in self._font_options:
@@ -415,6 +1370,7 @@ class TranslatorGUI:
                 self.font_desc_var.set(opt["description"])
                 self.append_log(f"[الخط] تم اختيار الخط: {opt['display_name']}")
                 break
+        self._update_font_preview()
 
     def browse_custom_font(self) -> Optional[str]:
         """اختيار ملف خط عربي مخصص (TTF/OTF) من جهاز المستخدم."""
@@ -430,6 +1386,7 @@ class TranslatorGUI:
             self.font_choice_var.set(self._CUSTOM_FONT_LABEL)
             self.font_desc_var.set(os.path.basename(chosen))
             self.append_log(f"[الخط] تم اختيار خط مخصص: {chosen}")
+            self._update_font_preview()
             return chosen
         return None
 
@@ -516,15 +1473,29 @@ class TranslatorGUI:
         self, stage: str, detail: str, progress_value: Optional[int] = None
     ) -> None:
         """تحديث شريط النشاط المباشر ولون المرحلة وحالة شريط التقدم المتحرك."""
-        badge_text, badge_bg, bar_bg, indeterminate = self._STAGE_STYLES.get(
-            stage, self._STAGE_STYLES["idle"]
+        self._current_stage = stage
+        badge_text, badge_bg, bar_bg, bar_fg, indeterminate = self._stage_styles.get(
+            stage, self._stage_styles["idle"]
         )
         self.stage_badge_var.set(badge_text)
         self.progress_text_var.set(detail)
         self.activity_bar.configure(bg=bar_bg)
-        self.stage_badge_label.configure(bg=badge_bg)
-        self.progress_status_label.configure(bg=bar_bg)
+        self.stage_badge_label.configure(bg=badge_bg, fg="#FFFFFF")
+        self.progress_status_label.configure(bg=bar_bg, fg=bar_fg)
+        self.progress_pct_label.configure(bg=bar_bg, fg=badge_bg)
         self._set_indeterminate(indeterminate, value=progress_value)
+
+        if not indeterminate and progress_value is not None and (stage == "translate" or progress_value > 0):
+            self.progress_pct_var.set(f"{progress_value}%")
+        else:
+            self.progress_pct_var.set("")
+
+        pb_style = (
+            "Success.Horizontal.TProgressbar"
+            if stage == "done"
+            else "Modern.Horizontal.TProgressbar"
+        )
+        self.progress_bar.configure(style=pb_style)
 
     def on_pause_click(self) -> None:
         """طلب إيقاف آمن مع حفظ التقدم المحقق دون المساس بملفات اللعبة."""
@@ -595,10 +1566,32 @@ class TranslatorGUI:
         except tk.TclError:
             pass
 
+    @staticmethod
+    def _classify_log_tag(line: str) -> Optional[str]:
+        stripped = line.lstrip()
+        if stripped.startswith("==="):
+            return "log_header"
+        if "[خطأ]" in stripped or "فشل" in stripped:
+            return "log_error"
+        if "[تحذير]" in stripped or "طلب إيقاف" in stripped:
+            return "log_warning"
+        if stripped.startswith("✓") or "✓ " in stripped or "بنجاح" in stripped:
+            return "log_success"
+        if any(tag in stripped for tag in ("[الخط]", "[قاموس]", "[أمان]", "[نسخ احتياطي]")):
+            return "log_info"
+        if line.startswith("  ") and (stripped.startswith("•") or stripped.startswith("-") or stripped.startswith("+")):
+            return "log_muted"
+        return None
+
     def append_log(self, msg: str) -> None:
-        """إضافة سطر إلى نافذة السجل المباشر."""
+        """إضافة سطر إلى نافذة السجل المباشر مع تلوين دلالي واضح."""
+        clean = msg.rstrip()
+        tag = self._classify_log_tag(clean)
         self.log_text.configure(state=tk.NORMAL)
-        self.log_text.insert(tk.END, msg.rstrip() + "\n")
+        if tag is not None:
+            self.log_text.insert(tk.END, clean + "\n", (tag,))
+        else:
+            self.log_text.insert(tk.END, clean + "\n")
         self.log_text.see(tk.END)
         self.log_text.configure(state=tk.DISABLED)
 
@@ -698,10 +1691,12 @@ class TranslatorGUI:
         summary = BackupManager.get_backup_summary(game_dir)
         interrupted = TransactionJournal.get_interrupted_session_summary(game_dir)
         if interrupted.get("needs_recovery"):
+            self._backup_state_kind = "warn"
             self.backup_label_var.set(
                 "تنبيه: جلسة متوقفة أثناء الكتابة (تُستعاد اللعبة تلقائياً مع حفظ التقدم)"
             )
         elif interrupted.get("has_interrupted"):
+            self._backup_state_kind = "warn"
             done = interrupted.get("completed_lines", 0)
             total = interrupted.get("total_unique_lines", 0)
             pct = interrupted.get("percent", 0)
@@ -709,12 +1704,15 @@ class TranslatorGUI:
                 f"تقدم محفوظ ({done}/{total} — {pct}%) — ملفات اللعبة الأصلية لم تُمس"
             )
         elif summary.get("has_backup"):
+            self._backup_state_kind = "ok"
             self.backup_label_var.set(
                 f"متوفر ومحفوظ — ملفات أصلية مؤمّنة: {summary['replaced_count']} | "
                 f"ملفات مضافة: {summary['created_count']} (يمكنك الاسترجاع أو إعادة التجربة)"
             )
         else:
+            self._backup_state_kind = "clean"
             self.backup_label_var.set("لا يوجد نسخ احتياطي نشط (اللعبة بحالتها الأصلية)")
+        self._sync_status_dots()
         return summary
 
     def prompt_interrupted_session_if_present(self, game_dir: str) -> bool:
@@ -764,47 +1762,137 @@ class TranslatorGUI:
     def _show_backup_decision_dialog(
         self, game_dir: str, summary: Dict[str, object]
     ) -> bool:
-        """نافذة مخصصة عند اكتشاف نسخة احتياطية سابقة تتيح زر حذف الكاش فقط."""
+        """نافذة مخصصة وأنيقة عند اكتشاف تعريب ونسخة احتياطية سابقة."""
+        p = self._palette
+        ui = self._ui_font
         dlg = tk.Toplevel(self.root)
         dlg.title("تم اكتشاف نسخة احتياطية سابقة")
         dlg.resizable(False, False)
         dlg.transient(self.root)
+        dlg.configure(bg=p["bg"])
+        apply_windows_titlebar_theme(dlg, bool(p.get("is_dark", True)))
 
         has_cache = BackupManager.has_translation_cache(game_dir)
         result: Dict[str, bool] = {"restore": False}
 
-        body = ttk.Frame(dlg, padding=14)
+        body = tk.Frame(dlg, bg=p["bg"], padx=self._s(16), pady=self._s(14))
         body.pack(fill=tk.BOTH, expand=True)
 
+        # شريط العنوان داخل النافذة
+        hdr_card = tk.Frame(
+            body,
+            bg=p["surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            padx=self._s(12),
+            pady=self._s(10),
+        )
+        hdr_card.pack(fill=tk.X, pady=(0, 10))
+
+        badge = tk.Label(
+            hdr_card,
+            text="نسخة أصلية مؤمّنة",
+            bg=p["success_bg"],
+            fg=p["success_fg"],
+            font=(ui, 8, "bold"),
+            padx=8,
+            pady=3,
+        )
+        badge.pack(side=tk.LEFT)
+
+        tk.Label(
+            hdr_card,
+            text="هذه اللعبة معرّبة مسبقاً ولها نسخة احتياطية",
+            bg=p["surface"],
+            fg=p["text"],
+            font=(ui, 10, "bold"),
+            anchor="e",
+        ).pack(side=tk.RIGHT)
+
+        # بطاقتا الإحصاءات (ملفات مؤمّنة / ملفات مضافة)
+        stats_row = tk.Frame(body, bg=p["bg"])
+        stats_row.pack(fill=tk.X, pady=(0, 10))
+        stats_row.columnconfigure(0, weight=1, uniform="dlgstat")
+        stats_row.columnconfigure(1, weight=1, uniform="dlgstat")
+
+        for col, title, count, fg_color in (
+            (1, "ملفات أصلية مؤمّنة", summary.get("replaced_count", 0), p["accent"]),
+            (0, "ملفات تعريب وحقن مضافة", summary.get("created_count", 0), p["primary"]),
+        ):
+            scard = tk.Frame(
+                stats_row,
+                bg=p["surface"],
+                highlightthickness=1,
+                highlightbackground=p["border"],
+                padx=self._s(12),
+                pady=self._s(8),
+            )
+            scard.grid(row=0, column=col, sticky="nsew", padx=(4 if col == 1 else 0, 4 if col == 0 else 0))
+            tk.Label(
+                scard, text=str(count), bg=p["surface"], fg=fg_color, font=(ui, 14, "bold"), anchor="e"
+            ).pack(fill=tk.X)
+            tk.Label(
+                scard, text=title, bg=p["surface"], fg=p["text_muted"], font=(ui, 8), anchor="e"
+            ).pack(fill=tk.X)
+
+        # توضيح الخيارات
+        guide_card = tk.Frame(
+            body,
+            bg=p["surface_alt"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            padx=12,
+            pady=10,
+        )
+        guide_card.pack(fill=tk.X, pady=(0, 10))
+
+        guide_text = (
+            "اختر الإجراء المناسب للمتابعة:\n"
+            "• «إبقاء ومتابعة (لا)»: الاحتفاظ بالتعريب والنسخة الأصلية لإعادة التجربة أو تحديث الخط.\n"
+            "• «استرجاع الأصل (نعم)»: استعادة ملفات اللعبة الأصلية وحذف التعريب فوراً (Rollback)."
+        )
+        tk.Label(
+            guide_card,
+            text=guide_text,
+            bg=p["surface_alt"],
+            fg=p["text_secondary"],
+            font=(ui, 9),
+            justify=tk.RIGHT,
+            anchor="e",
+        ).pack(fill=tk.X)
+
+        # شريط حالة الكاش + زر حذف الكاش فقط
         cache_status_var = tk.StringVar(
             value="موجود" if has_cache else "غير موجود"
         )
+        cache_card = tk.Frame(
+            body,
+            bg=p["surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            padx=self._s(12),
+            pady=self._s(8),
+        )
+        cache_card.pack(fill=tk.X, pady=(0, 12))
 
-        info_text = (
-            "تم العثور على نسخة احتياطية محفوظة لهذه اللعبة على القرص:\n"
-            f"• ملفات أصلية مؤمّنة: {summary['replaced_count']}\n"
-            f"• ملفات تعريب/حقن مضافة: {summary['created_count']}\n\n"
-            "هل تريد استرجاع اللعبة لحالتها الأصلية الآن (Rollback)؟\n"
-            "• «استرجاع (نعم)»: استعادة الأصل وحذف التعريب فوراً.\n"
-            "• «إبقاء (لا)»: الإبقاء على النسخة الاحتياطية وإعادة تجربة التعريب."
-        )
-        ttk.Label(body, text=info_text, justify=tk.RIGHT, anchor="e").pack(
-            fill=tk.X, pady=(0, 8)
-        )
-
-        cache_row = ttk.Frame(body)
-        cache_row.pack(fill=tk.X, pady=(0, 12))
-        ttk.Label(cache_row, textvariable=cache_status_var, foreground="#475569").pack(
-            side=tk.LEFT
-        )
-        ttk.Label(
-            cache_row,
-            text="حالة الكاش القديم (translation_cache.json):",
-            font=("Segoe UI", 9, "bold"),
+        tk.Label(
+            cache_card,
+            text="كاش الترجمة المحفوظ (translation_cache.json):",
+            bg=p["surface"],
+            fg=p["text"],
+            font=(ui, 9, "bold"),
         ).pack(side=tk.RIGHT)
 
-        btns = ttk.Frame(body)
-        btns.pack(fill=tk.X)
+        cache_pill = tk.Label(
+            cache_card,
+            textvariable=cache_status_var,
+            bg=p["accent_bg"] if has_cache else p["inset"],
+            fg=p["accent"] if has_cache else p["text_muted"],
+            font=(ui, 8, "bold"),
+            padx=8,
+            pady=2,
+        )
+        cache_pill.pack(side=tk.RIGHT, padx=(8, 8))
 
         def _on_restore() -> None:
             result["restore"] = True
@@ -819,32 +1907,58 @@ class TranslatorGUI:
             still_has = BackupManager.has_translation_cache(game_dir)
             if removed and not still_has:
                 cache_status_var.set("تم الحذف ✓")
+                cache_pill.configure(bg=p["success_bg"], fg=p["success_fg"])
                 delete_cache_btn.configure(state=tk.DISABLED)
                 self.append_log("✓ تم حذف كاش الترجمة المحفوظ (translation_cache.json).")
                 self._refresh_backup_status(game_dir)
             elif not still_has:
                 cache_status_var.set("غير موجود")
+                cache_pill.configure(bg=p["inset"], fg=p["text_muted"])
                 delete_cache_btn.configure(state=tk.DISABLED)
             else:
                 cache_status_var.set("تعذر حذف بعض الملفات")
+                cache_pill.configure(bg=p["danger_bg"], fg=p["danger_fg"])
 
-        restore_btn = ttk.Button(
-            btns, text="استرجاع (نعم)", command=_on_restore
-        )
-        restore_btn.pack(side=tk.RIGHT, padx=(6, 0))
-
-        keep_btn = ttk.Button(
-            btns, text="إبقاء (لا)", command=_on_keep
-        )
-        keep_btn.pack(side=tk.RIGHT, padx=(6, 0))
-
-        delete_cache_btn = ttk.Button(
-            btns,
+        delete_cache_btn = ThemedButton(
+            cache_card,
             text="حذف الكاش فقط",
             command=_on_delete_cache_only,
+            variant="warning",
+            palette=p,
+            font=(ui, 8, "bold"),
+            padx=10,
+            pady=4,
             state=tk.NORMAL if has_cache else tk.DISABLED,
         )
         delete_cache_btn.pack(side=tk.LEFT)
+
+        # أزرار القرار النهائي
+        btns = tk.Frame(body, bg=p["bg"])
+        btns.pack(fill=tk.X)
+
+        keep_btn = ThemedButton(
+            btns,
+            text="إبقاء ومتابعة (لا)",
+            command=_on_keep,
+            variant="primary",
+            palette=p,
+            font=(ui, 9, "bold"),
+            padx=14,
+            pady=6,
+        )
+        keep_btn.pack(side=tk.RIGHT)
+
+        restore_btn = ThemedButton(
+            btns,
+            text="↺  استرجاع الأصل (نعم)",
+            command=_on_restore,
+            variant="danger",
+            palette=p,
+            font=(ui, 9, "bold"),
+            padx=14,
+            pady=6,
+        )
+        restore_btn.pack(side=tk.LEFT)
 
         # حفظ مراجع عناصر النافذة لتسهيل الفحص في الاختبارات الآلية
         dlg._dialog_widgets = {  # type: ignore[attr-defined]
@@ -912,8 +2026,10 @@ class TranslatorGUI:
 
     def _update_info_from_report(self, report: PipelineReport) -> None:
         eng = report.engine
+        self._engine_supported_state = bool(eng.supported)
         sup_txt = "مدعوم" if eng.supported else "غير مدعوم"
         self.engine_label_var.set(f"{eng.engine_name} ({sup_txt})")
+        self.header_engine_var.set(f"{eng.engine_name} • {eng.architecture}")
         if eng.engine_name.lower() == "unity" or eng.has_tmp or eng.has_ugui:
             self.arch_label_var.set(
                 f"{eng.architecture} | {eng.scripting_backend} | "
@@ -928,11 +2044,13 @@ class TranslatorGUI:
                 self.file_label_var.set(f"{extra_count} ملفات (أولها: {sel.relative_path}) [{sel.format_name}]")
             else:
                 self.file_label_var.set(f"{sel.relative_path} [{sel.format_name}]")
+            self.card_score_badge_var.set(f"{sel.score}/100")
             self.score_label_var.set(
                 f"{sel.score}/100 | نصوص قابلة للترجمة: {sel.translatable_entries}/{sel.total_entries}"
             )
         else:
             self.file_label_var.set("لم يُحدد ملف لغة موثوق")
+            self.card_score_badge_var.set("—")
             self.score_label_var.set("—")
         self._refresh_backup_status(eng.game_dir)
 
@@ -1768,6 +2886,7 @@ class TranslatorGUI:
 
 def launch_gui(initial_game_dir: str = "") -> int:
     """تشغيل الواجهة الرسومية الرئيسية."""
+    enable_windows_dpi_awareness()
     app = TranslatorGUI(initial_game_dir=initial_game_dir)
     app.root.mainloop()
     return 0
