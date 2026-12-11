@@ -114,6 +114,89 @@ def _dll_contains_ascii(dll_path: str, token: bytes) -> bool:
         return False
 
 
+def _collect_dotnet6_base_refs(runtime_dir: str) -> List[str]:
+    """تجميع مكتبات .NET 6/CoreCLR الأساسية اللازمة للترجمة ضد BepInEx 6 وMelonLoader."""
+    if not runtime_dir or not os.path.isdir(runtime_dir):
+        return []
+    corelib = os.path.join(runtime_dir, "System.Private.CoreLib.dll")
+    sys_runtime = os.path.join(runtime_dir, "System.Runtime.dll")
+    if not os.path.isfile(corelib) or not os.path.isfile(sys_runtime):
+        return []
+    ordered = (
+        "System.Private.CoreLib.dll",
+        "System.Runtime.dll",
+        "netstandard.dll",
+        "mscorlib.dll",
+        "System.Collections.dll",
+        "System.Threading.dll",
+        "System.Threading.Thread.dll",
+        "System.IO.FileSystem.dll",
+        "System.Runtime.Extensions.dll",
+        "System.Runtime.InteropServices.dll",
+        "System.Text.Encoding.Extensions.dll",
+    )
+    refs: List[str] = []
+    for name in ordered:
+        full = os.path.join(runtime_dir, name)
+        if os.path.isfile(full):
+            refs.append(full)
+    return refs
+
+
+def _resolve_il2cpp_mod_loader_build(
+    engine: EngineInfo,
+) -> Tuple[List[str], List[str], Optional[str]]:
+    """تحديد تعريفات ومراجع محمّل المودات (BepInEx 6 IL2CPP أو MelonLoader IL2CPP)."""
+    if engine.mod_loader == "BepInEx":
+        bep_core = os.path.join(engine.game_dir, "BepInEx", "core")
+        unity_il2cpp = os.path.join(bep_core, "BepInEx.Unity.IL2CPP.dll")
+        legacy_il2cpp = os.path.join(bep_core, "BepInEx.IL2CPP.dll")
+        extra_defines: List[str] = []
+        loader_refs: List[str] = []
+        if os.path.isfile(unity_il2cpp):
+            extra_defines.append("BEPINEX6_UNITY_IL2CPP")
+            target_core = unity_il2cpp
+        elif os.path.isfile(legacy_il2cpp):
+            extra_defines.append("BEPINEX6_LEGACY_IL2CPP")
+            target_core = legacy_il2cpp
+        else:
+            return (
+                [],
+                [],
+                "تعذر العثور على مكتبات BepInEx 6 IL2CPP (BepInEx.Unity.IL2CPP.dll أو BepInEx.IL2CPP.dll) "
+                "داخل مجلد BepInEx/core؛ لا يمكن بناء ملحق قابل للتحميل.",
+            )
+        bep_base = os.path.join(bep_core, "BepInEx.Core.dll")
+        if os.path.isfile(bep_base):
+            loader_refs.append(bep_base)
+        loader_refs.append(target_core)
+        for opt_name in ("Il2CppInterop.Runtime.dll", "UnhollowerBaseLib.dll", "0Harmony.dll"):
+            opt_path = os.path.join(bep_core, opt_name)
+            if os.path.isfile(opt_path):
+                loader_refs.append(opt_path)
+        return extra_defines, loader_refs, None
+
+    if engine.mod_loader == "MelonLoader":
+        candidates = (
+            os.path.join(engine.game_dir, "MelonLoader", "net6", "MelonLoader.dll"),
+            os.path.join(engine.game_dir, "MelonLoader", "MelonLoader.dll"),
+            os.path.join(engine.game_dir, "MelonLoader", "net35", "MelonLoader.dll"),
+        )
+        melon_dll = next((p for p in candidates if os.path.isfile(p)), None)
+        if not melon_dll:
+            return (
+                [],
+                [],
+                "تعذر العثور على MelonLoader.dll داخل مجلد MelonLoader؛ لا يمكن بناء ملحق قابل للتحميل.",
+            )
+        extra_defines = ["MELONLOADER_IL2CPP"]
+        if _dll_contains_ascii(melon_dll, b"OnInitializeMelon"):
+            extra_defines.append("MELONLOADER_ON_INITIALIZE")
+        return extra_defines, [melon_dll], None
+
+    return [], [], None
+
+
 class UnityInjector:
     """بناء ونشر حاقن الخط العربي ليتوافق مع إصدار Unity ومكتبات اللعبة المستهدفة."""
 
@@ -194,7 +277,18 @@ class UnityInjector:
                 "unityengine.textcoretextenginemodule.dll",
             )
         ) or any(_dll_contains_ascii(r, b"UnityEngine.TextCore") for r in refs)
-        if "unity.textmeshpro.dll" in ref_basenames and has_textcore:
+        ui_dll_path = ref_basenames.get("unityengine.ui.dll")
+        has_merged_tmp = bool(
+            ui_dll_path
+            and (
+                _dll_contains_ascii(ui_dll_path, b"TMP_Text")
+                or _dll_contains_ascii(ui_dll_path, b"TMP_FontAsset")
+                or _dll_contains_ascii(ui_dll_path, b"TextMeshProUGUI")
+            )
+        )
+        if has_textcore:
+            defines.append("HAS_TEXTCORE")
+        if ("unity.textmeshpro.dll" in ref_basenames or has_merged_tmp) and has_textcore:
             defines.append("USE_TMP")
         for core_name in ("unityengine.coremodule.dll", "unityengine.dll"):
             core_path = ref_basenames.get(core_name)
@@ -225,9 +319,16 @@ class UnityInjector:
         if not csc:
             return False, "لم يتم العثور على مترجم csc.exe (.NET Framework 4.x) في النظام."
 
+        extra_defines, loader_refs, loader_err = _resolve_il2cpp_mod_loader_build(engine)
+        if loader_err:
+            return False, loader_err
+
         fx_dir = os.path.dirname(csc)
-        refs: List[str] = []
-        for dll_name in ("mscorlib.dll", "System.dll", "System.Core.dll"):
+        fx_refs: List[str] = []
+        fx_names = ("mscorlib.dll", "System.dll", "System.Core.dll")
+        if loader_refs:
+            fx_names = ("mscorlib.dll", "System.dll", "System.Core.dll", "netstandard.dll")
+        for dll_name in fx_names:
             candidate = None
             if engine.managed_dir and os.path.isfile(os.path.join(engine.managed_dir, dll_name)):
                 candidate = os.path.join(engine.managed_dir, dll_name)
@@ -236,12 +337,51 @@ class UnityInjector:
                 if os.path.isfile(fx_candidate):
                     candidate = fx_candidate
             if candidate:
-                refs.append(candidate)
+                fx_refs.append(candidate)
 
-        if not refs:
+        if not fx_refs:
             return False, "تعذر العثور على مكتبات الإطار الأساسية (mscorlib.dll / System.dll)."
 
-        return self._run_csc_compile(csc, refs, ["IL2CPP_BACKEND"], output_dll_path)
+        defines = ["IL2CPP_BACKEND"] + extra_defines
+        if not loader_refs:
+            return self._run_csc_compile(csc, fx_refs, defines, output_dll_path)
+
+        dotnet6_refs: List[str] = []
+        runtime_dirs: List[str] = [
+            os.path.join(engine.game_dir, "dotnet"),
+            os.path.join(engine.game_dir, "MelonLoader", "net6"),
+        ]
+        coreclr_info = find_coreclr_runtime(engine.game_dir, engine.architecture)
+        if coreclr_info:
+            runtime_dirs.append(coreclr_info[1])
+        for rt_dir in runtime_dirs:
+            dotnet6_refs = _collect_dotnet6_base_refs(rt_dir)
+            if dotnet6_refs:
+                break
+
+        loader_targets_net6 = any(
+            _dll_contains_ascii(r, b"System.Private.CoreLib")
+            or _dll_contains_ascii(r, b"NETCoreApp")
+            for r in loader_refs
+        )
+
+        ref_candidates: List[List[str]] = []
+        if dotnet6_refs and loader_targets_net6:
+            ref_candidates.append(dotnet6_refs + loader_refs)
+            ref_candidates.append(fx_refs + loader_refs)
+        elif dotnet6_refs:
+            ref_candidates.append(fx_refs + loader_refs)
+            ref_candidates.append(dotnet6_refs + loader_refs)
+        else:
+            ref_candidates.append(fx_refs + loader_refs)
+
+        last_err = ""
+        for cand_refs in ref_candidates:
+            ok, msg = self._run_csc_compile(csc, cand_refs, defines, output_dll_path)
+            if ok:
+                return True, msg
+            last_err = msg
+        return False, last_err
 
     @staticmethod
     def _track_target_file(game_dir: str, target_path: str) -> None:

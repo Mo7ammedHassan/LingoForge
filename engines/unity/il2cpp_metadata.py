@@ -247,13 +247,26 @@ def detect_il2cpp_ui_frameworks_from_files(
 
     if interop_dir and os.path.isdir(interop_dir):
         try:
-            dll_names = {f.lower() for f in os.listdir(interop_dir) if f.lower().endswith(".dll")}
+            dll_map = {
+                f.lower(): os.path.join(interop_dir, f)
+                for f in os.listdir(interop_dir)
+                if f.lower().endswith(".dll")
+            }
         except OSError:
-            dll_names = set()
+            dll_map = {}
+        dll_names = set(dll_map.keys())
         if dll_names & {"unity.textmeshpro.dll", "il2cppunity.textmeshpro.dll"}:
             has_tmp = True
         if dll_names & {"unityengine.ui.dll", "il2cppunityengine.ui.dll"}:
             has_ugui = True
+        if has_ugui and not has_tmp:
+            for ui_name in ("unityengine.ui.dll", "il2cppunityengine.ui.dll"):
+                ui_path = dll_map.get(ui_name)
+                if ui_path:
+                    chunk = _read_head_bytes(ui_path, 16 * 1024 * 1024)
+                    if chunk and any(marker in chunk for marker in _TMP_MARKERS):
+                        has_tmp = True
+                        break
 
     if has_tmp and has_ugui:
         return has_tmp, has_ugui

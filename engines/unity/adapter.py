@@ -15,6 +15,7 @@ from engines.unity.scanner import (
     ENGLISH_FILE_STEMS,
     SIBLING_LANG_KEYWORDS,
     UnityLanguageScanner,
+    candidate_has_centralized_loc_table,
     candidate_has_structured_asset_table,
     is_sibling_lang_asset,
     is_translatable_value,
@@ -137,6 +138,35 @@ class UnityAdapter(GameEngineAdapter):
                 c for c in asset_cands if not is_sibling_lang_asset(c.relative_path)
             ]
             selected_assets = non_sibling if non_sibling else asset_cands
+            centralized = [
+                c
+                for c in selected_assets
+                if candidate_has_centralized_loc_table(c) and c.translatable_entries >= 100
+            ]
+            if centralized and len(selected_assets) > 5:
+                early_scene_names = {
+                    "level0",
+                    "level1",
+                    "level2",
+                    "sharedassets0.assets",
+                    "sharedassets1.assets",
+                    "sharedassets2.assets",
+                }
+                verified_ui_markers = ("UGUI:Text", "TMP:Text", "NGUI:UILabel", "TextMesh")
+                filtered_assets = [
+                    c
+                    for c in selected_assets
+                    if candidate_has_centralized_loc_table(c)
+                    or (
+                        os.path.basename(c.relative_path).lower() in early_scene_names
+                        and any(
+                            any(m in reason for m in verified_ui_markers)
+                            for reason in c.reasons
+                        )
+                    )
+                ]
+                if filtered_assets:
+                    selected_assets = filtered_assets
             total_asset_entries = sum(c.translatable_entries for c in selected_assets)
             has_large_structured = any(
                 candidate_has_structured_asset_table(c) and c.translatable_entries >= 25

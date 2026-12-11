@@ -2392,7 +2392,7 @@ def _parse_serialized_file_metadata(
     else:
         enable_type_tree = True
 
-    if enable_type_tree and (version < 12 or version >= 23):
+    if enable_type_tree and version < 12:
         return None
 
     if pos + 4 > meta_end:
@@ -2426,21 +2426,37 @@ def _parse_serialized_file_metadata(
                 return None
 
         if enable_type_tree:
-            if pos + 8 > meta_end:
-                return None
-            node_count, str_buf_size = struct.unpack_from(endian + "ii", buf, pos)
-            pos += 8
-            if (
-                node_count < 0
-                or node_count > 50000
-                or str_buf_size < 0
-                or str_buf_size > meta_end - pos
-            ):
-                return None
-            node_sz = 32 if version >= 19 else 24
-            pos += node_count * node_sz + str_buf_size
-            if pos > meta_end:
-                return None
+            if version >= 23:
+                # SerializedFile v23+ TypeTreeNodeInfoHandler: Hash128 (16B) + uint32 serialized_size + ("mhtt" blob)
+                if pos + 20 > meta_end:
+                    return None
+                pos += 16  # TypeTreeNodeInfoHandler.hash
+                serialized_size = struct.unpack_from(endian + "I", buf, pos)[0]
+                pos += 4
+                if serialized_size >= 8:
+                    if serialized_size > meta_end - pos:
+                        return None
+                    if buf[pos : pos + 4] != b"mhtt":
+                        return None
+                    pos += serialized_size
+                elif serialized_size > 0:
+                    return None
+            else:
+                if pos + 8 > meta_end:
+                    return None
+                node_count, str_buf_size = struct.unpack_from(endian + "ii", buf, pos)
+                pos += 8
+                if (
+                    node_count < 0
+                    or node_count > 50000
+                    or str_buf_size < 0
+                    or str_buf_size > meta_end - pos
+                ):
+                    return None
+                node_sz = 32 if version >= 19 else 24
+                pos += node_count * node_sz + str_buf_size
+                if pos > meta_end:
+                    return None
             if version >= 21:
                 if pos + 4 > meta_end:
                     return None
@@ -2671,8 +2687,9 @@ def build_unity_serialized_file_blob(
     version: int = 22,
     endian: str = "<",
     externals: Optional[List[str]] = None,
+    enable_type_tree: bool = False,
 ) -> bytes:
-    """بناء ملف Unity SerializedFile قياسي (v16..v22+) للاختبارات الآلية."""
+    """بناء ملف Unity SerializedFile قياسي (v16..v23+) للاختبارات الآلية."""
     unique_classes: List[int] = []
     class_to_type_id: Dict[int, int] = {}
     for _, class_id, _ in objects:
@@ -2685,7 +2702,7 @@ def build_unity_serialized_file_blob(
     meta.extend(unity_version.encode("utf-8") + b"\x00")
     meta.extend(struct.pack(endian + "i", 19))  # StandaloneWindows64
     if version >= 13:
-        meta.append(0)  # enable_type_tree = False
+        meta.append(1 if enable_type_tree else 0)
     meta.extend(struct.pack(endian + "i", len(unique_classes)))
     for cid in unique_classes:
         meta.extend(struct.pack(endian + "i", cid))
@@ -2697,6 +2714,24 @@ def build_unity_serialized_file_blob(
             if (version < 16 and cid < 0) or (version >= 16 and cid == 114):
                 meta.extend(b"\x00" * 16)
             meta.extend(b"\x00" * 16)
+        if enable_type_tree:
+            node_sz = 32 if version >= 19 else 24
+            if version >= 23:
+                info_blob = (
+                    b"mhtt"
+                    + struct.pack(endian + "i", version)
+                    + struct.pack(endian + "ii", 1, 0)
+                    + (b"\x00" * node_sz)
+                    + struct.pack(endian + "I", 0)
+                )
+                meta.extend(b"\x11" * 16)
+                meta.extend(struct.pack(endian + "I", len(info_blob)))
+                meta.extend(info_blob)
+            else:
+                meta.extend(struct.pack(endian + "ii", 1, 0))
+                meta.extend(b"\x00" * node_sz)
+            if version >= 21:
+                meta.extend(struct.pack(endian + "i", 0))
 
     if 7 <= version < 14:
         meta.extend(struct.pack(endian + "i", 0))
@@ -2972,11 +3007,40 @@ def _resolve_external_asset_path(assets_dir: str, ext_ref: str) -> Optional[str]
     return None
 
 
+_NON_TEXT_MONOSCRIPT_CLASSES = frozenset(
+    {
+        "PlayMakerFSM",
+        "PlayMakerFixedUpdate",
+        "PlayMakerLateUpdate",
+        "PlayMakerOnGUI",
+        "PlayMakerProxyBase",
+        "PlayMakerTrigger2D",
+        "PlayMakerCollision2D",
+        "FsmTemplate",
+        "tk2dSprite",
+        "tk2dBaseSprite",
+        "tk2dSpriteAnimator",
+        "tk2dTileMap",
+        "tk2dCamera",
+        "tk2dSpriteCollectionData",
+        "tk2dSpriteAnimation",
+        "tk2dUIItem",
+        "InControlManager",
+        "InControlInputModule",
+        "DOTweenAnimation",
+        "DOTweenVisualManager",
+        "LocalizationSettings",
+    }
+)
+
+
 def _is_non_text_monoscript(script_info: Optional[Tuple[str, str, str]]) -> bool:
     """تحديد السكربتات التقنية للمحرك التي لا تحمل نصوص تعريب لتجنب الضوضاء الكاذبة."""
     if script_info is None:
         return False
     cls, ns, _ = script_info
+    if cls in _NON_TEXT_MONOSCRIPT_CLASSES:
+        return True
     if ns == "TMPro":
         return cls not in ("TextMeshProUGUI", "TextMeshPro", "TMP_Text", "TMP_Dropdown")
     if ns == "UnityEngine.UI":
@@ -3017,6 +3081,13 @@ def _is_non_text_monoscript(script_info: Optional[Tuple[str, str, str]]) -> bool
             "UnityEngine.Tilemaps",
             "UnityEngine.U2D",
             "Cinemachine",
+            "HutongGames.PlayMaker",
+            "InControl",
+            "DG.Tweening",
+            "ProCamera2D",
+            "Rewired",
+            "FMODUnity",
+            "Wwise",
         )
     ):
         return True
@@ -3410,12 +3481,88 @@ def _extract_blocks_from_serialized_objects(
             )
 
 
+_SIBLING_LANG_TOKENS = SIBLING_LANG_COLS | {
+    "bp",
+    "ptbr",
+    "pt_br",
+    "pt-br",
+    "sc",
+    "tc",
+    "chs",
+    "cht",
+    "zhs",
+    "zht",
+    "jp",
+    "jpn",
+    "kor",
+    "rus",
+    "ger",
+    "deu",
+    "fre",
+    "fra",
+    "spa",
+    "ita",
+    "por",
+    "pol",
+    "tur",
+    "dut",
+    "nld",
+    "ukr",
+    "cze",
+    "hun",
+    "swe",
+    "nor",
+    "dan",
+    "fin",
+    "gre",
+    "tha",
+    "vie",
+    "ind",
+}
+_ENGLISH_LANG_TOKENS = frozenset({"en", "eng", "english", "en-us", "en_us", "en-gb", "en_gb"})
+_DEV_META_PREFIXES = (
+    "notes_",
+    "notes-",
+    "notes ",
+    "word count_",
+    "word count-",
+    "wordcount_",
+    "old zh",
+    "old_zh",
+    "old_en",
+    "old en",
+    "steam pos",
+)
+
+
+def _classify_block_language(block_name: str, block_kind: str) -> str:
+    """تصنيف كتلة الأصول إلى لغة إنجليزية أو شقيقة أو بيانات تطوير أو محايدة."""
+    stem = os.path.splitext(block_name.lower())[0].split("(")[0].strip()
+    tokens = [t for t in re.split(r"[_\-\s.()\[\]]+", stem) if t]
+    if stem in _SIBLING_LANG_TOKENS:
+        return "sibling"
+    if block_kind.startswith("TextAsset:") and tokens:
+        if stem.startswith(_DEV_META_PREFIXES):
+            return "dev_meta"
+        if tokens[0] in _ENGLISH_LANG_TOKENS or (len(tokens) >= 2 and tokens[-1] in _ENGLISH_LANG_TOKENS):
+            return "en"
+        if tokens[0] in _SIBLING_LANG_TOKENS or (len(tokens) >= 2 and tokens[-1] in _SIBLING_LANG_TOKENS):
+            return "sibling"
+        if len(tokens) >= 2 and tokens[0] == "old" and tokens[1] in _SIBLING_LANG_TOKENS:
+            return "sibling"
+    return "neutral"
+
+
 def _finalize_primary_blocks(blocks: List[AssetLocalizationBlock]) -> List[AssetLocalizationBlock]:
+    classified = [(blk, _classify_block_language(blk.block_name, blk.block_kind)) for blk in blocks]
+    has_en_text_assets = any(
+        cls == "en" and blk.block_kind.startswith("TextAsset:") for blk, cls in classified
+    )
     primary_blocks = [
         blk
-        for blk in blocks
-        if os.path.splitext(blk.block_name.lower())[0].split("(")[0].strip()
-        not in SIBLING_LANG_COLS
+        for blk, cls in classified
+        if cls != "sibling"
+        and not (has_en_text_assets and cls == "dev_meta" and blk.block_kind.startswith("TextAsset:"))
     ]
     if primary_blocks:
         return primary_blocks

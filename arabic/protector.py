@@ -2,13 +2,27 @@
 """عزل المتغيرات والوسوم قبل الترجمة مع الإصلاح الذاتي والتحقق الصارم بعدها."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 import re
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 
 BBCODE_PARAM_TAGS = (
     "b|i|u|s|code|center|left|right|fill|indent|url|img|font|"
     "table|cell|ul|ol|wave|pulse|tornado|shake|fade|rainbow|lb|rb|p|br|hr"
+)
+
+_ANGLE_TAG_RE = (
+    r"</>|"
+    r"</[A-Za-z_][A-Za-z0-9_.:-]*[ \t]*>|"
+    r"<#[0-9A-Fa-f]{3,8}>|"
+    r"<[0-9]+>|"
+    r"<[A-Za-z_][A-Za-z0-9_.:-]*(?:=[^<>\n]*|[ \t]+[^<>\n]*[=\"'/#][^<>\n]*|[ \t]*)?/?>"
+)
+
+_PRINTF_VAR_RE = (
+    r"%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?"
+    r"(?:(?:hh|h|ll|l|z|j|t|L|I64|I32)[sdifuxXoOgGc]|[sdifuxXoOgGc%])|[0-9]+)"
 )
 
 _WEB_TLDS_LOWER = r"com|org|net|io|gg|tv|edu|gov|xyz|biz|dev|app|info|wiki|co\.uk|com\.br|co\.jp"
@@ -19,10 +33,11 @@ PLACEHOLDER_RE = re.compile(
     rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
     rf"\{{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}}\n]+)?\}}|"
     rf"\{{/[A-Za-z][A-Za-z0-9_]*\}}|"
-    rf"\{{[A-Za-z][A-Za-z0-9_]*=[^{{}}\n]{{1,40}}\}}|<[^>]+>|"
+    rf"\{{[A-Za-z][A-Za-z0-9_]*=[^{{}}\n]{{1,120}}\}}|{_ANGLE_TAG_RE}|"
     rf"\[(?:/[a-zA-Z][a-zA-Z0-9_]*|[a-zA-Z][a-zA-Z0-9_]*(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)|(?:{BBCODE_PARAM_TAGS}))\]|"
     rf"\[(?:[0-9A-Fa-f]{{6}}|[0-9A-Fa-f]{{8}}|-)\]|"
-    rf"%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|"
+    rf"%\([A-Za-z_][A-Za-z0-9_]*\)[-+#0 ]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGcr]|"
+    rf"{_PRINTF_VAR_RE}|"
     rf"\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|"
     rf"\\(?:[A-Za-z]+\[\d+\]|[\{{}}.|!<>^$Gg])|\t|\\n|\\t|"
     rf"https?://[^\s<>\"'()\[\]{{}}]*[^\s<>\"'()\[\]{{}}.,;:!?]|"
@@ -49,7 +64,24 @@ class MaskedLine:
     placeholders: List[str]
 
 
-def mask_line(line: str) -> MaskedLine:
+@lru_cache(maxsize=16)
+def _compile_combined_placeholder_re(extra_pattern: str, extra_flags: int = 0) -> re.Pattern:
+    """دمج تعبير نمطي إضافي خاص بمحرك مع التعبير العام في تمريرة مسح واحدة مع حفظ الرايات."""
+    flag_chars = "".join(
+        ch
+        for flag, ch in (
+            (re.IGNORECASE, "i"),
+            (re.MULTILINE, "m"),
+            (re.DOTALL, "s"),
+            (re.VERBOSE, "x"),
+        )
+        if extra_flags & flag
+    )
+    scoped_extra = f"(?{flag_chars}:{extra_pattern})" if flag_chars else f"(?:{extra_pattern})"
+    return re.compile(f"{scoped_extra}|{PLACEHOLDER_RE.pattern}")
+
+
+def mask_line(line: str, extra_re: Optional[re.Pattern] = None) -> MaskedLine:
     """استخراج المسافات الطرفية واستبدال المتغيرات والوسوم برموز [[[i]]]."""
     m = re.match(r"^(\s*)(.*?)(\s*)$", line)
     lead_ws, core, trail_ws = m.group(1), m.group(2), m.group(3)
@@ -59,7 +91,12 @@ def mask_line(line: str) -> MaskedLine:
         placeholders.append(match.group(0))
         return f"[[[{len(placeholders) - 1}]]]"
 
-    masked = PLACEHOLDER_RE.sub(_repl, core)
+    pattern = (
+        _compile_combined_placeholder_re(extra_re.pattern, extra_re.flags)
+        if extra_re is not None
+        else PLACEHOLDER_RE
+    )
+    masked = pattern.sub(_repl, core)
     return MaskedLine(lead_ws=lead_ws, masked=masked, trail_ws=trail_ws, placeholders=placeholders)
 
 
@@ -75,11 +112,19 @@ def _normalize_corrupted_tokens(
         r"([\[【]+(?:\s*[\[【]+)*)\s*([0-9\u0660-\u0669\u06F0-\u06F9]+)\s*((?:\]|\】)+(?:\s*(?:\]|\】)+)*)"
     )
 
-    def _has_multi_bracket_token(idx_str: str) -> bool:
-        multi_pat = re.compile(
-            rf"(?:[\[【]\s*){{2,}}{re.escape(idx_str)}(?:\s*[\]】]){{2,}}"
-        )
-        return bool(multi_pat.search(cleaned))
+    strong_present: Set[int] = set()
+    for m in token_pat.finditer(cleaned):
+        left_raw, num_raw, right_raw = m.group(1), m.group(2), m.group(3)
+        idx = int(num_raw.translate(ARABIC_DIGITS_MAP))
+        if expected_count is not None and not (0 <= idx < expected_count):
+            continue
+        left_count = left_raw.count("[") + left_raw.count("【")
+        right_count = right_raw.count("]") + right_raw.count("】")
+        has_cjk = ("【" in left_raw) or ("】" in right_raw)
+        if has_cjk or left_count >= 2 or right_count >= 2:
+            strong_present.add(idx)
+
+    claimed_single: Set[int] = set()
 
     def _fix_brackets(match: re.Match) -> str:
         nonlocal repairs
@@ -95,10 +140,11 @@ def _normalize_corrupted_tokens(
         right_count = right_raw.count("]") + right_raw.count("】")
         has_cjk_bracket = ("【" in left_raw) or ("】" in right_raw)
 
-        # منع تحويل الأقواس المفردة العادية [1] إلا إذا كان الرمز المقصود مفقوداً تماماً
+        # منع تحويل الأقواس المفردة العادية [1] إلا إذا كان الرمز المقصود مفقوداً تماماً، وبحد أقصى مرة واحدة لكل رقم
         if not has_cjk_bracket and left_count == 1 and right_count == 1:
-            if expected_count is None or _has_multi_bracket_token(str(idx)):
+            if expected_count is None or idx in strong_present or idx in claimed_single:
                 return raw
+            claimed_single.add(idx)
 
         canonical = f"[[[{idx}]]]"
         if raw != canonical:
@@ -115,7 +161,7 @@ def unmask_line(
     lead_ws: str,
     trail_ws: str,
 ) -> Tuple[str, int]:
-    """استعادة المتغيرات البرمجية وإصلاح أي تشويه من المترجم آلياً."""
+    """استعادة المتغيرات البرمجية وإصلاح أي تشويه من المترجم آلياً على مرحلتين لمنع تداخل الأقواس."""
     if not placeholders:
         cleaned = strip_directional_marks(translated_core)
         return f"{lead_ws}{cleaned}{trail_ws}", 0
@@ -125,27 +171,33 @@ def unmask_line(
     )
 
     for idx, orig_val in enumerate(placeholders):
+        sentinel = f"\uE002PH{idx}\uE003"
         exact_token = f"[[[{idx}]]]"
         if exact_token in result:
-            result = result.replace(exact_token, orig_val, 1)
+            result = result.replace(exact_token, sentinel, 1)
             continue
 
         # محاولة ثانية: أقواس بأي تباعد لم تلتقطها المرحلة الأولى
         loose_pat = re.compile(rf"(?:\[|\【)+\s*{idx}\s*(?:\]|\】)+")
         if loose_pat.search(result):
-            result = loose_pat.sub(lambda _, v=orig_val: v, result, count=1)
+            result = loose_pat.sub(lambda _, s=sentinel: s, result, count=1)
             repairs += 1
             continue
 
         # خط دفاع أخير: إذا حذف المترجم الرمز بالكامل، نعيد إلحاق المتغير بأمان
         repairs += 1
         if orig_val.startswith(("</", "[/", "{/")):
-            result = f"{result}{orig_val}"
+            result = f"{result}{sentinel}"
         elif orig_val in ("\t", "\\n", "\\t"):
-            result = f"{result}{orig_val}"
+            result = f"{result}{sentinel}"
         else:
-            result = f"{result} {orig_val}".strip()
+            result = f"{result} {sentinel}".strip()
 
+    result = re.sub(
+        r"\uE002PH(\d+)\uE003",
+        lambda m: placeholders[int(m.group(1))] if int(m.group(1)) < len(placeholders) else m.group(0),
+        result,
+    )
     return f"{lead_ws}{result}{trail_ws}", repairs
 
 

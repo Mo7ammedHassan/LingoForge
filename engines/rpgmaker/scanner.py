@@ -41,6 +41,7 @@ IGNORED_EXACT_SUFFIXES = (
     ".note",
     ".formula",
     ".locale",
+    ".encryptionkey",
     ".charactername",
     ".facename",
     ".battlername",
@@ -62,6 +63,7 @@ IGNORED_EXACT_SUFFIXES = (
     ".animationid",
     ".versionid",
 )
+IGNORED_EXACT_LEAF_KEYS = frozenset(s.lstrip(".") for s in IGNORED_EXACT_SUFFIXES)
 
 IGNORED_KEY_SEGMENTS = (
     ".bgm.",
@@ -103,6 +105,7 @@ ASSET_EXT_RE = re.compile(
     re.IGNORECASE,
 )
 ASSET_ID_NO_SPACE_RE = re.compile(r"^(?:[A-Za-z]+_+[A-Za-z0-9_]*|[A-Za-z]+\d+[A-Za-z0-9_]*)$")
+HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 JS_CODE_RE = re.compile(
     r"(?:\$game[A-Z]|\$data[A-Z]|\bfunction\s*\(|\b(?:var|let|const|return)\s+|=>|"
     r"\b(?:AudioManager|SceneManager|BattleManager|ConfigManager|DataManager|ImageManager|SoundManager|Graphics|Input)\.)"
@@ -126,8 +129,9 @@ def is_translatable_value(key: str, value: str) -> bool:
         return False
 
     key_lower = key.lower()
+    leaf_key = key_lower.rsplit(".", 1)[-1]
 
-    if key_lower in ("note", "locale") or key_lower.endswith(IGNORED_EXACT_SUFFIXES):
+    if leaf_key in IGNORED_EXACT_LEAF_KEYS or key_lower.endswith(IGNORED_EXACT_SUFFIXES):
         return False
     if any(key_lower.startswith(prefix) for prefix in IGNORED_KEY_PREFIXES):
         return False
@@ -136,14 +140,14 @@ def is_translatable_value(key: str, value: str) -> bool:
     if EVENT_EDITOR_NAME_RE.search(key_lower) or PARAM_OBJECT_NAME_RE.search(key_lower):
         return False
 
-    # تجاهل أسماء الملفات، الملاحظات البرمجية، والسكربتات
+    # تجاهل أسماء الملفات، الملاحظات البرمجية، المفاتيح السداسية، والسكربتات
     if ASSET_EXT_RE.search(stripped):
         return False
     if NOTETAG_ONLY_RE.match(stripped):
         return False
     if JS_CODE_RE.search(stripped):
         return False
-    if " " not in stripped and ASSET_ID_NO_SPACE_RE.match(stripped):
+    if " " not in stripped and (ASSET_ID_NO_SPACE_RE.match(stripped) or HEX_HASH_RE.match(stripped)):
         return False
     if stripped.startswith(("http://", "https://", "www/")):
         return False

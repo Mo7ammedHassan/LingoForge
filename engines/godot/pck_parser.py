@@ -16,7 +16,7 @@ RSRC_MAGIC = b"RSRC"
 RSCC_MAGIC = b"RSCC"
 ECFG_MAGIC = b"ECFG"
 
-# Variant IDs داخل صيغة Godot Binary Resource (RSRC)
+# Variant IDs داخل صيغة Godot Binary Resource (RSRC) — مطابقة لـ resource_format_binary.cpp
 _RSRC_VARIANT_NIL = 1
 _RSRC_VARIANT_BOOL = 2
 _RSRC_VARIANT_INT = 3
@@ -30,25 +30,28 @@ _RSRC_VARIANT_QUATERNION = 14
 _RSRC_VARIANT_AABB = 15
 _RSRC_VARIANT_BASIS = 16
 _RSRC_VARIANT_TRANSFORM3D = 17
+_RSRC_VARIANT_TRANSFORM2D = 18
 _RSRC_VARIANT_COLOR = 20
-_RSRC_VARIANT_NODE_PATH = 21
-_RSRC_VARIANT_RID = 22
-_RSRC_VARIANT_OBJECT = 23
-_RSRC_VARIANT_INPUT_EVENT = 24
-_RSRC_VARIANT_DICTIONARY = 25
-_RSRC_VARIANT_ARRAY = 26
+_RSRC_VARIANT_NODE_PATH = 22
+_RSRC_VARIANT_RID = 23
+_RSRC_VARIANT_OBJECT = 24
+_RSRC_VARIANT_INPUT_EVENT = 25
+_RSRC_VARIANT_DICTIONARY = 26
+_RSRC_VARIANT_ARRAY = 30
 _RSRC_VARIANT_PACKED_BYTE_ARRAY = 31
 _RSRC_VARIANT_PACKED_INT32_ARRAY = 32
-_RSRC_VARIANT_PACKED_INT64_ARRAY = 33
-_RSRC_VARIANT_PACKED_FLOAT32_ARRAY = 34
-_RSRC_VARIANT_PACKED_FLOAT64_ARRAY = 35
-_RSRC_VARIANT_PACKED_STRING_ARRAY = 36
+_RSRC_VARIANT_PACKED_FLOAT32_ARRAY = 33
+_RSRC_VARIANT_PACKED_STRING_ARRAY = 34
+_RSRC_VARIANT_VECTOR3_ARRAY = 35
+_RSRC_VARIANT_COLOR_ARRAY = 36
 _RSRC_VARIANT_VECTOR2_ARRAY = 37
-_RSRC_VARIANT_VECTOR3_ARRAY = 38
-_RSRC_VARIANT_COLOR_ARRAY = 39
 _RSRC_VARIANT_INT64 = 40
 _RSRC_VARIANT_DOUBLE = 41
-_RSRC_VARIANT_STRING_NAME = 42
+_RSRC_VARIANT_CALLABLE = 42
+_RSRC_VARIANT_SIGNAL = 43
+_RSRC_VARIANT_STRING_NAME = 44
+_RSRC_VARIANT_PACKED_INT64_ARRAY = 48
+_RSRC_VARIANT_PACKED_FLOAT64_ARRAY = 49
 
 _PACK_DIR_ENCRYPTED_FLAG = 1 << 0
 _PACK_REL_FILEBASE_FLAG = 1 << 1
@@ -729,6 +732,13 @@ def _read_rsrc_variant(
     if vtype == _RSRC_VARIANT_TRANSFORM3D:
         reader.read_bytes(96 if use_real64 else 48)
         return None
+    if vtype == _RSRC_VARIANT_TRANSFORM2D:
+        sz = 48 if use_real64 else 24
+        if reader.remaining() >= sz:
+            reader.read_bytes(sz)
+        return None
+    if vtype in (_RSRC_VARIANT_CALLABLE, _RSRC_VARIANT_SIGNAL):
+        return None
     if vtype == _RSRC_VARIANT_NODE_PATH:
         name_cnt = reader.u32()
         sub_cnt = reader.u32()
@@ -777,25 +787,48 @@ def _read_rsrc_variant(
         return raw
     if vtype == _RSRC_VARIANT_PACKED_INT32_ARRAY:
         count = reader.u32()
+        if count > 500_000 or reader.remaining() < count * 4:
+            return []
         vals = list(struct.unpack_from(reader.endian + f"{count}i", reader.data, reader.pos))
         reader.pos += count * 4
         return vals
     if vtype == _RSRC_VARIANT_PACKED_INT64_ARRAY:
         count = reader.u32()
+        if count > 500_000 or reader.remaining() < count * 8:
+            return []
         vals = list(struct.unpack_from(reader.endian + f"{count}q", reader.data, reader.pos))
         reader.pos += count * 8
         return vals
     if vtype == _RSRC_VARIANT_PACKED_FLOAT32_ARRAY:
         count = reader.u32()
-        reader.pos += count * 4
+        if count <= 500_000 and reader.remaining() >= count * 4:
+            reader.pos += count * 4
         return []
     if vtype == _RSRC_VARIANT_PACKED_FLOAT64_ARRAY:
         count = reader.u32()
-        reader.pos += count * 8
+        if count <= 500_000 and reader.remaining() >= count * 8:
+            reader.pos += count * 8
         return []
     if vtype == _RSRC_VARIANT_PACKED_STRING_ARRAY:
         count = reader.u32()
         return [reader.unicode_string() for _ in range(min(count, 200_000))]
+    if vtype == _RSRC_VARIANT_VECTOR2_ARRAY:
+        count = reader.u32()
+        elem_sz = 16 if use_real64 else 8
+        if count <= 500_000 and reader.remaining() >= count * elem_sz:
+            reader.pos += count * elem_sz
+        return None
+    if vtype == _RSRC_VARIANT_VECTOR3_ARRAY:
+        count = reader.u32()
+        elem_sz = 24 if use_real64 else 12
+        if count <= 500_000 and reader.remaining() >= count * elem_sz:
+            reader.pos += count * elem_sz
+        return None
+    if vtype == _RSRC_VARIANT_COLOR_ARRAY:
+        count = reader.u32()
+        if count <= 500_000 and reader.remaining() >= count * 16:
+            reader.pos += count * 16
+        return None
     return None
 
 

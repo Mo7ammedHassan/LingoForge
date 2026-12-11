@@ -1366,8 +1366,77 @@ def is_sibling_lang_asset(rel_or_name: str) -> bool:
     return has_sibling and not has_en
 
 
+_BINARY_CATALOG_EXT_ASCII_RE = re.compile(rb"\.(?:bundle|unity3d)", re.IGNORECASE)
+_BINARY_CATALOG_EXT_UTF16_RE = re.compile(
+    rb"\.\x00(?:b\x00u\x00n\x00d\x00l\x00e\x00|u\x00n\x00i\x00t\x00y\x003\x00d\x00)",
+    re.IGNORECASE,
+)
+_BINARY_CATALOG_FORBIDDEN_ASCII = frozenset(b'<>|"*?\'`\t\r\n')
+_PRIORITY_BUNDLE_KEYWORDS = ("local", "lang", "string", "i2", "text", "dialogue", "subtitle")
+
+
+def _extract_binary_catalog_bundle_paths(raw: bytes) -> List[str]:
+    """استخراج مسارات الحزم (.bundle/.unity3d) من ملف catalog.bin بترميز ASCII أو UTF-16LE."""
+    paths: List[str] = []
+    seen: Set[str] = set()
+    raw_len = len(raw)
+
+    for m in _BINARY_CATALOG_EXT_ASCII_RE.finditer(raw):
+        end_pos = m.end()
+        if end_pos < raw_len:
+            nxt = raw[end_pos]
+            if (65 <= nxt <= 90) or (97 <= nxt <= 122) or (48 <= nxt <= 57) or nxt == 95:
+                continue
+        start = m.start()
+        limit = max(0, start - 260)
+        while start > limit:
+            b = raw[start - 1]
+            if b < 0x20 or b >= 0x7F or b in _BINARY_CATALOG_FORBIDDEN_ASCII:
+                break
+            start -= 1
+        cand = raw[start:end_pos].decode("ascii", errors="ignore").strip()
+        if cand:
+            norm = cand.replace("\\", "/").lower()
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+
+    for m in _BINARY_CATALOG_EXT_UTF16_RE.finditer(raw):
+        end_pos = m.end()
+        if end_pos + 1 < raw_len and raw[end_pos + 1] == 0:
+            nxt = raw[end_pos]
+            if (65 <= nxt <= 90) or (97 <= nxt <= 122) or (48 <= nxt <= 57) or nxt == 95:
+                continue
+        start = m.start()
+        limit = max(0, start - 520)
+        while start - 2 >= limit:
+            lo = raw[start - 2]
+            hi = raw[start - 1]
+            if hi != 0 or lo < 0x20 or lo >= 0x7F or lo in _BINARY_CATALOG_FORBIDDEN_ASCII:
+                break
+            start -= 2
+        cand = raw[start:end_pos].decode("utf-16-le", errors="ignore").strip()
+        if cand:
+            norm = cand.replace("\\", "/").lower()
+            if norm not in seen:
+                seen.add(norm)
+                paths.append(norm)
+
+    return paths
+
+
+def _parse_addressables_binary_catalog(raw: bytes, info: AddressablesCatalogInfo) -> None:
+    """استخلاص حزم التعريب ذات الأولوية من ملف catalog.bin الثنائي (Addressables 2.x / Unity 6)."""
+    for low_iid in _extract_binary_catalog_bundle_paths(raw):
+        b_name = os.path.basename(low_iid)
+        if not b_name:
+            continue
+        if any(kw in low_iid for kw in _PRIORITY_BUNDLE_KEYWORDS) and not is_sibling_lang_asset(low_iid):
+            info.priority_bundles.add(b_name)
+
+
 def parse_addressables_catalog(engine: EngineInfo) -> AddressablesCatalogInfo:
-    """قراءة catalog.json في Addressables لتحديد حزم النصوص وتخطي حزم الصور/الصوت الخالصة."""
+    """قراءة catalog.json أو catalog.bin في Addressables لتحديد حزم النصوص وتخطي حزم الصور/الصوت الخالصة."""
     info = AddressablesCatalogInfo()
     candidate_dirs: List[str] = []
     if engine.data_dir:
@@ -1383,7 +1452,10 @@ def parse_addressables_catalog(engine: EngineInfo) -> AddressablesCatalogInfo:
         try:
             for fname in sorted(os.listdir(aa_dir)):
                 low = fname.lower()
-                if low == "catalog.json" or (low.startswith("catalog_") and low.endswith(".json")):
+                is_cat = low in ("catalog.json", "catalog.bin") or (
+                    low.startswith("catalog_") and low.endswith((".json", ".bin"))
+                )
+                if is_cat:
                     full = os.path.abspath(os.path.join(aa_dir, fname))
                     if full.lower() not in seen_cat and os.path.isfile(full):
                         seen_cat.add(full.lower())
@@ -1394,6 +1466,10 @@ def parse_addressables_catalog(engine: EngineInfo) -> AddressablesCatalogInfo:
     for cat_path in catalog_paths:
         try:
             if os.path.getsize(cat_path) > 32 * 1024 * 1024:
+                continue
+            if cat_path.lower().endswith(".bin"):
+                with open(cat_path, "rb") as bf:
+                    _parse_addressables_binary_catalog(bf.read(), info)
                 continue
             with open(cat_path, "r", encoding="utf-8-sig", errors="replace") as f:
                 cat = json.load(f)
@@ -1956,12 +2032,27 @@ _STRUCTURED_ASSET_BLOCK_MARKERS = (
     "StringTable:",
     "MonoBehaviour:dialogue",
 )
+_CENTRALIZED_LOC_BLOCK_MARKERS = (
+    "TextAsset:",
+    "I2Languages:",
+    "UnityLocalization:",
+    "StringTable:",
+)
+_PHASE_A_LOC_NAME_KEYWORDS = ("loc", "lang", "string", "text", "dialog", "i2", "subtitle")
 
 
 def candidate_has_structured_asset_table(cand: CandidateFile) -> bool:
     """التحقق من احتواء مرشح الأصول على جدول نصوص أو حوارات مهيكل وليس مجرد نصوص واجهة مشهدية."""
     return any(
         any(marker in reason for marker in _STRUCTURED_ASSET_BLOCK_MARKERS)
+        for reason in cand.reasons
+    )
+
+
+def candidate_has_centralized_loc_table(cand: CandidateFile) -> bool:
+    """التحقق من احتواء مرشح الأصول على قاعدة تعريب مركزية (TextAsset / I2 / UnityLocalization / StringTable)."""
+    return any(
+        any(marker in reason for marker in _CENTRALIZED_LOC_BLOCK_MARKERS)
         for reason in cand.reasons
     )
 
@@ -2013,27 +2104,62 @@ class UnityLanguageScanner:
         has_strong_external = any(c.score >= 65 for c in candidates)
         if deep_scan or not has_strong_external:
             assets_paths = _collect_assets_paths(engine, catalog_info=catalog_info)
-            if len(assets_paths) >= 3:
-                max_workers = min(4, os.cpu_count() or 2, len(assets_paths))
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
-                    results = list(
-                        pool.map(
-                            lambda ap: score_assets_file(
-                                ap, engine.game_dir, dll_hints, catalog_info=catalog_info
-                            ),
-                            assets_paths,
+
+            def _run_asset_scoring(paths: List[str]) -> List[CandidateFile]:
+                scored: List[CandidateFile] = []
+                if len(paths) >= 3:
+                    max_workers = min(4, os.cpu_count() or 2, len(paths))
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                        results = list(
+                            pool.map(
+                                lambda ap: score_assets_file(
+                                    ap, engine.game_dir, dll_hints, catalog_info=catalog_info
+                                ),
+                                paths,
+                            )
                         )
+                    for cand in results:
+                        if cand is not None and cand.score > 0:
+                            scored.append(cand)
+                else:
+                    for assets_path in paths:
+                        cand = score_assets_file(
+                            assets_path, engine.game_dir, dll_hints, catalog_info=catalog_info
+                        )
+                        if cand is not None and cand.score > 0:
+                            scored.append(cand)
+                return scored
+
+            if len(assets_paths) > 25:
+                phase_a: List[str] = []
+                phase_b: List[str] = []
+                for ap in assets_paths:
+                    prio = _asset_priority_key(ap, catalog_info)
+                    low_base = os.path.basename(ap).lower()
+                    is_early_scene = prio[0] in (2, 3) and prio[1] <= 2
+                    is_non_scene_loc = prio[0] == 4 and any(
+                        kw in low_base for kw in _PHASE_A_LOC_NAME_KEYWORDS
                     )
-                for cand in results:
-                    if cand is not None and cand.score > 0:
-                        candidates.append(cand)
+                    if prio[0] <= 1 or is_early_scene or is_non_scene_loc:
+                        phase_a.append(ap)
+                    else:
+                        phase_b.append(ap)
+
+                phase_a_cands = _run_asset_scoring(phase_a)
+                candidates.extend(phase_a_cands)
+
+                has_centralized_db = any(
+                    c.format_name == "unity_assets"
+                    and c.score >= 70
+                    and c.translatable_entries >= 100
+                    and not is_sibling_lang_asset(c.relative_path)
+                    and candidate_has_centralized_loc_table(c)
+                    for c in phase_a_cands
+                )
+                if not has_centralized_db or len(phase_b) <= 20:
+                    candidates.extend(_run_asset_scoring(phase_b))
             else:
-                for assets_path in assets_paths:
-                    cand = score_assets_file(
-                        assets_path, engine.game_dir, dll_hints, catalog_info=catalog_info
-                    )
-                    if cand is not None and cand.score > 0:
-                        candidates.append(cand)
+                candidates.extend(_run_asset_scoring(assets_paths))
 
         if deep_scan:
             has_external_loc = any(

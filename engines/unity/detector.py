@@ -153,6 +153,33 @@ def _detect_mod_loader(abs_dir: str) -> Tuple[str, Optional[str]]:
     return "none", None
 
 
+_TMP_MERGED_DLL_MARKERS: Tuple[bytes, ...] = (
+    b"TMP_Text",
+    b"TMP_FontAsset",
+    b"TextMeshProUGUI",
+)
+
+
+def _is_addressables_catalog_filename(name: str) -> bool:
+    """التحقق من كون اسم الملف كتالوج Addressables بصيغة json أو bin."""
+    low = name.lower()
+    if low in ("catalog.json", "catalog.bin"):
+        return True
+    return low.startswith("catalog_") and low.endswith((".json", ".bin"))
+
+
+def _dll_has_tmp_markers(dll_path: str) -> bool:
+    """فحص وجود رموز TextMeshPro مدمجة داخل UnityEngine.UI.dll (Unity 6+)."""
+    if not dll_path or not os.path.isfile(dll_path):
+        return False
+    try:
+        with open(dll_path, "rb") as f:
+            data = f.read(16 * 1024 * 1024)
+    except OSError:
+        return False
+    return any(marker in data for marker in _TMP_MERGED_DLL_MARKERS)
+
+
 _LOCALIZATION_SYSTEM_SIGNATURES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("Unity.Localization", ("unity.localization", "unityengine.localization")),
     ("I2.Localization", ("i2.localization", "i2.loc", "i2languages")),
@@ -208,10 +235,7 @@ def _detect_localization_systems(
         aa_dir = os.path.join(data_dir, "StreamingAssets", "aa")
         if os.path.isdir(aa_dir):
             try:
-                if any(
-                    n.lower() == "catalog.json" or (n.lower().startswith("catalog_") and n.lower().endswith(".json"))
-                    for n in os.listdir(aa_dir)
-                ):
+                if any(_is_addressables_catalog_filename(n) for n in os.listdir(aa_dir)):
                     has_aa_catalog = True
             except OSError:
                 pass
@@ -337,6 +361,9 @@ class UnityDetector:
         has_ugui = bool(
             managed_dir and os.path.isfile(os.path.join(managed_dir, "UnityEngine.UI.dll"))
         )
+        if not has_tmp and has_ugui and managed_dir:
+            if _dll_has_tmp_markers(os.path.join(managed_dir, "UnityEngine.UI.dll")):
+                has_tmp = True
 
         if backend == "IL2CPP" and (not has_tmp or not has_ugui):
             il2cpp_tmp, il2cpp_ugui = detect_il2cpp_ui_frameworks_from_files(

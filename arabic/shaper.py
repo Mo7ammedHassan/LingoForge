@@ -55,33 +55,46 @@ LAM_ALEF_LIGATURES: Dict[str, Tuple[str, Optional[str], Optional[str], Optional[
 STRIP_CHARS_RE = re.compile(r"[\u064B-\u065F\u0670\u200B-\u200F]")
 ARABIC_ANY_RE = re.compile(r"[\u0600-\u06FF\uFE70-\uFEFF]")
 PAIRED_TAG_RE = re.compile(
-    r"<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>(.*?)</\1>"
+    r"<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>((?:(?!<\1(?:=|\s|>)).)*?)</\1>"
 )
 UNREAL_PAIRED_TAG_RE = re.compile(
-    r"<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>(.*?)</>"
+    r"<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>((?:(?!<[a-zA-Z][a-zA-Z0-9_.-]*(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>).)*?)</>"
 )
 PAIRED_BBCODE_RE = re.compile(
-    r"\[([a-zA-Z][a-zA-Z0-9_]*)(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)?\](.*?)\[/\1\]"
+    r"\[([a-zA-Z][a-zA-Z0-9_]*)(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)?\]((?:(?!\[\1(?:=|\s|\])).)*?)\[/\1\]"
 )
 PAIRED_CURLY_TAG_RE = re.compile(
-    r"\{([a-zA-Z][a-zA-Z0-9_]*)(?:=[^{}\n]{1,40})?\}(.*?)\{/\1\}"
+    r"\{([a-zA-Z][a-zA-Z0-9_]*)(?:=[^{}\n]{1,40})?\}((?:(?!\{\1(?:=|\})).)*?)\{/\1\}"
 )
-PAIRED_NGUI_COLOR_RE = re.compile(r"\[([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\](.*?)\[-\]")
+PAIRED_NGUI_COLOR_RE = re.compile(
+    r"\[([0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\]((?:(?!\[(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})\]).)*?)\[-\]"
+)
 _BBCODE_SINGLE_RE = (
     r"\[(?:/[a-zA-Z][a-zA-Z0-9_]*|[a-zA-Z][a-zA-Z0-9_]*(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)|"
     r"(?:b|i|u|s|code|center|left|right|fill|indent|url|img|font|table|cell|ul|ol|wave|pulse|tornado|shake|fade|rainbow|lb|rb|p|br|hr))\]"
 )
 _CURLY_SINGLE_RE = r"\{/[A-Za-z][A-Za-z0-9_]*\}|\{[A-Za-z][A-Za-z0-9_]*=[^{}\n]{1,40}\}"
 _NGUI_COLOR_SINGLE_RE = r"\[(?:[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}|-)\]"
+_SHAPER_ANGLE_TAG_RE = (
+    r"</>|"
+    r"</[A-Za-z_][A-Za-z0-9_.:-]*\s*>|"
+    r"<#[0-9A-Fa-f]{3,8}>|"
+    r"<[0-9]+>|"
+    r"<[A-Za-z_][A-Za-z0-9_.:-]*(?:=[^<>\n]*|\s+[^<>\n]*[=\"'/#][^<>\n]*|\s*/)?/?>"
+)
+_SHAPER_PRINTF_RE = (
+    r"%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?"
+    r"(?:(?:hh|h|ll|l|z|j|t|L|I64|I32)[sdifuxXoOgGc]|[sdifuxXoOgGc%])|[0-9]+)"
+)
 _UE_PLURAL_OR_VAR_RE = (
     r"\{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}\n]+)?\}\|(?:plural|gender|ordinal|hpp)\([^)\n]+\)|"
     r"\{[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?::[^}\n]+)?\}"
 )
 ATOMIC_TAG_OR_VAR_RE = re.compile(
-    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|{_CURLY_SINGLE_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|{_NGUI_COLOR_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t)"
+    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|{_CURLY_SINGLE_RE}|{_SHAPER_ANGLE_TAG_RE}|{_BBCODE_SINGLE_RE}|{_NGUI_COLOR_SINGLE_RE}|{_SHAPER_PRINTF_RE}|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t)"
 )
 COMBINED_LTR_RE = re.compile(
-    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|{_CURLY_SINGLE_RE}|<[^>]+>|{_BBCODE_SINGLE_RE}|{_NGUI_COLOR_SINGLE_RE}|%(?:(?:[0-9]+\$)?[-+0#]*[0-9]*(?:\.[0-9]+)?[sdifuxXoOgGc%]|[0-9]+)|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t|[A-Za-z0-9\u2070-\u209F\u00B2\u00B3\u00B9]+)"
+    rf"(\uE000TAG\d+\uE001|{_UE_PLURAL_OR_VAR_RE}|{_CURLY_SINGLE_RE}|{_SHAPER_ANGLE_TAG_RE}|{_BBCODE_SINGLE_RE}|{_NGUI_COLOR_SINGLE_RE}|{_SHAPER_PRINTF_RE}|\\n[cr]?<[^>\n]+>|\\(?:c|C)\[#[0-9A-Fa-f]{{3,8}}\]|\\n|\\t|[A-Za-z0-9\u2070-\u209F\u00B2\u00B3\u00B9]+)"
 )
 
 MIRROR_MAP = str.maketrans({
@@ -262,9 +275,26 @@ def bidi_line_visual(line: str) -> str:
     ]
     result = "".join(visual_chunks)
 
-    for idx, rendered_tag in enumerate(tag_placeholders):
-        result = result.replace(f"\uE000TAG{idx}\uE001", rendered_tag)
+    for idx in range(len(tag_placeholders) - 1, -1, -1):
+        result = result.replace(f"\uE000TAG{idx}\uE001", tag_placeholders[idx])
     return result
+
+
+def _is_outer_tag_wrapping_whole(inner: str, open_pattern: str, close_pattern: str) -> bool:
+    """التحقق من أن الوسم الخارجي يحيط بكامل النص دون أن يُغلق في منتصفه."""
+    depth = 1
+    combined = re.compile(f"(?P<open>{open_pattern})|(?P<close>{close_pattern})")
+    for m in combined.finditer(inner):
+        if m.lastgroup == "open":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return False
+    return depth == 1
+
+
+LINE_OR_PAGE_BREAK_RE = re.compile(r"(\r?\n|<br\s*/?>|<h?page>)", re.IGNORECASE)
 
 
 def process_text(text: str) -> str:
@@ -273,42 +303,99 @@ def process_text(text: str) -> str:
         return text
 
     m_full = re.fullmatch(
-        r"(<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)|(?:\s+[^>]*))(?<!/)>)(.*)(</\2>)",
+        r"(<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>)(.*)(</\2>)",
         text,
         re.DOTALL,
     )
-    if m_full and "\n" in m_full.group(3):
-        open_tag, _, inner, close_tag = m_full.groups()
-        return f"{open_tag}{process_text(inner)}{close_tag}"
+    if m_full and bool(LINE_OR_PAGE_BREAK_RE.search(m_full.group(3))):
+        open_tag, tag_name, inner, close_tag = m_full.groups()
+        esc = re.escape(tag_name)
+        if _is_outer_tag_wrapping_whole(
+            inner,
+            rf"<{esc}(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>",
+            rf"</{esc}>",
+        ):
+            return f"{open_tag}{process_text(inner)}{close_tag}"
 
     m_ue_full = re.fullmatch(
-        r"(<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)|(?:\s+[^>]*))(?<!/)>)(.*)(</>)",
+        r"(<([a-zA-Z][a-zA-Z0-9_.-]*)(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>)(.*)(</>)",
         text,
         re.DOTALL,
     )
-    if m_ue_full and "\n" in m_ue_full.group(3):
+    if m_ue_full and bool(LINE_OR_PAGE_BREAK_RE.search(m_ue_full.group(3))):
         open_tag, _, inner, close_tag = m_ue_full.groups()
-        return f"{open_tag}{process_text(inner)}{close_tag}"
+        if _is_outer_tag_wrapping_whole(
+            inner,
+            r"<[a-zA-Z][a-zA-Z0-9_.-]*(?:(?:=[^>]*)?|(?:\s+[^>]*))(?<!/)>",
+            r"</(?:[a-zA-Z][a-zA-Z0-9_.-]*)?>",
+        ):
+            return f"{open_tag}{process_text(inner)}{close_tag}"
 
     m_bb_full = re.fullmatch(
         r"(\[([a-zA-Z][a-zA-Z0-9_]*)(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)?\])(.*)(\[/\2\])",
         text,
         re.DOTALL,
     )
-    if m_bb_full and "\n" in m_bb_full.group(3):
-        open_tag, _, inner, close_tag = m_bb_full.groups()
-        return f"{open_tag}{process_text(inner)}{close_tag}"
+    if m_bb_full and bool(LINE_OR_PAGE_BREAK_RE.search(m_bb_full.group(3))):
+        open_tag, tag_name, inner, close_tag = m_bb_full.groups()
+        esc = re.escape(tag_name)
+        if _is_outer_tag_wrapping_whole(
+            inner,
+            rf"\[{esc}(?:=[^\]\n]+|\s+[a-zA-Z_][a-zA-Z0-9_]*=[^\]\n]+)?\]",
+            rf"\[/{esc}\]",
+        ):
+            return f"{open_tag}{process_text(inner)}{close_tag}"
 
     m_curly_full = re.fullmatch(
         r"(\{([a-zA-Z][a-zA-Z0-9_]*)(?:=[^{}\n]{1,40})?\})(.*)(\{/\2\})",
         text,
         re.DOTALL,
     )
-    if m_curly_full and "\n" in m_curly_full.group(3):
-        open_tag, _, inner, close_tag = m_curly_full.groups()
-        return f"{open_tag}{process_text(inner)}{close_tag}"
+    if m_curly_full and bool(LINE_OR_PAGE_BREAK_RE.search(m_curly_full.group(3))):
+        open_tag, tag_name, inner, close_tag = m_curly_full.groups()
+        esc = re.escape(tag_name)
+        if _is_outer_tag_wrapping_whole(
+            inner,
+            rf"\{{{esc}(?:=[^{{}}\n]{{1,40}})?\}}",
+            rf"\{{/{esc}\}}",
+        ):
+            return f"{open_tag}{process_text(inner)}{close_tag}"
+
+    parts = LINE_OR_PAGE_BREAK_RE.split(text)
+    out = [
+        part if idx % 2 == 1 else bidi_line_visual(part)
+        for idx, part in enumerate(parts)
+    ]
+    return "".join(out)
+
+
+def stabilize_unreal_bidi_text(text: str) -> str:
+    """تثبيت اتجاه تدفق النص في Unreal (LTR خارجياً + RLE..PDF داخلياً) لمنع انجراف الصناديق لليسار."""
+    if not isinstance(text, str) or not text or not ARABIC_ANY_RE.search(text):
+        return text
 
     parts = re.split(r"(\r?\n)", text)
+    out: List[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1 or not part or not ARABIC_ANY_RE.search(part):
+            out.append(part)
+        elif part.startswith("\u200E\u202B") and part.endswith("\u202C"):
+            out.append(part)
+        else:
+            out.append(f"\u200E\u202B{part}\u202C")
+    return "".join(out)
+
+
+def shape_unreal_text_render(text: str) -> str:
+    """تشكيل وتثبيت الترتيب البصري لنصوص UTextRenderComponent ثلاثية الأبعاد مع حفظ <br> والأسطر."""
+    if not isinstance(text, str) or not text or not ARABIC_ANY_RE.search(text):
+        return text
+
+    cleaned = re.sub(r"[\u064B-\u065F\u0670\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]", "", text)
+    if not ARABIC_ANY_RE.search(cleaned):
+        return cleaned
+
+    parts = re.split(r"(<br\s*/?>|\r?\n)", cleaned, flags=re.IGNORECASE)
     out = [
         part if idx % 2 == 1 else bidi_line_visual(part)
         for idx, part in enumerate(parts)
