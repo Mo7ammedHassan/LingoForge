@@ -29,7 +29,12 @@ def _ensure_registry() -> Dict[str, FormatHandler]:
             from formats.json_handler import JsonFormatHandler
             from formats.locres_handler import LocresFormatHandler
             from formats.po_handler import PoFormatHandler
-            from formats.unreal_pak_handler import UnrealPakFormatHandler
+            from formats.unreal_pak_handler import (
+                UnrealExeLocTextFormatHandler,
+                UnrealPakFormatHandler,
+                UnrealUassetDataTableFormatHandler,
+                UnrealUassetFTextFormatHandler,
+            )
             from formats.xml_handler import XmlFormatHandler
             from formats.yaml_handler import YamlFormatHandler
 
@@ -47,6 +52,9 @@ def _ensure_registry() -> Dict[str, FormatHandler]:
                 GodotDialogueFormatHandler(),
                 LocresFormatHandler(),
                 UnrealPakFormatHandler(),
+                UnrealExeLocTextFormatHandler(),
+                UnrealUassetDataTableFormatHandler(),
+                UnrealUassetFTextFormatHandler(),
             )
             _FORMAT_REGISTRY = {
                 fmt: handler

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """ماسح ومصفّي ملفات اللغة لمحرك Unreal Engine (.locres وملفات النصوص الخارجية والمضمّنة في .pak)."""
 
+from contextlib import ExitStack
 import os
 import re
 import tempfile
@@ -9,9 +10,19 @@ from typing import List, Optional, Set, Tuple
 from core.backup import calculate_arabic_ratio
 from core.models import CandidateFile, EngineInfo
 from engines.unreal.detector import find_unreal_layout
+from engines.unreal.exe_loctext_extractor import extract_unreal_exe_loctext
+from engines.unreal.iostore_parser import (
+    IoStoreContainer,
+    _open_ucas_handles,
+    parse_iostore_container,
+    read_iostore_entry_bytes,
+)
+from engines.unreal.uasset_datatable import extract_unreal_datatable_strings
+from engines.unreal.uasset_ftext_extractor import extract_unreal_uasset_ftexts
 from engines.unreal.pak_parser import (
     PakInfo,
     inspect_uasset_bytes,
+    pak_patch_priority,
     parse_pak_header_and_entries,
     parse_utoc_header,
     read_pak_entry_bytes,
@@ -61,12 +72,34 @@ IGNORED_KEY_SUFFIXES = (
 
 ENGLISH_TOKENS = {"en", "en_us", "en-us", "en_gb", "en-gb", "eng", "english"}
 SIBLING_LANG_TOKENS = {
-    "fr", "fr_fr", "fr-fr", "de", "de_de", "de-de", "es", "es_es", "es-es", "es-419",
-    "ru", "ru_ru", "ru-ru", "it", "pt", "pt_br", "pt-br", "ja", "jp", "zh", "zh_cn",
-    "zh-hans", "zh-hant", "zh_tw", "ko", "pl", "tr", "nl", "uk", "cs", "hu", "sv",
-    "no", "da", "fi", "el", "th", "vi", "id", "ar", "ar_sa", "ar-sa", "french",
-    "german", "spanish", "russian", "italian", "portuguese", "japanese", "chinese",
-    "korean", "polish", "turkish", "dutch", "arabic",
+    "fr", "fr_fr", "fr-fr", "fr-ca", "fr_ca",
+    "de", "de_de", "de-de", "de-at", "de-ch",
+    "es", "es_es", "es-es", "es-419", "es-mx", "es_mx",
+    "ru", "ru_ru", "ru-ru",
+    "it", "it-ch",
+    "pt", "pt_br", "pt-br", "pt-pt", "pt_pt",
+    "ja", "ja-jp", "jp",
+    "zh", "zh_cn", "zh-cn", "zh-hans", "zh-hant", "zh_tw", "zh-tw", "zh-hk", "zh_hk", "zh-sg", "zh_sg",
+    "ko", "ko-kr",
+    "pl", "pl-pl", "tr", "tr-tr", "nl", "nl-be", "uk", "cs", "hu", "sv",
+    "no", "nb", "nn", "da", "fi", "el", "th", "th-th", "vi", "vi-vn", "id", "id-id",
+    "ms", "ms-my", "fil", "fil-ph", "tl", "hi", "hi-in",
+    "bn", "ta", "te", "ur", "fa", "he", "iw",
+    "ro", "bg", "hr", "sr", "sk", "sl", "lt", "lv", "et",
+    "ca", "eu", "gl", "is", "af", "sw", "km", "lo", "my", "ka", "hy", "az", "kk", "uz", "mn",
+    "be", "mk", "sq", "bs", "cy", "ga", "mt",
+    "ar", "ar_sa", "ar-sa",
+    "french", "german", "spanish", "russian", "italian", "portuguese",
+    "japanese", "chinese", "korean", "polish", "turkish", "dutch", "arabic",
+    "malay", "filipino", "hindi", "indonesian", "vietnamese", "thai",
+}
+
+BCP47_CULTURE_RE = re.compile(
+    r"^(?P<lang>[a-z]{2,3})[-_](?:[a-z]{2}|[0-9]{3}|hans|hant|latn|cyrl|arab)(?:[-_](?:[a-z]{2}|[0-9]{3}))?$"
+)
+AMBIGUOUS_SHORT_WORDS = {
+    "id", "it", "no", "hi", "is", "he", "my", "be", "or", "so", "in",
+    "at", "as", "by", "do", "go", "if", "me", "of", "on", "to", "up", "us", "we",
 }
 
 TEXT_DATA_EXTS = {".csv", ".tsv", ".json", ".po", ".ini", ".txt", ".yaml", ".yml"}
@@ -78,7 +111,7 @@ IGNORED_TEXT_BASENAMES = (
     "default", "base", "compat", "engine", "manifest", "assetregistry", "shader",
 )
 ARABIC_FONT_TOKENS = (
-    "arabic", "noto", "droidsansfallback", "ibmplexsansarabic",
+    "arabic", "noto", "ibmplexsansarabic",
     "cairo", "tajawal", "amiri", "tahoma", "arial", "naskh", "kufi",
 )
 UASSET_INSPECT_KEYWORDS = (
@@ -90,11 +123,11 @@ UASSET_INSPECT_KEYWORDS = (
 
 def _is_arabic_font_name(name: str) -> bool:
     low = name.lower()
-    if "notosansarabic" in low or "noto" in low and "arab" in low:
+    if "notosansarabic" in low or ("noto" in low and "arab" in low):
         return True
     if "notonaskharabic" in low or "notokufiarabic" in low:
         return True
-    return any(tok in low for tok in ("arabic", "droidsansfallback", "ibmplexsansarabic", "cairo", "tajawal", "amiri", "tahoma", "arial"))
+    return any(tok in low for tok in ("arabic", "ibmplexsansarabic", "cairo", "tajawal", "amiri", "tahoma", "arial"))
 
 
 def _is_candidate_uasset_for_inspection(internal_path: str) -> bool:
@@ -143,17 +176,36 @@ def is_translatable_value(key: str, value: str) -> bool:
     return True
 
 
+def _is_engine_internal_path(rel_path: str) -> bool:
+    """تحديد ما إذا كان المسار تابعاً لمحرك Unreal نفسه أو إضافاته وليس لنصوص المشروع."""
+    internal = rel_path.split("::")[-1].replace("\\", "/").lstrip("/").lower()
+    return (
+        internal.startswith(("engine/content/", "engine/config/", "engine/plugins/"))
+        or "/engine/content/localization/" in internal
+        or "/engine/config/" in internal
+        or "/engine/plugins/" in internal
+    )
+
+
 def _extract_path_tokens(rel_path: str) -> List[str]:
-    norm = rel_path.replace("\\", "/").lower()
+    norm = rel_path.split("::")[-1].replace("\\", "/").lower()
     segs = [s for s in norm.split("/") if s]
     tokens: List[str] = []
-    for seg in segs:
+    for idx, seg in enumerate(segs):
+        is_filename = idx == len(segs) - 1
         stem = seg.rsplit(".", 1)[0] if "." in seg else seg
-        if stem:
-            tokens.append(stem)
-        for part in re.split(r"[._]+", stem):
-            if part and part != stem:
-                tokens.append(part)
+        if not stem:
+            continue
+        tokens.append(stem)
+        m_bcp = BCP47_CULTURE_RE.match(stem)
+        if m_bcp:
+            tokens.append(m_bcp.group("lang"))
+        for part in re.split(r"[._-]+", stem):
+            if not part or part == stem:
+                continue
+            if is_filename and part in AMBIGUOUS_SHORT_WORDS:
+                continue
+            tokens.append(part)
     return tokens
 
 
@@ -180,6 +232,7 @@ def _score_unreal_candidate(
     translatable_entries: int,
     is_packed: bool = False,
     native_cultures: Optional[Set[str]] = None,
+    sibling_cultures: Optional[Set[str]] = None,
 ) -> Tuple[int, List[str]]:
     reasons: List[str] = []
     if translatable_entries <= 0:
@@ -203,7 +256,10 @@ def _score_unreal_candidate(
 
     tokens = _extract_path_tokens(rel_path)
     is_english = any(t in ENGLISH_TOKENS for t in tokens)
-    is_sibling = any(t in SIBLING_LANG_TOKENS for t in tokens)
+    is_sibling = any(
+        t in SIBLING_LANG_TOKENS or (sibling_cultures and t in sibling_cultures)
+        for t in tokens
+    )
     is_native_match = bool(native_cultures and any(t in native_cultures for t in tokens))
 
     if is_english:
@@ -216,12 +272,18 @@ def _score_unreal_candidate(
         score -= 55
         reasons.append("مسار/اسم الملف يشير إلى لغة ثانية غير الإنجليزية (تم خفض الأولوية)")
 
+    if _is_engine_internal_path(rel_path):
+        score -= 20
+        reasons.append("ملف داخلي لمحرك Unreal/إضافاته (أولوية أقل من نصوص اللعبة)")
+
     score = max(0, min(100, score))
     return score, reasons
 
 
 def _is_packed_text_candidate(internal_path: str) -> bool:
     low = internal_path.replace("\\", "/").lower()
+    if "engine/config/localization/" in low:
+        return False
     ext = os.path.splitext(low)[1]
     if ext not in TEXT_DATA_EXTS:
         return False
@@ -257,15 +319,38 @@ def _parse_packed_text_entries(ext: str, raw_bytes: bytes) -> Optional[Tuple[int
     return total, trans, has_arabic
 
 
+def _register_locmeta_cultures(
+    lm,
+    native_cultures: Set[str],
+    sibling_cultures: Set[str],
+) -> None:
+    """تسجيل الثقافة الأم والثقافات المترجمة الأخرى من ملف .locmeta."""
+    nat_low = (lm.native_culture or "").strip().lower()
+    if nat_low:
+        native_cultures.add(nat_low)
+    for c in lm.compiled_cultures or ():
+        clow = (c or "").strip().lower()
+        if not clow or clow == nat_low:
+            continue
+        if clow in ENGLISH_TOKENS or clow.startswith(("en-", "en_")):
+            continue
+        sibling_cultures.add(clow)
+
+
 class UnrealLanguageScanner:
     """يمسح ملفات .locres وملفات النصوص/البيانات الخارجية والمضمّنة داخل .pak لمحرك Unreal Engine."""
 
-    def scan(self, engine: EngineInfo) -> Tuple[List[CandidateFile], List[str]]:
+    def scan(
+        self,
+        engine: EngineInfo,
+        aes_key: Optional[bytes] = None,
+    ) -> Tuple[List[CandidateFile], List[str]]:
         abs_dir = os.path.abspath(engine.game_dir)
         layout = find_unreal_layout(abs_dir)
         candidates: List[CandidateFile] = []
         hints: List[str] = []
         native_cultures: Set[str] = set()
+        sibling_cultures: Set[str] = set()
 
         if layout.project_name:
             hints.append(f"Project: {layout.project_name} ({layout.ue_version_hint})")
@@ -316,8 +401,7 @@ class UnrealLanguageScanner:
             try:
                 with open(lm_path, "rb") as f:
                     lm = parse_locmeta_bytes(f.read())
-                if lm.native_culture:
-                    native_cultures.add(lm.native_culture.lower())
+                _register_locmeta_cultures(lm, native_cultures, sibling_cultures)
                 cultures_str = ", ".join(lm.compiled_cultures) if lm.compiled_cultures else lm.native_culture
                 hints.append(
                     f".locmeta ({os.path.basename(lm_path)}): Native={lm.native_culture} | Cultures=[{cultures_str}]"
@@ -340,7 +424,13 @@ class UnrealLanguageScanner:
 
             total, trans, has_arabic = _count_locres_entries(locres)
             score, reasons = _score_unreal_candidate(
-                rel_path, ".locres", total, trans, is_packed=False, native_cultures=native_cultures
+                rel_path,
+                ".locres",
+                total,
+                trans,
+                is_packed=False,
+                native_cultures=native_cultures,
+                sibling_cultures=sibling_cultures,
             )
             if has_arabic:
                 reasons.append("يحتوي على نصوص عربية مسبقاً")
@@ -388,7 +478,13 @@ class UnrealLanguageScanner:
                 has_arabic = False
 
             score, reasons = _score_unreal_candidate(
-                rel_path, ext, total, trans, is_packed=False, native_cultures=native_cultures
+                rel_path,
+                ext,
+                total,
+                trans,
+                is_packed=False,
+                native_cultures=native_cultures,
+                sibling_cultures=sibling_cultures,
             )
             if has_arabic:
                 reasons.append("يحتوي على نصوص عربية مسبقاً")
@@ -429,17 +525,29 @@ class UnrealLanguageScanner:
                 except OSError:
                     pass
 
-        for pak_path in layout.pak_files:
+        parsed_pak_infos: List[PakInfo] = []
+        sorted_pak_files = sorted(layout.pak_files, key=pak_patch_priority, reverse=True)
+        for pak_path in sorted_pak_files:
             pak_rel = os.path.relpath(pak_path, abs_dir).replace(os.sep, "/")
-            pak_info: Optional[PakInfo] = parse_pak_header_and_entries(pak_path)
+            pak_info: Optional[PakInfo] = parse_pak_header_and_entries(
+                pak_path,
+                aes_key=aes_key,
+                auto_resolve_key=True,
+                exe_path=engine.exe_path,
+            )
             if pak_info is None:
                 hints.append(f"تعذر قراءة ترويسة الحزمة: {pak_rel}")
                 continue
-            if pak_info.encrypted_index:
+            if pak_info.encrypted_index and not pak_info.index_decrypted:
                 hints.append(
-                    f"تحذير: فهرس الحزمة {pak_rel} مشفّر بـ AES (يتطلب مفتاح فك التشفير لاستخراج .locres)."
+                    f"تحذير: فهرس الحزمة {pak_rel} مشفّر بـ AES (تعذر استخراج المفتاح تلقائياً؛ يمكن تمرير --aes-key أو وضع aes_key.txt في مجلد اللعبة)."
                 )
                 continue
+            parsed_pak_infos.append(pak_info)
+            if pak_info.encrypted_index and pak_info.index_decrypted:
+                hints.append(
+                    f"تم فك تشفير فهرس الحزمة {pak_rel} تلقائياً (AES-256) وقراءة {len(pak_info.entries)} ملف."
+                )
             if not pak_info.has_full_dir_index and pak_info.raw_entry_count > 0:
                 hints.append(
                     f"تحذير: الحزمة {pak_rel} لا تحتوي FullDirectoryIndex ({pak_info.raw_entry_count} مدخل بأسماء مسارات محذوفة)."
@@ -447,108 +555,458 @@ class UnrealLanguageScanner:
 
             hints.append(f"PAK v{pak_info.version} ({pak_rel}): {len(pak_info.entries)} ملف")
             pak_entries_by_low = {e.path.replace("\\", "/").lower(): e for e in pak_info.entries}
-            uasset_inspected = 0
-            for entry in pak_info.entries:
-                low_entry = entry.path.replace("\\", "/").lower()
-                if low_entry.endswith((".ttf", ".otf")):
-                    discovered_fonts.append(entry.path)
-                if low_entry.endswith(".locmeta") and not entry.encrypted:
-                    lm_bytes = read_pak_entry_bytes(pak_info, entry)
+
+            try:
+                pak_fp_ctx = open(pak_path, "rb")
+            except OSError:
+                pak_fp_ctx = None
+
+            if pak_fp_ctx is None:
+                continue
+
+            with pak_fp_ctx as pak_fp:
+                # المرور الأول: قراءة جميع ملفات .locmeta لتحديد الثقافة الأم والثقافات الأخرى قبل تقييم .locres
+                for entry in pak_info.entries:
+                    low_entry = entry.path.replace("\\", "/").lower()
+                    if not low_entry.endswith(".locmeta"):
+                        continue
+                    if entry.encrypted and not pak_info.aes_key:
+                        continue
+                    lm_bytes = read_pak_entry_bytes(pak_info, entry, file_obj=pak_fp)
                     if lm_bytes:
                         try:
                             lm = parse_locmeta_bytes(lm_bytes)
-                            if lm.native_culture:
-                                native_cultures.add(lm.native_culture.lower())
+                            _register_locmeta_cultures(lm, native_cultures, sibling_cultures)
                             cultures_str = ", ".join(lm.compiled_cultures) if lm.compiled_cultures else lm.native_culture
                             hints.append(
                                 f"PAK .locmeta ({os.path.basename(entry.path)}): Native={lm.native_culture} | Cultures=[{cultures_str}]"
                             )
                         except Exception:
                             pass
-                    continue
 
-                if (
-                    not entry.encrypted
-                    and uasset_inspected < 60
-                    and _is_candidate_uasset_for_inspection(entry.path)
-                ):
-                    uasset_inspected += 1
-                    uasset_bytes = read_pak_entry_bytes(pak_info, entry)
-                    if uasset_bytes:
-                        uexp_entry = pak_entries_by_low.get(low_entry[:-7] + ".uexp")
-                        uexp_bytes = (
-                            read_pak_entry_bytes(pak_info, uexp_entry)
-                            if (uexp_entry is not None and not uexp_entry.encrypted)
-                            else None
-                        )
-                        insp = inspect_uasset_bytes(uasset_bytes, uexp_bytes)
-                        if insp.is_uasset:
-                            if insp.asset_kind == "StringTable":
-                                st_label = (
-                                    f"{os.path.basename(entry.path)} ({len(insp.string_table_entries)} نص)"
-                                    if insp.string_table_entries
-                                    else os.path.basename(entry.path)
-                                )
-                                cooked_string_tables.append(st_label)
-                            elif insp.asset_kind == "DataTable":
-                                cooked_data_tables.append(os.path.basename(entry.path))
-                            elif insp.asset_kind == "Font":
-                                discovered_fonts.extend(insp.font_references or [os.path.basename(entry.path)])
-                    continue
+                uasset_inspected = 0
+                engine_oodle_failures = 0
+                for entry in pak_info.entries:
+                    low_entry = entry.path.replace("\\", "/").lower()
+                    if low_entry.endswith(".locmeta"):
+                        continue
+                    if low_entry.endswith((".ttf", ".otf")):
+                        discovered_fonts.append(entry.path)
 
-                is_locres = low_entry.endswith(".locres")
-                is_packed_text = (not is_locres) and _is_packed_text_candidate(entry.path)
-                if not is_locres and not is_packed_text:
-                    continue
-                if entry.encrypted:
-                    hints.append(f"تحذير: الملف '{entry.path}' داخل {pak_rel} مشفّر بـ AES.")
-                    continue
-                if low_entry in external_rel_seen:
-                    continue
+                    can_read = (not entry.encrypted) or (pak_info.aes_key is not None)
+                    if (
+                        can_read
+                        and uasset_inspected < 60
+                        and _is_candidate_uasset_for_inspection(entry.path)
+                    ):
+                        uasset_inspected += 1
+                        uasset_bytes = read_pak_entry_bytes(pak_info, entry, file_obj=pak_fp)
+                        if uasset_bytes:
+                            uexp_entry = pak_entries_by_low.get(low_entry[:-7] + ".uexp")
+                            uexp_can_read = (
+                                uexp_entry is not None
+                                and ((not uexp_entry.encrypted) or (pak_info.aes_key is not None))
+                            )
+                            uexp_bytes = (
+                                read_pak_entry_bytes(pak_info, uexp_entry, file_obj=pak_fp)  # type: ignore[arg-type]
+                                if uexp_can_read
+                                else None
+                            )
+                            insp = inspect_uasset_bytes(uasset_bytes, uexp_bytes)
+                            if insp.is_uasset:
+                                if insp.asset_kind == "StringTable":
+                                    st_label = (
+                                        f"{os.path.basename(entry.path)} ({len(insp.string_table_entries)} نص)"
+                                        if insp.string_table_entries
+                                        else os.path.basename(entry.path)
+                                    )
+                                    cooked_string_tables.append(st_label)
+                                elif insp.asset_kind == "DataTable":
+                                    cooked_data_tables.append(os.path.basename(entry.path))
+                                elif insp.asset_kind == "Font":
+                                    discovered_fonts.extend(insp.font_references or [os.path.basename(entry.path)])
+                        continue
 
-                raw_bytes = read_pak_entry_bytes(pak_info, entry)
-                if raw_bytes is None:
-                    hints.append(
-                        f"تحذير: تعذر فك ضغط '{entry.path}' داخل {pak_rel} (طريقة الضغط: {entry.compression_method})."
+                    is_locres = low_entry.endswith(".locres")
+                    is_packed_text = (not is_locres) and _is_packed_text_candidate(entry.path)
+                    if not is_locres and not is_packed_text:
+                        continue
+                    if entry.encrypted and not pak_info.aes_key:
+                        hints.append(f"تحذير: الملف '{entry.path}' داخل {pak_rel} مشفّر بـ AES.")
+                        continue
+                    if low_entry in external_rel_seen:
+                        continue
+
+                    raw_bytes = read_pak_entry_bytes(pak_info, entry, file_obj=pak_fp)
+                    if raw_bytes is None:
+                        if (
+                            _is_engine_internal_path(entry.path)
+                            and (entry.compression_method or "").strip().lower() == "oodle"
+                        ):
+                            engine_oodle_failures += 1
+                        else:
+                            hints.append(
+                                f"تحذير: تعذر فك ضغط '{entry.path}' داخل {pak_rel} (طريقة الضغط: {entry.compression_method})."
+                            )
+                        continue
+
+                    if is_locres:
+                        try:
+                            locres = parse_locres_bytes(raw_bytes)
+                        except Exception as exc:
+                            hints.append(f"تعذر تحليل '{entry.path}' داخل {pak_rel}: {exc}")
+                            continue
+                        total, trans, has_arabic = _count_locres_entries(locres)
+                        ext = ".locres"
+                    else:
+                        ext = os.path.splitext(low_entry)[1]
+                        parsed_txt = _parse_packed_text_entries(ext, raw_bytes)
+                        if not parsed_txt:
+                            continue
+                        total, trans, has_arabic = parsed_txt
+                        if trans <= 0:
+                            continue
+
+                    packed_loc_found += 1
+                    score, reasons = _score_unreal_candidate(
+                        entry.path,
+                        ext,
+                        total,
+                        trans,
+                        is_packed=True,
+                        native_cultures=native_cultures,
+                        sibling_cultures=sibling_cultures,
                     )
+                    reasons.insert(0, f"مستخرج من حزمة Unreal ({pak_rel})")
+                    if has_arabic:
+                        reasons.append("يحتوي على نصوص عربية مسبقاً")
+
+                    candidates.append(
+                        CandidateFile(
+                            path=f"{pak_path}::{entry.path}",
+                            relative_path=f"{pak_rel}::{entry.path}",
+                            format_name="unreal_pak",
+                            score=score,
+                            reasons=reasons,
+                            dll_matched=("localization" in low_entry),
+                            contains_arabic=has_arabic,
+                            total_entries=total,
+                            translatable_entries=trans,
+                            skip_backup=True,
+                        )
+                    )
+
+                if engine_oodle_failures > 0:
+                    hints.append(
+                        f"ملاحظة Oodle: تعذر فك ضغط {engine_oodle_failures} ملفات داخلية لمحرك Unreal "
+                        f"داخل {pak_rel} لعدم توفر oo2core_*.dll (مدمج ساكناً في UE5 ولا يؤثر على نصوص اللعبة)."
+                    )
+
+        # 3b. مسح ملفات .locmeta و .locres والنصوص داخل حاويات IoStore (.utoc/.ucas)
+        effective_aes_key = aes_key or next(
+            (p.aes_key for p in parsed_pak_infos if p.aes_key),
+            None,
+        )
+        parsed_iostore_containers: List[IoStoreContainer] = []
+        iostore_unpacked_any = False
+        iostore_blocked = False
+        sorted_utoc_files = sorted(layout.utoc_files, key=pak_patch_priority, reverse=True)
+        for utoc_path in sorted_utoc_files:
+            utoc_rel = os.path.relpath(utoc_path, abs_dir).replace(os.sep, "/")
+            cont = parse_iostore_container(
+                utoc_path,
+                aes_key=effective_aes_key,
+                auto_resolve_key=True,
+                exe_path=engine.exe_path,
+            )
+            if cont is None:
+                continue
+            if cont.encrypted and not cont.index_decrypted:
+                hints.append(
+                    f"تحذير: فهرس حاوية IoStore {utoc_rel} مشفّر بـ AES "
+                    "(تعذر استخراج المفتاح تلقائياً؛ يمكن تمرير --aes-key أو وضع aes_key.txt في مجلد اللعبة)."
+                )
+                iostore_blocked = True
+                continue
+            if not cont.ucas_present:
+                iostore_blocked = True
+                continue
+
+            parsed_iostore_containers.append(cont)
+            if cont.entries:
+                iostore_unpacked_any = True
+            else:
+                continue
+
+            with ExitStack() as io_stack:
+                io_handles = _open_ucas_handles(cont, io_stack)
+                if not any(h is not None for h in io_handles):
+                    iostore_blocked = True
                     continue
 
-                if is_locres:
-                    try:
-                        locres = parse_locres_bytes(raw_bytes)
-                    except Exception as exc:
-                        hints.append(f"تعذر تحليل '{entry.path}' داخل {pak_rel}: {exc}")
+                for entry in cont.entries:
+                    low_entry = entry.path.replace("\\", "/").lower()
+                    if not low_entry.endswith(".locmeta"):
                         continue
-                    total, trans, has_arabic = _count_locres_entries(locres)
-                    ext = ".locres"
-                else:
-                    ext = os.path.splitext(low_entry)[1]
-                    parsed_txt = _parse_packed_text_entries(ext, raw_bytes)
-                    if not parsed_txt:
+                    lm_bytes = read_iostore_entry_bytes(cont, entry, partition_handles=io_handles)
+                    if lm_bytes:
+                        try:
+                            lm = parse_locmeta_bytes(lm_bytes)
+                            _register_locmeta_cultures(lm, native_cultures, sibling_cultures)
+                            cultures_str = (
+                                ", ".join(lm.compiled_cultures)
+                                if lm.compiled_cultures
+                                else lm.native_culture
+                            )
+                            hints.append(
+                                f"IoStore .locmeta ({os.path.basename(entry.path)}): Native={lm.native_culture} | Cultures=[{cultures_str}]"
+                            )
+                        except Exception:
+                            pass
+
+                for entry in cont.entries:
+                    low_entry = entry.path.replace("\\", "/").lower()
+                    if low_entry.endswith(".locmeta"):
                         continue
-                    total, trans, has_arabic = parsed_txt
-                    if trans <= 0:
+                    if low_entry.endswith((".ttf", ".otf")):
+                        discovered_fonts.append(entry.path)
+
+                    is_locres = low_entry.endswith(".locres")
+                    is_packed_text = (not is_locres) and _is_packed_text_candidate(entry.path)
+                    if not is_locres and not is_packed_text:
+                        continue
+                    if low_entry in external_rel_seen:
                         continue
 
-                packed_loc_found += 1
-                score, reasons = _score_unreal_candidate(
-                    entry.path, ext, total, trans, is_packed=True, native_cultures=native_cultures
+                    raw_bytes = read_iostore_entry_bytes(cont, entry, partition_handles=io_handles)
+                    if raw_bytes is None:
+                        if not _is_engine_internal_path(entry.path):
+                            iostore_blocked = True
+                        continue
+
+                    if is_locres:
+                        try:
+                            locres = parse_locres_bytes(raw_bytes)
+                        except Exception as exc:
+                            hints.append(f"تعذر تحليل '{entry.path}' داخل {utoc_rel}: {exc}")
+                            continue
+                        total, trans, has_arabic = _count_locres_entries(locres)
+                        ext = ".locres"
+                    else:
+                        ext = os.path.splitext(low_entry)[1]
+                        parsed_txt = _parse_packed_text_entries(ext, raw_bytes)
+                        if not parsed_txt:
+                            continue
+                        total, trans, has_arabic = parsed_txt
+                        if trans <= 0:
+                            continue
+
+                    packed_loc_found += 1
+                    score, reasons = _score_unreal_candidate(
+                        entry.path,
+                        ext,
+                        total,
+                        trans,
+                        is_packed=True,
+                        native_cultures=native_cultures,
+                        sibling_cultures=sibling_cultures,
+                    )
+                    reasons.insert(0, f"مستخرج من حاوية IoStore ({utoc_rel})")
+                    if has_arabic:
+                        reasons.append("يحتوي على نصوص عربية مسبقاً")
+
+                    candidates.append(
+                        CandidateFile(
+                            path=f"{utoc_path}::{entry.path}",
+                            relative_path=f"{utoc_rel}::{entry.path}",
+                            format_name="unreal_pak",
+                            score=score,
+                            reasons=reasons,
+                            dll_matched=("localization" in low_entry),
+                            contains_arabic=has_arabic,
+                            total_entries=total,
+                            translatable_entries=trans,
+                            skip_backup=True,
+                        )
+                    )
+
+        # 4. إذا لم يُعثر على .locres إنجليزي/رئيسي خاص باللعبة (بدرجة ثقة >= 45)، نستخرج نصوص FText وLOCTEXT
+        has_project_locres_cand = any(
+            (not _is_engine_internal_path(c.relative_path))
+            and ".locres" in c.relative_path.lower()
+            and c.translatable_entries > 0
+            and c.score >= 45
+            for c in candidates
+        )
+        ftext_scanned_assets = 0
+        ftext_had_warnings = False
+        if not has_project_locres_cand:
+            ftext_res = extract_unreal_uasset_ftexts(
+                abs_dir,
+                pak_files=layout.pak_files,
+                pak_infos=parsed_pak_infos if layout.pak_files else None,
+                aes_key=effective_aes_key,
+                exe_path=engine.exe_path,
+                utoc_files=layout.utoc_files,
+                iostore_containers=parsed_iostore_containers if layout.utoc_files else None,
+            )
+            ftext_scanned_assets = ftext_res.scanned_assets
+            if ftext_res.warnings:
+                ftext_had_warnings = True
+                hints.extend(ftext_res.warnings)
+            if ftext_res.entries:
+                total_ft = len(ftext_res.entries)
+                trans_ft = sum(
+                    1
+                    for e in ftext_res.entries
+                    if is_translatable_value(
+                        f"{e.namespace}.{e.key}" if e.namespace else e.key,
+                        e.source,
+                    )
                 )
-                reasons.insert(0, f"مستخرج من حزمة Unreal ({pak_rel})")
-                if has_arabic:
-                    reasons.append("يحتوي على نصوص عربية مسبقاً")
+                sample_ft = "\n".join(e.source for e in ftext_res.entries[:80] if e.source)
+                has_arabic_ft = calculate_arabic_ratio(sample_ft) > 0.05 if sample_ft else False
+                if trans_ft > 0:
+                    proj_label = layout.project_name or (
+                        os.path.splitext(os.path.basename(layout.exe_path))[0]
+                        if layout.exe_path
+                        else "Game"
+                    )
+                    anchor = (
+                        layout.pak_files[0]
+                        if layout.pak_files
+                        else (layout.utoc_files[0] if layout.utoc_files else abs_dir)
+                    )
+                    rel_anchor = (
+                        os.path.relpath(anchor, abs_dir).replace(os.sep, "/")
+                        if (layout.pak_files or layout.utoc_files)
+                        else "Content"
+                    )
+                    hints.append(
+                        f"تم استخراج {trans_ft}/{total_ft} نص FText من أصول اللعبة المطبوخة "
+                        f"({ftext_res.matched_assets} أصل، وتخطي {ftext_res.skipped_enums} Enum)."
+                    )
+                    candidates.append(
+                        CandidateFile(
+                            path=f"{anchor}::UASSET_FTEXT/{proj_label}",
+                            relative_path=f"{rel_anchor}::UASSET_FTEXT/{proj_label}",
+                            format_name="unreal_uasset_ftext",
+                            score=84,
+                            reasons=[
+                                f"استخراج مباشر لنصوص FText من أصول اللعبة المطبوخة ({trans_ft}/{total_ft} نص قابل للترجمة)",
+                                f"تم العثور عليها داخل {ftext_res.matched_assets} أصل (مع استبعاد {ftext_res.skipped_enums} Enum)",
+                                "تُبنى في Game.locres متوافق مع المحرك دون تعديل الأصول الأصلية",
+                            ],
+                            dll_matched=True,
+                            contains_arabic=has_arabic_ft,
+                            total_entries=total_ft,
+                            translatable_entries=trans_ft,
+                            skip_backup=True,
+                        )
+                    )
 
+        if not has_project_locres_cand and layout.exe_path and os.path.isfile(layout.exe_path):
+            exe_res = extract_unreal_exe_loctext(layout.exe_path, project_name=layout.project_name)
+            if exe_res.entries:
+                total = len(exe_res.entries)
+                trans = sum(
+                    1
+                    for e in exe_res.entries
+                    if is_translatable_value(f"{e.namespace}.{e.key}", e.source)
+                )
+                sample_txt = "\n".join(e.source for e in exe_res.entries[:80] if e.source)
+                has_arabic = calculate_arabic_ratio(sample_txt) > 0.05 if sample_txt else False
+                if trans > 0:
+                    proj_label = layout.project_name or os.path.splitext(os.path.basename(layout.exe_path))[0]
+                    exe_rel = os.path.relpath(layout.exe_path, abs_dir).replace(os.sep, "/")
+                    ns_desc = ", ".join(exe_res.selected_namespaces[:5])
+                    hints.append(
+                        f"تم استخراج {trans}/{total} نص LOCTEXT/NSLOCTEXT من الملف التنفيذي "
+                        f"({os.path.basename(layout.exe_path)}) — النطاقات: {ns_desc}."
+                    )
+                    candidates.append(
+                        CandidateFile(
+                            path=f"{layout.exe_path}::LOCTEXT/{proj_label}",
+                            relative_path=f"{exe_rel}::LOCTEXT/{proj_label}",
+                            format_name="unreal_exe_loctext",
+                            score=82,
+                            reasons=[
+                                f"استخراج مباشر لنصوص C++ LOCTEXT/NSLOCTEXT من الملف التنفيذي ({trans}/{total} نص قابل للترجمة)",
+                                f"النطاقات المكتشفة: {ns_desc}",
+                                "متوافق أصلياً مع .locres دون تعديل ملف التشغيل التنفيذي",
+                            ],
+                            dll_matched=True,
+                            contains_arabic=has_arabic,
+                            total_entries=total,
+                            translatable_entries=trans,
+                            skip_backup=True,
+                        )
+                    )
+
+        # 4b. استخراج نصوص StrProperty داخل جداول بيانات UDataTable (لا تمر عبر .locres)
+        dt_res = extract_unreal_datatable_strings(
+            abs_dir,
+            pak_files=layout.pak_files,
+            pak_infos=parsed_pak_infos if layout.pak_files else None,
+            aes_key=effective_aes_key,
+            exe_path=engine.exe_path,
+            utoc_files=layout.utoc_files,
+            iostore_containers=parsed_iostore_containers if layout.utoc_files else None,
+        )
+        if dt_res.warnings:
+            hints.extend(dt_res.warnings)
+        if dt_res.assets:
+            dt_fields = [fld for asset in dt_res.assets for fld in asset.fields]
+            total_dt = len(dt_fields)
+            trans_dt = sum(
+                1
+                for fld in dt_fields
+                if is_translatable_value(
+                    f"{fld.row_name}.{fld.clean_field_name}",
+                    fld.value,
+                )
+            )
+            sample_dt = "\n".join(fld.value for fld in dt_fields[:80] if fld.value)
+            has_arabic_dt = calculate_arabic_ratio(sample_dt) > 0.05 if sample_dt else False
+            if trans_dt > 0:
+                proj_label = layout.project_name or (
+                    os.path.splitext(os.path.basename(layout.exe_path))[0]
+                    if layout.exe_path
+                    else "Game"
+                )
+                anchor = (
+                    layout.pak_files[0]
+                    if layout.pak_files
+                    else (layout.utoc_files[0] if layout.utoc_files else abs_dir)
+                )
+                rel_anchor = (
+                    os.path.relpath(anchor, abs_dir).replace(os.sep, "/")
+                    if (layout.pak_files or layout.utoc_files)
+                    else "Content"
+                )
+                dt_names_desc = ", ".join(
+                    f"{os.path.basename(a.uasset_path)} ({sum(1 for f in a.fields if is_translatable_value(f'{f.row_name}.{f.clean_field_name}', f.value))})"
+                    for a in dt_res.assets[:5]
+                )
+                hints.append(
+                    f"تم استخراج {trans_dt}/{total_dt} نص StrProperty من جداول UDataTable "
+                    f"({len(dt_res.assets)} جدول: {dt_names_desc})."
+                )
                 candidates.append(
                     CandidateFile(
-                        path=f"{pak_path}::{entry.path}",
-                        relative_path=f"{pak_rel}::{entry.path}",
-                        format_name="unreal_pak",
-                        score=score,
-                        reasons=reasons,
-                        dll_matched=("localization" in low_entry),
-                        contains_arabic=has_arabic,
-                        total_entries=total,
-                        translatable_entries=trans,
+                        path=f"{anchor}::UASSET_DATATABLE/{proj_label}",
+                        relative_path=f"{rel_anchor}::UASSET_DATATABLE/{proj_label}",
+                        format_name="unreal_uasset_datatable",
+                        score=83,
+                        reasons=[
+                            f"استخراج مباشر لنصوص StrProperty من جداول UDataTable ({trans_dt}/{total_dt} نص قابل للترجمة)",
+                            f"الجداول المكتشفة: {dt_names_desc}",
+                            "تُعدّل في نسخة داخل ~mods/*.pak دون لمس ملفات اللعبة الأصلية",
+                        ],
+                        dll_matched=True,
+                        contains_arabic=has_arabic_dt,
+                        total_entries=total_dt,
+                        translatable_entries=trans_dt,
                         skip_backup=True,
                     )
                 )
@@ -580,10 +1038,41 @@ class UnrealLanguageScanner:
                 "تقرير الخط العربي (تحذير مربعات محتمل): لم يُرصد خط عربي احتياطي صريح في Slate/Fonts."
             )
 
-        if (layout.utoc_files or layout.ucas_files) and not layout.locres_files and packed_loc_found == 0:
-            hints.append(
-                "تنبيه IoStore: لم يُعثر على .locres داخل .pak؛ قد تكون ملفات اللغة مخزّنة داخل حاوية .utoc/.ucas وتتطلب استخراجها خارجياً."
-            )
+        has_exe_loctext = any(c.format_name == "unreal_exe_loctext" for c in candidates)
+        has_uasset_ftext = any(c.format_name == "unreal_uasset_ftext" for c in candidates)
+        has_uasset_datatable = any(c.format_name == "unreal_uasset_datatable" for c in candidates)
+        if (
+            (layout.utoc_files or layout.ucas_files)
+            and not layout.locres_files
+            and packed_loc_found == 0
+            and not has_exe_loctext
+            and not has_uasset_ftext
+            and not has_uasset_datatable
+        ):
+            if iostore_unpacked_any and ftext_scanned_assets > 0 and not iostore_blocked and not ftext_had_warnings:
+                hints.append(
+                    f"تم فك وفحص {ftext_scanned_assets} أصل داخل حاويات IoStore (.utoc/.ucas) "
+                    "دون العثور على نصوص FText قابلة للترجمة؛ قد تكون النصوص مدمجة كصور أو غير قابلة للتعريب."
+                )
+            elif iostore_unpacked_any and ftext_had_warnings:
+                hints.append(
+                    "تنبيه IoStore: تم فك فهرس حاوية .utoc/.ucas لكن تعذّر فك ضغط بعض أصولها "
+                    "(تحقق من توفر pyooz أو oo2core_*.dll لفك ضغط Oodle)."
+                )
+            else:
+                hints.append(
+                    "تنبيه IoStore: لم يُعثر على .locres داخل .pak؛ قد تكون ملفات اللغة مخزّنة داخل حاوية .utoc/.ucas وتتطلب استخراجها خارجياً."
+                )
 
-        candidates.sort(key=lambda c: (-c.score, -c.translatable_entries, c.relative_path))
+        def _candidate_sort_key(c: CandidateFile) -> Tuple[int, int, int, int, int, str]:
+            container_part = c.relative_path.split("::")[0] if "::" in c.relative_path else ""
+            if "::" not in c.relative_path:
+                is_loose = 1
+                pp = (0, 0, 0, "")
+            else:
+                is_loose = 0
+                pp = pak_patch_priority(container_part)
+            return (-c.score, -is_loose, -pp[0], -pp[1], -c.translatable_entries, c.relative_path)
+
+        candidates.sort(key=_candidate_sort_key)
         return candidates, hints

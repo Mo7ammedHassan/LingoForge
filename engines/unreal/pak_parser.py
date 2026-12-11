@@ -1,20 +1,33 @@
 # -*- coding: utf-8 -*-
 """محلل وباني حزم Unreal Engine (.pak) بلغة Python خالصة (v1–v11) بدون تعديل الأصل."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import gzip
 import hashlib
 import os
 import re
 import struct
-from typing import Dict, List, Optional, Tuple
+import tempfile
+import threading
+from typing import BinaryIO, Dict, Iterator, List, Optional, Tuple
 import zlib
 
+from engines.unreal.aes_finder import (
+    PAK_MAGIC,
+    PAK_MAGIC_BYTES,
+    _find_game_root_for_pak,
+    aes256_ecb_decrypt,
+    cache_pak_aes_key,
+    collect_user_key_file_candidates,
+    get_cached_container_aes_key,
+    get_registered_game_aes_key,
+    locate_pak_footer,
+    resolve_pak_aes_key,
+)
 from formats.locres_handler import read_fstring, write_fstring
 
 
-PAK_MAGIC = 0x5A6F12E1
-PAK_MAGIC_BYTES = struct.pack("<I", PAK_MAGIC)
 UTOC_MAGIC = b"-==--==--==--==-"
 UASSET_MAGIC = 0x9E2A83C1
 UASSET_MAGIC_BYTES = struct.pack("<I", UASSET_MAGIC)
@@ -48,6 +61,40 @@ class PakInfo:
     raw_entry_count: int = 0
     compression_methods: List[str] = field(default_factory=list)
     entries: List[PakEntry] = field(default_factory=list)
+    aes_key: Optional[bytes] = None
+    index_decrypted: bool = False
+
+
+_PATCH_PAK_SUFFIX_RE = re.compile(r"(?:_(\d+))?_p(\d*)$", re.IGNORECASE)
+_CHUNK_PAK_NUM_RE = re.compile(r"pakchunk(\d+)", re.IGNORECASE)
+
+
+def pak_patch_priority(container_path: str) -> Tuple[int, int, int, str]:
+    """حساب أولوية حزمة التعديل بحيث تتغلب حزم *_P.pak والتصحيحات الأعلى رقماً على الحزم الأساسية."""
+    stem = os.path.splitext(os.path.basename(container_path))[0].lower()
+    m = _PATCH_PAK_SUFFIX_RE.search(stem)
+    if m:
+        is_patch = 1
+        raw_num = m.group(2) or m.group(1)
+        patch_num = int(raw_num) if raw_num is not None else -1
+    else:
+        is_patch = 0
+        patch_num = -1
+    cm = _CHUNK_PAK_NUM_RE.search(stem)
+    chunk_num = int(cm.group(1)) if cm else 0
+    return (is_patch, patch_num, chunk_num, stem)
+
+
+def normalize_mod_pak_version(base_version: Optional[int]) -> int:
+    """الحفاظ على إصدار حزمة ~mods متوافقاً مع ألعاب UE4 القديمة (Pak v3) وUE4.16+ (v4) وUE4.21+ (v8)."""
+    if base_version is None:
+        return 8
+    ver = int(base_version)
+    if ver <= 3:
+        return 3
+    if ver < 8:
+        return 4
+    return 8
 
 
 def _normalize_internal_path(mount_point: str, dir_part: str, file_part: str = "") -> str:
@@ -137,40 +184,34 @@ def _read_unencoded_pak_entry(
 
 def _locate_pak_footer(file_size: int, tail: bytes) -> Optional[Tuple[int, int]]:
     """تحديد موقع Magic في ذيل ملف .pak وحساب الإزاحة داخل tail."""
-    candidate_offsets: List[int] = []
-    for footer_len in (204, 172, 44):
-        pos = len(tail) - footer_len
-        if 0 <= pos <= len(tail) - 44:
-            candidate_offsets.append(pos)
-
-    # بحث احتياطي في آخر 512 بايت
-    search_idx = len(tail) - 44
-    while search_idx >= 0:
-        found = tail.rfind(PAK_MAGIC_BYTES, 0, search_idx + 4)
-        if found == -1:
-            break
-        if found not in candidate_offsets:
-            candidate_offsets.append(found)
-        search_idx = found - 1
-
-    for pos in candidate_offsets:
-        if pos + 44 > len(tail):
-            continue
-        magic, version, index_offset, index_size = struct.unpack_from("<IIqq", tail, pos)
-        if magic != PAK_MAGIC:
-            continue
-        if not (1 <= version <= 15):
-            continue
-        if index_offset < 0 or index_size <= 0:
-            continue
-        if index_offset + index_size > file_size - 44:
-            continue
-        return pos, version
-    return None
+    return locate_pak_footer(file_size, tail)
 
 
-def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
-    """قراءة ترويسة وفهرس حزمة .pak (الإصدارات 1 إلى 11) بدون تعديل الملف."""
+def read_pak_footer_version(pak_path: str) -> Optional[int]:
+    """قراءة رقم إصدار حزمة .pak من الترويسة الخلفية فقط دون تحليل الفهرس."""
+    if not os.path.isfile(pak_path):
+        return None
+    try:
+        file_size = os.path.getsize(pak_path)
+        if file_size < 44:
+            return None
+        with open(pak_path, "rb") as f:
+            tail_len = min(512, file_size)
+            f.seek(file_size - tail_len)
+            tail = f.read(tail_len)
+        located = locate_pak_footer(file_size, tail)
+        return located[1] if located is not None else None
+    except OSError:
+        return None
+
+
+def parse_pak_header_and_entries(
+    pak_path: str,
+    aes_key: Optional[bytes] = None,
+    auto_resolve_key: bool = True,
+    exe_path: Optional[str] = None,
+) -> Optional[PakInfo]:
+    """قراءة ترويسة وفهرس حزمة .pak (الإصدارات 1 إلى 11) مع فك تشفير AES التلقائي عند الحاجة."""
     if not os.path.isfile(pak_path):
         return None
     try:
@@ -185,7 +226,7 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
             tail_len = min(512, file_size)
             f.seek(file_size - tail_len)
             tail = f.read(tail_len)
-            located = _locate_pak_footer(file_size, tail)
+            located = locate_pak_footer(file_size, tail)
             if located is None:
                 return None
             magic_pos, version = located
@@ -197,7 +238,7 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
 
             compression_methods: List[str] = []
             if version >= 8:
-                methods_start = magic_pos + 44
+                methods_start = magic_pos + (45 if version == 9 else 44)
                 slot_pos = methods_start
                 while slot_pos + 32 <= len(tail):
                     slot_raw = tail[slot_pos : slot_pos + 32]
@@ -205,7 +246,19 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
                     compression_methods.append(name)
                     slot_pos += 32
 
-            if encrypted_index:
+            resolved_key: Optional[bytes] = None
+            if aes_key is not None and len(aes_key) == 32:
+                resolved_key = bytes(aes_key)
+                cache_pak_aes_key(pak_path, resolved_key)
+            elif auto_resolve_key:
+                resolved_key = (
+                    get_cached_container_aes_key(pak_path)
+                    or get_registered_game_aes_key(_find_game_root_for_pak(pak_path))
+                )
+                if resolved_key is None and encrypted_index:
+                    resolved_key = resolve_pak_aes_key(pak_path, exe_path=exe_path)
+
+            if encrypted_index and resolved_key is None:
                 return PakInfo(
                     container_path=pak_path,
                     version=version,
@@ -215,6 +268,8 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
                     encrypted_index=True,
                     compression_methods=compression_methods,
                     entries=[],
+                    aes_key=None,
+                    index_decrypted=False,
                 )
 
             f.seek(index_offset)
@@ -222,9 +277,47 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
             if len(idx_bytes) < index_size:
                 return None
 
-            mount_point, pos = read_fstring(idx_bytes, 0)
-            entry_count = struct.unpack_from("<i", idx_bytes, pos)[0]
-            pos += 4
+            index_decrypted = False
+            if encrypted_index:
+                if resolved_key is None or len(idx_bytes) % 16 != 0:
+                    return PakInfo(
+                        container_path=pak_path,
+                        version=version,
+                        mount_point="",
+                        index_offset=index_offset,
+                        index_size=index_size,
+                        encrypted_index=True,
+                        compression_methods=compression_methods,
+                        entries=[],
+                        aes_key=None,
+                        index_decrypted=False,
+                    )
+                try:
+                    idx_bytes = aes256_ecb_decrypt(idx_bytes, resolved_key)
+                    mount_point, pos = read_fstring(idx_bytes, 0)
+                    entry_count = struct.unpack_from("<i", idx_bytes, pos)[0]
+                    pos += 4
+                    if not (0 <= entry_count <= 5_000_000):
+                        raise ValueError("Invalid decrypted entry count")
+                    index_decrypted = True
+                    cache_pak_aes_key(pak_path, resolved_key)
+                except Exception:
+                    return PakInfo(
+                        container_path=pak_path,
+                        version=version,
+                        mount_point="",
+                        index_offset=index_offset,
+                        index_size=index_size,
+                        encrypted_index=True,
+                        compression_methods=compression_methods,
+                        entries=[],
+                        aes_key=None,
+                        index_decrypted=False,
+                    )
+            else:
+                mount_point, pos = read_fstring(idx_bytes, 0)
+                entry_count = struct.unpack_from("<i", idx_bytes, pos)[0]
+                pos += 4
 
             has_full_dir_index_flag = True
             entries: List[PakEntry] = []
@@ -282,6 +375,21 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
                 if has_full_dir_index and full_dir_offset > 0 and full_dir_size > 0:
                     f.seek(full_dir_offset)
                     dir_bytes = f.read(full_dir_size)
+                    if encrypted_index:
+                        if resolved_key is None or len(dir_bytes) % 16 != 0:
+                            return PakInfo(
+                                container_path=pak_path,
+                                version=version,
+                                mount_point="",
+                                index_offset=index_offset,
+                                index_size=index_size,
+                                encrypted_index=True,
+                                compression_methods=compression_methods,
+                                entries=[],
+                                aes_key=None,
+                                index_decrypted=False,
+                            )
+                        dir_bytes = aes256_ecb_decrypt(dir_bytes, resolved_key)
                     dir_count = struct.unpack_from("<I", dir_bytes, 0)[0]
                     dpos = 4
                     for _ in range(dir_count):
@@ -321,17 +429,47 @@ def parse_pak_header_and_entries(pak_path: str) -> Optional[PakInfo]:
                                 )
                             )
 
+            if resolved_key is None and auto_resolve_key and any(e.encrypted for e in entries):
+                enc_samples = sorted(
+                    (e for e in entries if e.encrypted and e.uncompressed_size >= 0),
+                    key=lambda e: (1 if e.compression_method else 0, e.compressed_size),
+                )
+                probe_entry = enc_samples[0] if enc_samples else None
+                for cand_k in collect_user_key_file_candidates(pak_path):
+                    if probe_entry is not None:
+                        probe_pak = PakInfo(
+                            container_path=pak_path,
+                            version=version,
+                            mount_point=mount_point,
+                            index_offset=index_offset,
+                            index_size=index_size,
+                            encrypted_index=encrypted_index,
+                            has_full_dir_index=has_full_dir_index_flag,
+                            raw_entry_count=max(0, entry_count),
+                            compression_methods=compression_methods,
+                            entries=entries,
+                            aes_key=cand_k,
+                            index_decrypted=index_decrypted,
+                        )
+                        if read_pak_entry_bytes(probe_pak, probe_entry, file_obj=f) is None:
+                            continue
+                    resolved_key = cand_k
+                    cache_pak_aes_key(pak_path, resolved_key)
+                    break
+
             return PakInfo(
                 container_path=pak_path,
                 version=version,
                 mount_point=mount_point,
                 index_offset=index_offset,
                 index_size=index_size,
-                encrypted_index=False,
+                encrypted_index=encrypted_index,
                 has_full_dir_index=has_full_dir_index_flag,
                 raw_entry_count=max(0, entry_count),
                 compression_methods=compression_methods,
                 entries=entries,
+                aes_key=resolved_key,
+                index_decrypted=index_decrypted,
             )
     except Exception:
         return None
@@ -353,7 +491,12 @@ def _decode_pak_entry_location(
     comp_method_idx = (flags >> 23) & 0x3F
     encrypted = bool(flags & (1 << 22))
     block_count = (flags >> 6) & 0xFFFF
-    block_size = (flags & 0x3F) << 11
+    block_size_bits = flags & 0x3F
+    if block_size_bits == 0x3F:
+        block_size = struct.unpack_from("<I", encoded, epos)[0]
+        epos += 4
+    else:
+        block_size = block_size_bits << 11
 
     if is_offset_32:
         data_offset = struct.unpack_from("<I", encoded, epos)[0]
@@ -379,7 +522,7 @@ def _decode_pak_entry_location(
     else:
         comp_size = uncomp_size
 
-    if block_count == 1:
+    if block_count == 1 and block_size == 0:
         block_size = uncomp_size
 
     return {
@@ -395,15 +538,82 @@ def _decode_pak_entry_location(
     }
 
 
+_OODLE_DLL_CACHE_LOCK = threading.Lock()
 _OODLE_DLL_CACHE: Dict[str, Optional[object]] = {}
+_OODLE_PATH_CACHE_LOCK = threading.Lock()
+_OODLE_PATH_CACHE: "OrderedDict[Tuple[str, int], Optional[str]]" = OrderedDict()
+_OODLE_PATH_CACHE_MAX = 64
+_OOZ_MODULE_UNSET = object()
+_OOZ_MODULE: object = _OOZ_MODULE_UNSET
+_OODLE_VER_RE = re.compile(r"oo2core_(\d+)", re.IGNORECASE)
+_ZSTD_DLL_CACHE_LOCK = threading.Lock()
+_ZSTD_DLL_CACHE: Dict[str, Optional[object]] = {}
+_ZSTD_MODULE_UNSET = object()
+_ZSTD_MODULE: object = _ZSTD_MODULE_UNSET
+
+
+def _get_ooz_module():
+    """تحميل وحدة ooz (pyooz) بشكل كسول لفك ضغط Oodle دون الحاجة لـ oo2core_*.dll."""
+    global _OOZ_MODULE
+    if _OOZ_MODULE is _OOZ_MODULE_UNSET:
+        try:
+            import ooz  # type: ignore[import-not-found]
+
+            _OOZ_MODULE = ooz if hasattr(ooz, "decompress") else None
+        except Exception:
+            _OOZ_MODULE = None
+    return _OOZ_MODULE
+
+
+def _try_pyooz_decompress(chunk: bytes, expected_size: int) -> Optional[bytes]:
+    """فك ضغط كتلة Oodle عبر pyooz (Kraken / Mermaid / Selkie / Leviathan / Bitknit / LZNA)."""
+    if expected_size <= 0 or not chunk:
+        return None
+    ooz_mod = _get_ooz_module()
+    if ooz_mod is None:
+        return None
+    try:
+        res = ooz_mod.decompress(chunk, expected_size)
+        if isinstance(res, (bytes, bytearray)) and len(res) == expected_size:
+            return bytes(res)
+    except Exception:
+        return None
+    return None
+
+
+def is_oodle_available(container_path: str = "") -> bool:
+    """التحقق من توفر فك ضغط Oodle عبر oo2core_*.dll أو وحدة pyooz المدمجة."""
+    if container_path and _find_oodle_dll(container_path) is not None:
+        return True
+    return _get_ooz_module() is not None
 
 
 def _find_oodle_dll(pak_path: str) -> Optional[str]:
-    """البحث عن مكتبة oo2core_*_win64.dll أو win32.dll المرفقة في مجلد اللعبة لفك ضغط Oodle."""
+    """البحث عن مكتبة oo2core_*_win64.dll أو win32.dll في مجلد اللعبة أو مجلدات الأداة لفك ضغط Oodle."""
     if not pak_path:
         return None
+    pak_dir = os.path.normcase(os.path.dirname(os.path.abspath(pak_path)))
+    try:
+        dir_mtime_ns = os.stat(pak_dir).st_mtime_ns
+    except OSError:
+        dir_mtime_ns = 0
+    cache_key = (pak_dir, dir_mtime_ns)
+    with _OODLE_PATH_CACHE_LOCK:
+        if cache_key in _OODLE_PATH_CACHE:
+            _OODLE_PATH_CACHE.move_to_end(cache_key)
+            return _OODLE_PATH_CACHE[cache_key]
+
+    def _store_oodle_cache(res: Optional[str]) -> Optional[str]:
+        with _OODLE_PATH_CACHE_LOCK:
+            _OODLE_PATH_CACHE[cache_key] = res
+            _OODLE_PATH_CACHE.move_to_end(cache_key)
+            while len(_OODLE_PATH_CACHE) > _OODLE_PATH_CACHE_MAX:
+                _OODLE_PATH_CACHE.popitem(last=False)
+        return res
+
     is_64 = struct.calcsize("P") == 8
     arch_tok = "win64" if is_64 else "win32"
+    arch_dir = "Win64" if is_64 else "Win32"
 
     cur = os.path.dirname(os.path.abspath(pak_path))
     roots: List[str] = []
@@ -414,68 +624,192 @@ def _find_oodle_dll(pak_path: str) -> Optional[str]:
             break
         cur = parent
 
-    for root in reversed(roots):
+    probe_dirs: List[str] = []
+    seen_dirs: set = set()
+
+    def _add_probe(p: str) -> None:
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen_dirs and os.path.isdir(p):
+            seen_dirs.add(norm)
+            probe_dirs.append(p)
+
+    temp_norm = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+    for idx, root in reversed(list(enumerate(roots))):
         for rel_dir in (
             "",
-            os.path.join("Engine", "Binaries", "ThirdParty", "Oodle", "Win64" if is_64 else "Win32"),
-            os.path.join("Engine", "Binaries", "Win64" if is_64 else "Win32"),
+            os.path.join("Engine", "Binaries", "ThirdParty", "Oodle", arch_dir),
+            os.path.join("Engine", "Binaries", arch_dir),
         ):
-            probe = os.path.join(root, rel_dir) if rel_dir else root
-            if not os.path.isdir(probe):
+            _add_probe(os.path.join(root, rel_dir) if rel_dir else root)
+        norm_root = os.path.normcase(os.path.abspath(root))
+        is_drive_root = os.path.dirname(norm_root) == norm_root
+        looks_like_game_root = os.path.isdir(os.path.join(root, "Engine")) or idx <= 3
+        if looks_like_game_root and not is_drive_root and norm_root != temp_norm:
+            try:
+                for sub in sorted(os.listdir(root)):
+                    if sub.lower() in (".arabic_translator", ".git", "__pycache__", "saved", "intermediate"):
+                        continue
+                    sub_path = os.path.join(root, sub)
+                    if os.path.isdir(sub_path):
+                        _add_probe(os.path.join(sub_path, "Binaries", arch_dir))
+            except OSError:
+                pass
+
+    translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    _add_probe(os.path.join(translator_root, "assets", "oodle"))
+    _add_probe(os.path.join(translator_root, "tools"))
+
+    def _oodle_ver_key(fname: str) -> Tuple[int, str]:
+        m = _OODLE_VER_RE.search(fname)
+        return (int(m.group(1)) if m else 0, fname.lower())
+
+    for probe in probe_dirs:
+        try:
+            matches = [
+                fname
+                for fname in os.listdir(probe)
+                if fname.lower().startswith("oo2core_")
+                and fname.lower().endswith(".dll")
+                and arch_tok in fname.lower()
+            ]
+            if matches:
+                matches.sort(key=_oodle_ver_key, reverse=True)
+                return _store_oodle_cache(os.path.join(probe, matches[0]))
+        except OSError:
+            continue
+    return _store_oodle_cache(None)
+
+
+def _try_oodle_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -> Optional[bytes]:
+    """فك ضغط كتلة Oodle عبر oo2core_*.dll أولاً ثم التراجع إلى pyooz (ooz)."""
+    if expected_size <= 0 or not chunk:
+        return None
+    dll_path = _find_oodle_dll(pak_path) if pak_path else None
+    if dll_path:
+        try:
+            import ctypes
+
+            with _OODLE_DLL_CACHE_LOCK:
+                fn = _OODLE_DLL_CACHE.get(dll_path)
+                if dll_path not in _OODLE_DLL_CACHE:
+                    lib = ctypes.WinDLL(dll_path)
+                    fn = lib.OodleLZ_Decompress
+                    fn.argtypes = [
+                        ctypes.c_void_p, ctypes.c_ssize_t,
+                        ctypes.c_void_p, ctypes.c_ssize_t,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_void_p, ctypes.c_ssize_t,
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_void_p, ctypes.c_ssize_t,
+                        ctypes.c_int,
+                    ]
+                    fn.restype = ctypes.c_ssize_t
+                    _OODLE_DLL_CACHE[dll_path] = fn
+            if fn is not None:
+                src_buf = ctypes.create_string_buffer(chunk)
+                dst_buf = ctypes.create_string_buffer(expected_size)
+                decoded_len = fn(
+                    src_buf, len(chunk),
+                    dst_buf, expected_size,
+                    1, 0, 0,
+                    None, 0,
+                    None, None,
+                    None, 0,
+                    0,
+                )
+                if decoded_len == expected_size:
+                    return dst_buf.raw
+        except Exception:
+            pass
+    return _try_pyooz_decompress(chunk, expected_size)
+
+
+def _get_zstd_module():
+    """اكتشاف وحدة Zstandard المتوفرة إن وُجدت (Python 3.14 compression.zstd أو zstandard أو pyzstd)."""
+    global _ZSTD_MODULE
+    if _ZSTD_MODULE is _ZSTD_MODULE_UNSET:
+        mod = None
+        for mod_name in ("compression.zstd", "zstandard", "pyzstd"):
+            try:
+                mod = __import__(mod_name, fromlist=["decompress"])
+                break
+            except Exception:
+                mod = None
+        _ZSTD_MODULE = mod
+    return _ZSTD_MODULE
+
+
+def _try_zstd_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -> Optional[bytes]:
+    """فك ضغط كتلة Zstd عبر وحدة Python المتوفرة أو مكتبة libzstd.dll/zstd.dll إن وُجدت."""
+    if expected_size <= 0 or not chunk:
+        return None
+    zmod = _get_zstd_module()
+    if zmod is not None:
+        try:
+            if hasattr(zmod, "ZstdDecompressor"):
+                dec = zmod.ZstdDecompressor()
+                try:
+                    out = dec.decompress(chunk, max_output_size=expected_size)
+                except TypeError:
+                    try:
+                        out = dec.decompress(chunk, max_length=expected_size)
+                    except TypeError:
+                        out = dec.decompress(chunk)
+                return bytes(out)
+            if hasattr(zmod, "decompress"):
+                out = zmod.decompress(chunk)
+                return bytes(out)
+        except Exception:
+            pass
+
+    # البحث عن zstd.dll / libzstd.dll في مجلدات اللعبة والأداة
+    probe_dirs: List[str] = []
+    if pak_path:
+        cur = os.path.dirname(os.path.abspath(pak_path))
+        for _ in range(4):
+            probe_dirs.append(cur)
+            probe_dirs.append(os.path.join(cur, "Engine", "Binaries", "ThirdParty", "zstd", "Win64"))
+            probe_dirs.append(os.path.join(cur, "Engine", "Binaries", "Win64"))
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                break
+            cur = parent
+    translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    probe_dirs.extend([
+        os.path.join(translator_root, "assets", "zstd"),
+        os.path.join(translator_root, "tools"),
+    ])
+    for pd in probe_dirs:
+        if not os.path.isdir(pd):
+            continue
+        for dll_name in ("libzstd.dll", "zstd.dll"):
+            dll_path = os.path.join(pd, dll_name)
+            if not os.path.isfile(dll_path):
                 continue
             try:
-                for fname in sorted(os.listdir(probe)):
-                    low = fname.lower()
-                    if low.startswith("oo2core_") and low.endswith(".dll") and arch_tok in low:
-                        return os.path.join(probe, fname)
-            except OSError:
+                import ctypes
+
+                with _ZSTD_DLL_CACHE_LOCK:
+                    pair = _ZSTD_DLL_CACHE.get(dll_path)
+                    if dll_path not in _ZSTD_DLL_CACHE:
+                        lib = ctypes.CDLL(dll_path)
+                        d_fn = lib.ZSTD_decompress
+                        d_fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+                        d_fn.restype = ctypes.c_size_t
+                        err_fn = lib.ZSTD_isError
+                        err_fn.argtypes = [ctypes.c_size_t]
+                        err_fn.restype = ctypes.c_uint
+                        pair = (d_fn, err_fn)
+                        _ZSTD_DLL_CACHE[dll_path] = pair
+                if pair is not None:
+                    d_fn, err_fn = pair  # type: ignore[misc]
+                    src_buf = ctypes.create_string_buffer(chunk)
+                    dst_buf = ctypes.create_string_buffer(expected_size)
+                    res_sz = d_fn(dst_buf, expected_size, src_buf, len(chunk))
+                    if not err_fn(res_sz):
+                        return dst_buf.raw[:res_sz]
+            except Exception:
                 continue
-    return None
-
-
-def _try_oodle_decompress(chunk: bytes, expected_size: int, pak_path: str) -> Optional[bytes]:
-    """فك ضغط كتلة Oodle عبر oo2core_*.dll إن كانت مرفقة مع اللعبة."""
-    if expected_size <= 0 or not pak_path:
-        return None
-    dll_path = _find_oodle_dll(pak_path)
-    if not dll_path:
-        return None
-    try:
-        import ctypes
-
-        if dll_path not in _OODLE_DLL_CACHE:
-            lib = ctypes.WinDLL(dll_path)
-            fn = lib.OodleLZ_Decompress
-            fn.argtypes = [
-                ctypes.c_void_p, ctypes.c_longlong,
-                ctypes.c_void_p, ctypes.c_longlong,
-                ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                ctypes.c_void_p, ctypes.c_longlong,
-                ctypes.c_void_p, ctypes.c_void_p,
-                ctypes.c_void_p, ctypes.c_longlong,
-                ctypes.c_int,
-            ]
-            fn.restype = ctypes.c_longlong
-            _OODLE_DLL_CACHE[dll_path] = fn
-        fn = _OODLE_DLL_CACHE[dll_path]
-        if fn is None:
-            return None
-
-        src_buf = ctypes.create_string_buffer(chunk)
-        dst_buf = ctypes.create_string_buffer(expected_size)
-        decoded_len = fn(
-            src_buf, len(chunk),
-            dst_buf, expected_size,
-            1, 0, 0,
-            None, 0,
-            None, None,
-            None, 0,
-            0,
-        )
-        if decoded_len == expected_size:
-            return dst_buf.raw
-    except Exception:
-        return None
     return None
 
 
@@ -511,55 +845,239 @@ def _decompress_chunk(
             return None
     if low == "oodle":
         return _try_oodle_decompress(chunk, expected_size, pak_path)
+    if low == "zstd":
+        return _try_zstd_decompress(chunk, expected_size, pak_path)
     return None
 
 
-def read_pak_entry_bytes(pak: PakInfo, entry: PakEntry) -> Optional[bytes]:
-    """استخراج بايتات ملف واحد من داخل حزمة .pak دون تعديل الحزمة."""
-    if entry.encrypted or pak.encrypted_index:
+def _align16(n: int) -> int:
+    return ((n + 15) // 16) * 16
+
+
+def _parse_local_pak_entry_header(
+    pak: PakInfo, entry: PakEntry, f: BinaryIO
+) -> Optional[Tuple[dict, int, str, bool]]:
+    """قراءة الترويسة المحلية لمدخل داخل ملف .pak مفتوح."""
+    f.seek(entry.offset)
+    header_buf = f.read(128)
+    fixed_len = 28 + (8 if pak.version <= 1 else 0) + 20
+    if len(header_buf) < fixed_len + 5:
+        return None
+    method_idx = struct.unpack_from("<I", header_buf, 24)[0]
+    if pak.version >= 3 and method_idx != 0:
+        block_count = struct.unpack_from("<I", header_buf, fixed_len)[0]
+        if block_count > 1_000_000:
+            return None
+        needed = fixed_len + 4 + block_count * 16 + 5
+        if needed > len(header_buf):
+            header_buf += f.read(needed - len(header_buf))
+        if len(header_buf) < needed:
+            return None
+
+    local_meta, local_header_len = _read_unencoded_pak_entry(
+        header_buf, 0, pak.version, pak.compression_methods
+    )
+    method = local_meta["compression_method"] or entry.compression_method
+    is_encrypted = bool(local_meta["encrypted"] or entry.encrypted)
+    if is_encrypted and not pak.aes_key:
+        return None
+    return local_meta, local_header_len, method, is_encrypted
+
+
+def _read_pak_entry_from_handle(
+    pak: PakInfo, entry: PakEntry, f: BinaryIO
+) -> Optional[bytes]:
+    parsed_hdr = _parse_local_pak_entry_header(pak, entry, f)
+    if parsed_hdr is None:
+        return None
+    local_meta, local_header_len, method, is_encrypted = parsed_hdr
+
+    low_method = method.strip().lower()
+    if low_method in ("", "none"):
+        f.seek(entry.offset + local_header_len)
+        read_len = _align16(entry.uncompressed_size) if is_encrypted else entry.uncompressed_size
+        raw = f.read(read_len)
+        if is_encrypted:
+            if len(raw) < read_len:
+                return None
+            raw = aes256_ecb_decrypt(raw, pak.aes_key)  # type: ignore[arg-type]
+        return raw[: entry.uncompressed_size]
+
+    blocks = local_meta["compression_blocks"] or entry.compression_blocks
+    if not blocks:
+        f.seek(entry.offset + local_header_len)
+        raw_len = entry.compressed_size
+        read_len = _align16(raw_len) if is_encrypted else raw_len
+        compressed_blob = f.read(read_len)
+        if is_encrypted:
+            if len(compressed_blob) < read_len:
+                return None
+            compressed_blob = aes256_ecb_decrypt(compressed_blob, pak.aes_key)[:raw_len]  # type: ignore[arg-type]
+        return _decompress_chunk(
+            compressed_blob, method, entry.uncompressed_size, pak.container_path
+        )
+
+    out_chunks: List[bytes] = []
+    remaining = entry.uncompressed_size
+    block_cap = local_meta["compression_block_size"] or entry.compression_block_size or remaining
+    for b_start, b_end in blocks:
+        abs_start = (entry.offset + b_start) if pak.version >= 5 else b_start
+        abs_end = (entry.offset + b_end) if pak.version >= 5 else b_end
+        raw_len = max(0, abs_end - abs_start)
+        read_len = _align16(raw_len) if is_encrypted else raw_len
+        f.seek(abs_start)
+        raw_block = f.read(read_len)
+        if is_encrypted:
+            if len(raw_block) < read_len:
+                return None
+            raw_block = aes256_ecb_decrypt(raw_block, pak.aes_key)[:raw_len]  # type: ignore[arg-type]
+        expected = min(block_cap, remaining) if block_cap > 0 else remaining
+        dec = _decompress_chunk(raw_block, method, expected, pak.container_path)
+        if dec is None:
+            return None
+        out_chunks.append(dec)
+        remaining = max(0, remaining - len(dec))
+    return b"".join(out_chunks)[: entry.uncompressed_size]
+
+
+def _iter_pak_entry_chunks_from_handle(
+    pak: PakInfo,
+    entry: PakEntry,
+    f: BinaryIO,
+    chunk_bytes: int,
+    overlap_bytes: int,
+) -> Iterator[bytes]:
+    parsed_hdr = _parse_local_pak_entry_header(pak, entry, f)
+    if parsed_hdr is None:
+        return
+    local_meta, local_header_len, method, is_encrypted = parsed_hdr
+
+    chunk_sz = max(64, int(chunk_bytes))
+    ov_sz = max(0, min(int(overlap_bytes), chunk_sz // 2))
+    low_method = method.strip().lower()
+
+    if low_method in ("", "none"):
+        f.seek(entry.offset + local_header_len)
+        remaining = max(0, int(entry.uncompressed_size))
+        step = _align16(chunk_sz) if is_encrypted else chunk_sz
+        tail = b""
+        while remaining > 0:
+            want_plain = min(step, remaining)
+            read_len = _align16(want_plain) if is_encrypted else want_plain
+            raw = f.read(read_len)
+            if not raw or len(raw) < want_plain:
+                return
+            if is_encrypted:
+                if len(raw) < read_len:
+                    return
+                raw = aes256_ecb_decrypt(raw, pak.aes_key)  # type: ignore[arg-type]
+            plain = raw[:want_plain]
+            remaining -= len(plain)
+            window = (tail + plain) if tail else plain
+            yield window
+            if ov_sz > 0 and remaining > 0:
+                tail = window[-ov_sz:]
+        return
+
+    blocks = local_meta["compression_blocks"] or entry.compression_blocks
+    if not blocks:
+        if entry.uncompressed_size > 256 * 1024 * 1024:
+            return
+        f.seek(entry.offset + local_header_len)
+        raw_len = entry.compressed_size
+        read_len = _align16(raw_len) if is_encrypted else raw_len
+        compressed_blob = f.read(read_len)
+        if is_encrypted:
+            if len(compressed_blob) < read_len:
+                return
+            compressed_blob = aes256_ecb_decrypt(compressed_blob, pak.aes_key)[:raw_len]  # type: ignore[arg-type]
+        dec = _decompress_chunk(
+            compressed_blob, method, entry.uncompressed_size, pak.container_path
+        )
+        if dec is None:
+            return
+        if len(dec) <= chunk_sz:
+            yield dec
+            return
+        stride = max(1, chunk_sz - ov_sz)
+        pos = 0
+        while pos < len(dec):
+            end = min(len(dec), pos + chunk_sz)
+            yield dec[pos:end]
+            if end >= len(dec):
+                break
+            pos += stride
+        return
+
+    buf = bytearray()
+    remaining = entry.uncompressed_size
+    block_cap = local_meta["compression_block_size"] or entry.compression_block_size or remaining
+    for b_start, b_end in blocks:
+        abs_start = (entry.offset + b_start) if pak.version >= 5 else b_start
+        abs_end = (entry.offset + b_end) if pak.version >= 5 else b_end
+        raw_len = max(0, abs_end - abs_start)
+        read_len = _align16(raw_len) if is_encrypted else raw_len
+        f.seek(abs_start)
+        raw_block = f.read(read_len)
+        if is_encrypted:
+            if len(raw_block) < read_len:
+                return
+            raw_block = aes256_ecb_decrypt(raw_block, pak.aes_key)[:raw_len]  # type: ignore[arg-type]
+        expected = min(block_cap, remaining) if block_cap > 0 else remaining
+        dec = _decompress_chunk(raw_block, method, expected, pak.container_path)
+        if dec is None:
+            return
+        take = min(len(dec), remaining) if remaining >= 0 else len(dec)
+        buf.extend(dec[:take])
+        remaining = max(0, remaining - take)
+        if len(buf) >= chunk_sz:
+            yield bytes(buf)
+            buf = bytearray(buf[-ov_sz:]) if (ov_sz > 0 and remaining > 0) else bytearray()
+        if remaining <= 0:
+            break
+    if buf:
+        yield bytes(buf)
+
+
+def iter_pak_entry_chunks(
+    pak: PakInfo,
+    entry: PakEntry,
+    file_obj: Optional[BinaryIO] = None,
+    chunk_bytes: int = 16 * 1024 * 1024,
+    overlap_bytes: int = 64 * 1024,
+) -> Iterator[bytes]:
+    """بث محتوى ملف ضخم داخل .pak على شرائح متداخلة لتفادي استهلاك الذاكرة."""
+    if pak.encrypted_index and not pak.index_decrypted:
+        return
+    if entry.encrypted and not pak.aes_key:
+        return
+    try:
+        if file_obj is not None:
+            yield from _iter_pak_entry_chunks_from_handle(
+                pak, entry, file_obj, chunk_bytes, overlap_bytes
+            )
+            return
+        with open(pak.container_path, "rb") as f:
+            yield from _iter_pak_entry_chunks_from_handle(
+                pak, entry, f, chunk_bytes, overlap_bytes
+            )
+    except OSError:
+        return
+
+
+def read_pak_entry_bytes(
+    pak: PakInfo, entry: PakEntry, file_obj: Optional[BinaryIO] = None
+) -> Optional[bytes]:
+    """استخراج بايتات ملف واحد من داخل حزمة .pak مع دعم فك التشفير الديناميكي."""
+    if pak.encrypted_index and not pak.index_decrypted:
+        return None
+    if entry.encrypted and not pak.aes_key:
         return None
     try:
+        if file_obj is not None:
+            return _read_pak_entry_from_handle(pak, entry, file_obj)
         with open(pak.container_path, "rb") as f:
-            f.seek(entry.offset)
-            # قراءة الترويسة المحلية قبل البيانات مباشرة
-            header_buf = f.read(4096)
-            if len(header_buf) < 53:
-                return None
-            local_meta, local_header_len = _read_unencoded_pak_entry(
-                header_buf, 0, pak.version, pak.compression_methods
-            )
-            method = local_meta["compression_method"] or entry.compression_method
-            if local_meta["encrypted"]:
-                return None
-
-            low_method = method.strip().lower()
-            if low_method in ("", "none"):
-                f.seek(entry.offset + local_header_len)
-                return f.read(entry.uncompressed_size)
-
-            blocks = local_meta["compression_blocks"] or entry.compression_blocks
-            if not blocks:
-                f.seek(entry.offset + local_header_len)
-                compressed_blob = f.read(entry.compressed_size)
-                return _decompress_chunk(
-                    compressed_blob, method, entry.uncompressed_size, pak.container_path
-                )
-
-            out_chunks: List[bytes] = []
-            remaining = entry.uncompressed_size
-            block_cap = local_meta["compression_block_size"] or entry.compression_block_size or remaining
-            for b_start, b_end in blocks:
-                abs_start = (entry.offset + b_start) if pak.version >= 5 else b_start
-                abs_end = (entry.offset + b_end) if pak.version >= 5 else b_end
-                f.seek(abs_start)
-                raw_block = f.read(max(0, abs_end - abs_start))
-                expected = min(block_cap, remaining) if block_cap > 0 else remaining
-                dec = _decompress_chunk(raw_block, method, expected, pak.container_path)
-                if dec is None:
-                    return None
-                out_chunks.append(dec)
-                remaining = max(0, remaining - len(dec))
-            return b"".join(out_chunks)[: entry.uncompressed_size]
+            return _read_pak_entry_from_handle(pak, entry, f)
     except OSError:
         return None
 
@@ -567,10 +1085,11 @@ def read_pak_entry_bytes(pak: PakInfo, entry: PakEntry) -> Optional[bytes]:
 def extract_pak_entry_by_path(
     pak_path: str,
     internal_path: str,
+    aes_key: Optional[bytes] = None,
 ) -> Optional[Tuple[PakInfo, PakEntry, bytes]]:
     """قراءة واستخراج مدخل محدد بالاسم من حزمة .pak."""
-    pak = parse_pak_header_and_entries(pak_path)
-    if pak is None or pak.encrypted_index:
+    pak = parse_pak_header_and_entries(pak_path, aes_key=aes_key, auto_resolve_key=True)
+    if pak is None or (pak.encrypted_index and not pak.index_decrypted):
         return None
     target_norm = internal_path.replace("\\", "/").lstrip("/").lower()
     for entry in pak.entries:
@@ -645,6 +1164,8 @@ def build_unreal_pak_blob(
         struct.pack("<IIqq", PAK_MAGIC, pak_ver, index_offset, len(index_bytes))
     )
     footer_chunks.append(index_hash)
+    if pak_ver == 9:
+        footer_chunks.append(b"\x00")  # bFrozenIndex = 0 (UE 4.25 Pak v9)
     if pak_ver >= 8:
         footer_chunks.append(b"\x00" * (5 * 32))  # 5 compression method slots
 
@@ -707,7 +1228,7 @@ def _scan_utoc_plaintext_hints(blob: bytes, info: UtocInfo) -> None:
 
 
 def parse_utoc_header(utoc_path: str) -> Optional[UtocInfo]:
-    """تحليل ترويسة FIoStoreTocHeader لحاوية .utoc دون الحاجة لفك تشفير الحزم."""
+    """تحليل ترويسة FIoStoreTocHeader لحاوية .utoc دون الحاجة لفك تشفير الحزم أو حد 4MB."""
     if not os.path.isfile(utoc_path):
         return None
     try:
@@ -715,77 +1236,104 @@ def parse_utoc_header(utoc_path: str) -> Optional[UtocInfo]:
         if file_size < 16:
             return None
         with open(utoc_path, "rb") as f:
-            head = f.read(min(file_size, 4 * 1024 * 1024))
+            head = f.read(min(file_size, 256))
+            if head[:16] != UTOC_MAGIC:
+                return None
+
+            if len(head) < 144:
+                return UtocInfo(
+                    container_path=utoc_path,
+                    valid_magic=True,
+                    header_complete=False,
+                )
+
+            version = head[16]
+            (
+                toc_header_size,
+                toc_entry_count,
+                compressed_block_count,
+                compressed_block_entry_size,
+                comp_name_count,
+                comp_name_len,
+                _comp_block_size,
+                dir_index_size,
+                _partition_count,
+            ) = struct.unpack_from("<9I", head, 20)
+            container_flags = head[80]
+            compressed = bool(container_flags & 0x01)
+            encrypted = bool(container_flags & 0x02)
+            signed = bool(container_flags & 0x04)
+            indexed = bool(container_flags & 0x08)
+
+            perfect_hash_seeds_count = struct.unpack_from("<I", head, 84)[0]
+            chunks_without_hash_count = struct.unpack_from("<I", head, 96)[0]
+
+            info = UtocInfo(
+                container_path=utoc_path,
+                valid_magic=True,
+                header_complete=True,
+                version=version,
+                toc_entry_count=toc_entry_count,
+                compressed_block_count=compressed_block_count,
+                directory_index_size=dir_index_size,
+                container_flags=container_flags,
+                encrypted=encrypted,
+                compressed=compressed,
+                signed=signed,
+                indexed=indexed,
+            )
+
+            hdr_size = toc_header_size if 96 <= toc_header_size <= 256 else 144
+            block_entry_sz = compressed_block_entry_size if 8 <= compressed_block_entry_size <= 32 else 12
+            comp_offset = hdr_size + (toc_entry_count * 12) + (toc_entry_count * 10)
+            if version >= 5:
+                comp_offset += (perfect_hash_seeds_count + chunks_without_hash_count) * 4
+            elif version == 4:
+                comp_offset += perfect_hash_seeds_count * 4
+            comp_offset += compressed_block_count * block_entry_sz
+
+            comp_table_bytes = 0
+            if 0 < comp_name_count <= 32 and 8 <= comp_name_len <= 64:
+                comp_table_bytes = comp_name_count * comp_name_len
+                if comp_offset + comp_table_bytes <= file_size:
+                    f.seek(comp_offset)
+                    comp_blob = f.read(comp_table_bytes)
+                    if len(comp_blob) == comp_table_bytes:
+                        for idx in range(comp_name_count):
+                            raw_name = comp_blob[idx * comp_name_len : (idx + 1) * comp_name_len]
+                            cname = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+                            if cname and cname.isprintable():
+                                info.compression_methods.append(cname)
+
+            if not encrypted:
+                dir_scan_off = comp_offset + comp_table_bytes
+                if signed and dir_scan_off + 4 <= file_size:
+                    f.seek(dir_scan_off)
+                    sig_raw = f.read(4)
+                    if len(sig_raw) == 4:
+                        sig_sz = struct.unpack_from("<i", sig_raw, 0)[0]
+                        if 0 <= sig_sz <= 65536:
+                            sig_total = 4 + sig_sz * 2 + compressed_block_count * 20
+                            if dir_scan_off + sig_total <= file_size:
+                                dir_scan_off += sig_total
+
+                if dir_scan_off < file_size:
+                    want_hint_len = (
+                        min(dir_index_size, 16 * 1024 * 1024)
+                        if dir_index_size > 0
+                        else min(file_size - dir_scan_off, 4 * 1024 * 1024)
+                    )
+                    f.seek(dir_scan_off)
+                    hint_blob = f.read(want_hint_len)
+                else:
+                    f.seek(min(144, file_size))
+                    hint_blob = f.read(min(file_size - min(144, file_size), 4 * 1024 * 1024))
+                if hint_blob:
+                    _scan_utoc_plaintext_hints(hint_blob, info)
+
+            return info
     except OSError:
         return None
-
-    if head[:16] != UTOC_MAGIC:
-        return None
-
-    if len(head) < 144:
-        return UtocInfo(
-            container_path=utoc_path,
-            valid_magic=True,
-            header_complete=False,
-        )
-
-    version = head[16]
-    (
-        toc_header_size,
-        toc_entry_count,
-        compressed_block_count,
-        compressed_block_entry_size,
-        comp_name_count,
-        comp_name_len,
-        _comp_block_size,
-        dir_index_size,
-        _partition_count,
-    ) = struct.unpack_from("<9I", head, 20)
-    container_flags = head[80]
-    compressed = bool(container_flags & 0x01)
-    encrypted = bool(container_flags & 0x02)
-    signed = bool(container_flags & 0x04)
-    indexed = bool(container_flags & 0x08)
-
-    perfect_hash_seeds_count = struct.unpack_from("<I", head, 84)[0]
-    chunks_without_hash_count = struct.unpack_from("<I", head, 96)[0]
-
-    info = UtocInfo(
-        container_path=utoc_path,
-        valid_magic=True,
-        header_complete=True,
-        version=version,
-        toc_entry_count=toc_entry_count,
-        compressed_block_count=compressed_block_count,
-        directory_index_size=dir_index_size,
-        container_flags=container_flags,
-        encrypted=encrypted,
-        compressed=compressed,
-        signed=signed,
-        indexed=indexed,
-    )
-
-    hdr_size = toc_header_size if 96 <= toc_header_size <= 256 else 144
-    block_entry_sz = compressed_block_entry_size if 8 <= compressed_block_entry_size <= 32 else 12
-    comp_offset = hdr_size + (toc_entry_count * 12) + (toc_entry_count * 10)
-    if version >= 5:
-        comp_offset += (perfect_hash_seeds_count + chunks_without_hash_count) * 4
-    comp_offset += compressed_block_count * block_entry_sz
-
-    if 0 < comp_name_count <= 32 and 8 <= comp_name_len <= 64:
-        end_comp = comp_offset + comp_name_count * comp_name_len
-        if end_comp <= len(head):
-            for idx in range(comp_name_count):
-                raw_name = head[comp_offset + idx * comp_name_len : comp_offset + (idx + 1) * comp_name_len]
-                cname = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
-                if cname and cname.isprintable():
-                    info.compression_methods.append(cname)
-
-    if not encrypted:
-        scan_start = min(len(head), comp_offset) if comp_offset < len(head) else 144
-        _scan_utoc_plaintext_hints(head[scan_start:], info)
-
-    return info
 
 
 def build_utoc_blob(

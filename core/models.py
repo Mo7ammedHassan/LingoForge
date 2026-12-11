@@ -86,6 +86,7 @@ class InjectionResult:
     compiled_dll: Optional[str] = None
     output_files: List[str] = field(default_factory=list)
     message: str = ""
+    warnings: List[str] = field(default_factory=list)
 
 
 @dataclass

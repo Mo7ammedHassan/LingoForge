@@ -2,6 +2,7 @@
 """الواجهة المجردة لمحركات الألعاب (Adapter Pattern) لتسهيل دعم محركات جديدة مستقبلاً."""
 
 from abc import ABC, abstractmethod
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.models import CandidateFile, EngineInfo, InjectionResult
@@ -67,6 +68,24 @@ class GameEngineAdapter(ABC):
     def requires_arabic_shaping(self, engine: EngineInfo) -> bool:
         """تحديد هل يحتاج المحرك إلى تشبيك الحروف وعكس الاتجاه (LTR) أم يدعم RTL أصلاً."""
         return engine.requires_arabic_shaping
+
+    def postprocess_translated_text(self, engine: EngineInfo, text: str) -> str:
+        """معالجة اختيارية بعدية للنص المترجم وفق خصائص المحرك (مثل تثبيت BiDi في Unreal)."""
+        return text
+
+    def postprocess_translated_entry(
+        self,
+        engine: EngineInfo,
+        doc: object,
+        path_tuple: tuple,
+        text: str,
+    ) -> str:
+        """معالجة بعدية للنص المترجم مع وعي سياقي بمدخل المستند (مثل TextRenderComponent مقابل UMG)."""
+        return self.postprocess_translated_text(engine, text)
+
+    def get_extra_placeholder_pattern(self, engine: EngineInfo) -> Optional[re.Pattern]:
+        """تعبير نمطي إضافي لحماية متغيرات/وسوم خاصة بالمحرك أثناء الترجمة (اختياري)."""
+        return None
 
     def configure(self, options: Optional[Dict[str, Any]] = None) -> None:
         """تمرير خيارات اختيارية خاصة بالمحرك (مثل rpgmaker_text_fix) من الواجهة/CLI.
