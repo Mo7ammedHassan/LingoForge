@@ -25,6 +25,13 @@ from core.fonts import (
 )
 from core.models import EngineInfo
 from core.pipeline import AutoTranslatorPipeline
+from engines.godot.gdscript_parser import (
+    GDSC_MAGIC,
+    analyze_gdc_constant_contexts,
+    extract_translatable_gdc_entries,
+    parse_gdc_bytecode,
+    patch_gdc_bytecode,
+)
 from engines.godot.injector import GodotInjector
 from engines.godot.pck_parser import (
     RSRC_MAGIC,
@@ -33,6 +40,8 @@ from engines.godot.pck_parser import (
     build_godot_translation_rsrc_blob,
     extract_translation_rsrc_details,
     invalidate_pck_cache,
+    parse_pck_header_and_entries,
+    read_pck_entry_bytes,
 )
 from engines.godot.scanner import invalidate_godot_scanner_caches
 from engines.godot.scene_parser import extract_binary_res_entries, extract_scn_entries
@@ -771,6 +780,205 @@ process.stdout.write(JSON.stringify({
             with open(cs_path, "r", encoding="utf-8") as f:
                 cs_src = f.read()
             self.assertIn("EnsureUguiArabicVerticalOverflow", cs_src)
+
+    @staticmethod
+    def _build_godot4_gdc_blob(
+        identifiers: list,
+        constants: list,
+        token_pairs: list,
+        *,
+        version: int = 101,
+    ) -> bytes:
+        ident_buf = bytearray()
+        for ident in identifiers:
+            ident_buf.extend(struct.pack("<I", len(ident)))
+            for ch in ident:
+                ident_buf.extend(struct.pack("<I", ord(ch) ^ 0xB6B6B6B6))
+
+        const_buf = bytearray()
+        for val in constants:
+            if isinstance(val, str):
+                utf8 = val.encode("utf-8")
+                pad = (-len(utf8)) % 4
+                const_buf.extend(struct.pack("<II", 4, len(utf8)))
+                const_buf.extend(utf8)
+                if pad:
+                    const_buf.extend(b"\x00" * pad)
+            elif isinstance(val, int):
+                const_buf.extend(struct.pack("<Ii", 2, val))
+            else:
+                const_buf.extend(struct.pack("<I", 0))
+
+        # جدول سطور فارغ متوافق مع line_cnt = 0 (صيغة Godot 4: tok_cnt * (u32 word, u32 line))
+        tok_buf = bytearray()
+        for tw, ln in token_pairs:
+            tok_buf.extend(struct.pack("<II", tw, ln))
+
+        payload = (
+            struct.pack("<IIII", len(identifiers), len(constants), 0, len(token_pairs))
+            + bytes(ident_buf)
+            + bytes(const_buf)
+            + bytes(tok_buf)
+        )
+        if version == 100:
+            return GDSC_MAGIC + struct.pack("<I", 100) + payload
+        return GDSC_MAGIC + struct.pack("<II", version, 0) + payload
+
+    def test_godot4_gdc_v100_v101_parser_context_docstring_and_patcher(self) -> None:
+        # رموز Godot 4: 0x82=ID, 0x83=CONST, 0x9C='=', 0xCD='(', 0xCE=')', 0xD1='.'
+        idents = ["print", "attraction_label", "text", "skip_btn"]
+        consts = [
+            "[Game] Loaded from slot %d",  # 0: داخل print -> يُستبعد
+            "Stop playback now.",           # 1: Docstring على سطر مستقل -> يُستبعد
+            "Attraction: %d/10",            # 2: إسناد إلى .text -> يُحفظ
+            "Auto Skip: OFF",               # 3: إسناد إلى .text -> يُحفظ
+        ]
+        # بناء تدفق الرموز مع تغير أرقام الأسطر
+        toks = [
+            (0x82 | (0 << 8), 10), (0xCD, 10), (0x83 | (0 << 8), 10), (0xCE, 10),
+            (0x83 | (1 << 8), 12),
+            (0x82 | (1 << 8), 14), (0xD1, 14), (0x82 | (2 << 8), 14), (0x9C, 14), (0x83 | (2 << 8), 14),
+            (0x82 | (3 << 8), 15), (0xD1, 15), (0x82 | (2 << 8), 15), (0x9C, 15), (0x83 | (3 << 8), 15),
+        ]
+        for ver in (100, 101):
+            blob = self._build_godot4_gdc_blob(idents, consts, toks, version=ver)
+            parsed = parse_gdc_bytecode(blob)
+            self.assertIsNotNone(parsed, f"ver={ver}")
+            self.assertTrue(parsed.is_godot4)
+            self.assertEqual(parsed.identifiers, idents)
+
+            ctx = analyze_gdc_constant_contexts(parsed)
+            self.assertEqual(ctx[0], [(False, False)])
+            self.assertEqual(ctx[1], [(False, False)])
+            self.assertEqual(ctx[2], [(True, True)])
+            self.assertEqual(ctx[3], [(True, True)])
+
+            with tempfile.TemporaryDirectory() as tmp:
+                pck_path = os.path.join(tmp, "g4.pck")
+                with open(pck_path, "wb") as f:
+                    f.write(
+                        build_godot_pck_blob(
+                            {"res://scripts/ui.gdc": blob},
+                            pack_format_version=2,
+                            godot_version=(4, 6, 2),
+                        )
+                    )
+                pck_info = parse_pck_header_and_entries(pck_path)
+                ent = pck_info.entries_by_res_lower["res://scripts/ui.gdc"]
+                is_sib, items, _ = extract_translatable_gdc_entries(pck_info, ent)
+                self.assertFalse(is_sib)
+                extracted_vals = [v for _, _, v in items]
+                self.assertEqual(extracted_vals, ["Attraction: %d/10", "Auto Skip: OFF"])
+
+            patched = patch_gdc_bytecode(blob, {2: "الإعجاب: %d/10", 3: "التخطي التلقائي: إيقاف"})
+            re_parsed = parse_gdc_bytecode(patched)
+            self.assertIsNotNone(re_parsed)
+            self.assertEqual(re_parsed.constants[0].value, "[Game] Loaded from slot %d")
+            self.assertEqual(re_parsed.constants[2].value, "الإعجاب: %d/10")
+            self.assertEqual(re_parsed.constants[3].value, "التخطي التلقائي: إيقاف")
+
+    def test_godot_pck_json_override_path_workflow_filter_and_ltr_layout_guard(self) -> None:
+        story_json = json.dumps(
+            {
+                "meta": {"title": "Sigma Date - Episode 1", "version": "7.0", "language": "en"},
+                "script": [
+                    {"type": "label", "label": "start"},
+                    {"type": "bg", "id": "living_room"},
+                    {"type": "show", "char": "elena", "expr": "happy"},
+                    {"type": "say", "char": "elena", "expr": "happy", "text": "Welcome! I'm Elena."},
+                    {"type": "choice", "options": [{"text": "Talk to Elena", "jump": "evening"}]},
+                    {"type": "jump", "label": "evening"},
+                ],
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        workflow_json = json.dumps(
+            {
+                "1": {"class_type": "Qwen3TTSLoader", "inputs": {"attn_mode": "sdpa", "model_repo": "Qwen/TTS"}},
+                "2": {"class_type": "LoadAudio", "inputs": {"audio_path": "voice.mp3", "prompt": "Hello world test"}},
+            }
+        ).encode("utf-8")
+        gdc_blob = self._build_godot4_gdc_blob(
+            ["btn", "text"],
+            ["Auto Skip: OFF"],
+            [(0x82 | (0 << 8), 5), (0xD1, 5), (0x82 | (1 << 8), 5), (0x9C, 5), (0x83 | (0 << 8), 5)],
+            version=101,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe_path = os.path.join(tmp, "SigmaTest.exe")
+            pck_path = os.path.join(tmp, "SigmaTest.pck")
+            _build_minimal_godot_exe(exe_path)
+            with open(pck_path, "wb") as f:
+                f.write(
+                    build_godot_pck_blob(
+                        {
+                            "res://project.binary": _make_ecfg_v4("SigmaTest"),
+                            "res://data/story.json": story_json,
+                            "res://workflows/tts_api_test.json": workflow_json,
+                            "res://tests/test_ui.gdc": gdc_blob,
+                            "res://scripts/hud.gdc": gdc_blob,
+                        },
+                        pack_format_version=3,
+                        godot_version=(4, 6, 2),
+                    )
+                )
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return (
+                    batch_text.replace("Sigma Date - Episode 1", "تاريخ سيجما - الحلقة 1")
+                    .replace("Welcome! I'm Elena.", "مرحباً! أنا إيلينا.")
+                    .replace("Talk to Elena", "تحدث مع إيلينا")
+                    .replace("Auto Skip: OFF", "التخطي التلقائي: إيقاف")
+                )
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+
+            sel_rels = {c.relative_path for c in rep.selected_files}
+            self.assertIn("SigmaTest.pck::res://data/story.json", sel_rels)
+            self.assertIn("SigmaTest.pck::res://scripts/hud.gdc", sel_rels)
+            self.assertFalse(any("workflows/" in r for r in sel_rels))
+            self.assertFalse(any("tests/" in r for r in sel_rels))
+
+            # 1) ملف story.json يُكتب في _pck_overrides ويُحزم في res://data/story.json داخل arabic_patch.pck
+            ov_story = os.path.join(tmp, "arabic_l10n", "_pck_overrides", "data", "story.json")
+            self.assertTrue(os.path.isfile(ov_story))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "arabic_l10n", "data", "story.json")))
+
+            with open(ov_story, "r", encoding="utf-8") as f:
+                patched_story = json.load(f)
+            self.assertEqual(patched_story["meta"]["language"], "en")
+            self.assertEqual(patched_story["meta"]["title"], "تاريخ سيجما - الحلقة 1")
+            self.assertEqual(patched_story["script"][0], {"type": "label", "label": "start"})
+            self.assertEqual(patched_story["script"][1], {"type": "bg", "id": "living_room"})
+            self.assertEqual(patched_story["script"][2], {"type": "show", "char": "elena", "expr": "happy"})
+            self.assertEqual(patched_story["script"][3]["type"], "say")
+            self.assertEqual(patched_story["script"][3]["char"], "elena")
+            self.assertEqual(patched_story["script"][3]["expr"], "happy")
+            self.assertEqual(patched_story["script"][3]["text"], "مرحباً! أنا إيلينا.")
+            self.assertEqual(patched_story["script"][4]["options"][0]["jump"], "evening")
+            self.assertEqual(patched_story["script"][4]["options"][0]["text"], "تحدث مع إيلينا")
+            self.assertEqual(patched_story["script"][5], {"type": "jump", "label": "evening"})
+
+            patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
+            patch_info = parse_pck_header_and_entries(patch_pck)
+            self.assertIsNotNone(patch_info)
+            p_by_res = {e.res_path: e for e in patch_info.entries}
+            self.assertIn("res://data/story.json", p_by_res)
+            self.assertIn("res://scripts/hud.gdc", p_by_res)
+            self.assertNotIn("res://workflows/tts_api_test.json", p_by_res)
+
+            # 2) حاقن Godot 4 يمنع انقلاب واجهة LTR ويضبط text_direction وحجم الأزرار الثابتة
+            autoload_gd = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
+            with open(autoload_gd, "r", encoding="utf-8") as f:
+                gd_txt = f.read()
+            self.assertIn("Control.LAYOUT_DIRECTION_LTR", gd_txt)
+            self.assertIn("Control.TEXT_DIRECTION_AUTO", gd_txt)
+            self.assertIn("func _fit_fixed_button(btn: Button) -> void:", gd_txt)
 
 
 if __name__ == "__main__":

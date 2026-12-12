@@ -711,27 +711,16 @@ class GodotPckFormatHandler(FormatHandler):
             atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
 
-        if inner_mode == "json":
+        if inner_mode in ("json", "ini", "yaml"):
+            handler_cls = {
+                "json": JsonFormatHandler,
+                "ini": IniFormatHandler,
+                "yaml": YamlFormatHandler,
+            }[inner_mode]
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
+            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            JsonFormatHandler().save(out_path, raw["inner_doc"], replacements)
-            BackupManager.register_created_file(game_dir, out_path)
-            return
-
-        if inner_mode == "ini":
-            out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            IniFormatHandler().save(out_path, raw["inner_doc"], replacements)
-            BackupManager.register_created_file(game_dir, out_path)
-            return
-
-        if inner_mode == "yaml":
-            out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            YamlFormatHandler().save(out_path, raw["inner_doc"], replacements)
+            handler_cls().save(out_path, raw["inner_doc"], replacements)
             BackupManager.register_created_file(game_dir, out_path)
             return
 

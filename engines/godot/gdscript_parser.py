@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 import re
 import struct
+import threading
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from engines.godot.pck_parser import PckEntry, PckInfo, read_pck_entry_bytes
@@ -73,6 +74,12 @@ _DEBUG_LOG_PREFIX_RE = re.compile(
     r"^(?:error:|warning:|failed to |cannot |invalid |debug:|assert |err:|warn:)",
     re.IGNORECASE,
 )
+_BRACKET_LOG_PREFIX_RE = re.compile(r"^\[([A-Za-z][A-Za-z0-9_ .:-]{1,40})\]\s+")
+_BBCODE_TAG_NAMES = frozenset({
+    "b", "i", "u", "s", "code", "center", "right", "left", "fill", "indent",
+    "color", "bgcolor", "fgcolor", "font", "font_size", "outline_size", "outline_color",
+    "url", "img", "wave", "tornado", "shake", "pulse", "fade", "rainbow", "dropcap", "table", "cell",
+})
 _HTTP_HEADER_RE = re.compile(
     r"^(?:content-type|user-agent|authorization|accept|accept-encoding|cache-control|content-length|host|cookie|set-cookie):\s*\S+$",
     re.IGNORECASE,
@@ -298,7 +305,7 @@ class GdcConstant:
 
 @dataclass
 class GdcParsed:
-    """التمثيل المفكوك الكامل لملف Godot 3 .gdc bytecode."""
+    """التمثيل المفكوك الكامل لملف Godot 3/4 .gdc bytecode."""
 
     version: int
     identifiers: List[str]
@@ -308,6 +315,8 @@ class GdcParsed:
     line_count: int
     token_count: int
     tokens: bytes
+    payload: bytes = b""
+    is_godot4: bool = False
 
 
 @dataclass
@@ -323,7 +332,133 @@ class GdStringSpan:
     high_priority: bool = False
 
 
-def _skip_gdc_variant(raw: bytes, pos: int, n: int, depth: int = 0) -> Tuple[Optional[int], int, object]:
+_MAX_GDC_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+_GDC_ZSTD_CACHE_LOCK = threading.Lock()
+_GDC_ZSTD_FUNCS: Optional[Tuple[object, object, object, object]] = None
+
+
+def _get_gdc_zstd_funcs():
+    """تحميل دوال Zstd المتاحة (Python 3.14/zstandard/pyzstd أو libzstd.dll/zstd.dll) بدون تبعيات إلزامية."""
+    global _GDC_ZSTD_FUNCS
+    with _GDC_ZSTD_CACHE_LOCK:
+        if _GDC_ZSTD_FUNCS is not None:
+            return _GDC_ZSTD_FUNCS
+        for mod_name in ("compression.zstd", "zstandard", "pyzstd"):
+            try:
+                mod = __import__(mod_name, fromlist=["decompress"])
+                _GDC_ZSTD_FUNCS = ("mod", mod, None, None)
+                return _GDC_ZSTD_FUNCS
+            except Exception:
+                pass
+        import ctypes
+
+        probe_paths: List[str] = []
+        translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        for pd in (
+            os.path.join(translator_root, "assets", "zstd"),
+            os.path.join(translator_root, "tools"),
+            r"C:\Program Files\Git\mingw64\bin",
+        ):
+            if os.path.isdir(pd):
+                for dll_name in ("libzstd.dll", "zstd.dll"):
+                    dp = os.path.join(pd, dll_name)
+                    if os.path.isfile(dp):
+                        probe_paths.append(dp)
+        probe_paths.extend(["libzstd.dll", "zstd.dll"])
+        for dp in probe_paths:
+            try:
+                lib = ctypes.CDLL(dp)
+                d_fn = lib.ZSTD_decompress
+                d_fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+                d_fn.restype = ctypes.c_size_t
+                err_fn = lib.ZSTD_isError
+                err_fn.argtypes = [ctypes.c_size_t]
+                err_fn.restype = ctypes.c_uint
+                c_fn = getattr(lib, "ZSTD_compress", None)
+                cb_fn = getattr(lib, "ZSTD_compressBound", None)
+                if c_fn is not None and cb_fn is not None:
+                    c_fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+                    c_fn.restype = ctypes.c_size_t
+                    cb_fn.argtypes = [ctypes.c_size_t]
+                    cb_fn.restype = ctypes.c_size_t
+                _GDC_ZSTD_FUNCS = ("dll", (d_fn, err_fn, c_fn, cb_fn), None, None)
+                return _GDC_ZSTD_FUNCS
+            except Exception:
+                continue
+        _GDC_ZSTD_FUNCS = ("none", None, None, None)
+        return _GDC_ZSTD_FUNCS
+
+
+def _try_gdc_zstd_decompress(chunk: bytes, expected_size: int) -> Optional[bytes]:
+    if not chunk or expected_size <= 0 or expected_size > _MAX_GDC_DECOMPRESSED_BYTES:
+        return None
+    kind, obj, _, _ = _get_gdc_zstd_funcs()
+    if kind == "mod" and obj is not None:
+        try:
+            if hasattr(obj, "ZstdDecompressor"):
+                dec = obj.ZstdDecompressor()
+                try:
+                    out = dec.decompress(chunk, max_output_size=expected_size)
+                except TypeError:
+                    try:
+                        out = dec.decompress(chunk, max_length=expected_size)
+                    except TypeError:
+                        out = dec.decompress(chunk)
+                return bytes(out)
+            if hasattr(obj, "decompress"):
+                return bytes(obj.decompress(chunk))
+        except Exception:
+            return None
+    if kind == "dll" and obj is not None:
+        import ctypes
+
+        d_fn, err_fn, _, _ = obj
+        try:
+            src_buf = ctypes.create_string_buffer(chunk)
+            dst_buf = ctypes.create_string_buffer(expected_size)
+            res_sz = d_fn(dst_buf, expected_size, src_buf, len(chunk))
+            if not err_fn(res_sz) and res_sz == expected_size:
+                return dst_buf.raw[:res_sz]
+        except Exception:
+            return None
+    return None
+
+
+def _try_gdc_zstd_compress(data: bytes) -> Optional[bytes]:
+    if not data:
+        return None
+    kind, obj, _, _ = _get_gdc_zstd_funcs()
+    if kind == "mod" and obj is not None:
+        try:
+            if hasattr(obj, "ZstdCompressor"):
+                return bytes(obj.ZstdCompressor().compress(data))
+            if hasattr(obj, "compress"):
+                return bytes(obj.compress(data))
+        except Exception:
+            return None
+    if kind == "dll" and obj is not None:
+        import ctypes
+
+        _, err_fn, c_fn, cb_fn = obj
+        if c_fn is None or cb_fn is None:
+            return None
+        try:
+            bound = int(cb_fn(len(data)))
+            if bound <= 0 or bound > _MAX_GDC_DECOMPRESSED_BYTES:
+                return None
+            src_buf = ctypes.create_string_buffer(data)
+            dst_buf = ctypes.create_string_buffer(bound)
+            res_sz = c_fn(dst_buf, bound, src_buf, len(data), 3)
+            if not err_fn(res_sz):
+                return dst_buf.raw[:res_sz]
+        except Exception:
+            return None
+    return None
+
+
+def _skip_gdc_variant(
+    raw: bytes, pos: int, n: int, depth: int = 0, *, is_godot4: bool = False
+) -> Tuple[Optional[int], int, object]:
     """قراءة وتخطي قيمة Variant واحدة من جدول ثوابت .gdc مع إرجاع (نوعها, الموقع الجديد, القيمة)."""
     if depth > 16 or pos + 4 > n:
         return None, pos, None
@@ -352,7 +487,7 @@ def _skip_gdc_variant(raw: bytes, pos: int, n: int, depth: int = 0) -> Tuple[Opt
             return None, pos, None
         val = struct.unpack_from("<d" if is64 else "<f", raw, pos)[0]
         return vtype, pos + sz, val
-    if vtype == _GDC_STRING:
+    if vtype == _GDC_STRING or (is_godot4 and vtype == 21):
         if pos + 4 > n:
             return None, pos, None
         slen = struct.unpack_from("<I", raw, pos)[0]
@@ -362,6 +497,78 @@ def _skip_gdc_variant(raw: bytes, pos: int, n: int, depth: int = 0) -> Tuple[Opt
             return None, pos, None
         val = raw[pos : pos + slen].decode("utf-8", errors="replace")
         return vtype, pos + slen + pad, val
+
+    if is_godot4:
+        fixed_g4 = {
+            5: 16 if is64 else 8,    # VECTOR2
+            6: 8,                    # VECTOR2I
+            7: 32 if is64 else 16,   # RECT2
+            8: 16,                   # RECT2I
+            9: 24 if is64 else 12,   # VECTOR3
+            10: 12,                  # VECTOR3I
+            11: 48 if is64 else 24,  # TRANSFORM2D
+            12: 32 if is64 else 16,  # VECTOR4
+            13: 16,                  # VECTOR4I
+            14: 32 if is64 else 16,  # PLANE
+            15: 32 if is64 else 16,  # QUATERNION
+            16: 48 if is64 else 24,  # AABB
+            17: 72 if is64 else 36,  # BASIS
+            18: 96 if is64 else 48,  # TRANSFORM3D
+            19: 128 if is64 else 64, # PROJECTION
+            20: 16,                  # COLOR
+            23: 0,                   # RID
+        }
+        if vtype in fixed_g4:
+            sz = fixed_g4[vtype]
+            return (vtype, pos + sz, None) if pos + sz <= n else (None, pos, None)
+        if vtype == 22:  # NODE_PATH
+            vtype = _GDC_NODE_PATH
+        elif vtype == 27:  # DICTIONARY
+            vtype = _GDC_DICTIONARY
+        elif vtype == 28:  # ARRAY
+            vtype = _GDC_ARRAY
+        elif vtype == 29:  # PACKED_BYTE_ARRAY
+            vtype = _GDC_POOL_BYTE_ARRAY
+        elif vtype == 30:  # PACKED_INT32_ARRAY
+            vtype = _GDC_POOL_INT_ARRAY
+        elif vtype == 31:  # PACKED_INT64_ARRAY
+            if pos + 4 > n:
+                return None, pos, None
+            cnt = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            sz = cnt * 8
+            return (vtype, pos + sz, None) if pos + sz <= n else (None, pos, None)
+        elif vtype == 32:  # PACKED_FLOAT32_ARRAY
+            if pos + 4 > n:
+                return None, pos, None
+            cnt = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            sz = cnt * 4
+            return (vtype, pos + sz, None) if pos + sz <= n else (None, pos, None)
+        elif vtype == 33:  # PACKED_FLOAT64_ARRAY
+            if pos + 4 > n:
+                return None, pos, None
+            cnt = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            sz = cnt * 8
+            return (vtype, pos + sz, None) if pos + sz <= n else (None, pos, None)
+        elif vtype == 34:  # PACKED_STRING_ARRAY
+            vtype = _GDC_POOL_STRING_ARRAY
+        elif vtype == 35:  # PACKED_VECTOR2_ARRAY
+            vtype = _GDC_POOL_VECTOR2_ARRAY
+        elif vtype == 36:  # PACKED_VECTOR3_ARRAY
+            vtype = _GDC_POOL_VECTOR3_ARRAY
+        elif vtype == 37:  # PACKED_COLOR_ARRAY
+            vtype = _GDC_POOL_COLOR_ARRAY
+        elif vtype == 38:  # PACKED_VECTOR4_ARRAY
+            if pos + 4 > n:
+                return None, pos, None
+            cnt = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            sz = cnt * (32 if is64 else 16)
+            return (vtype, pos + sz, None) if pos + sz <= n else (None, pos, None)
+        else:
+            return None, pos, None
     if vtype == _GDC_VECTOR2:
         sz = 16 if is64 else 8
         return (vtype, pos + sz, None) if pos + sz <= n else (None, pos, None)
@@ -425,10 +632,10 @@ def _skip_gdc_variant(raw: bytes, pos: int, n: int, depth: int = 0) -> Tuple[Opt
         if cnt > 200_000:
             return None, pos, None
         for _ in range(cnt):
-            kt, pos, _ = _skip_gdc_variant(raw, pos, n, depth + 1)
+            kt, pos, _ = _skip_gdc_variant(raw, pos, n, depth + 1, is_godot4=is_godot4)
             if kt is None:
                 return None, pos, None
-            vt2, pos, _ = _skip_gdc_variant(raw, pos, n, depth + 1)
+            vt2, pos, _ = _skip_gdc_variant(raw, pos, n, depth + 1, is_godot4=is_godot4)
             if vt2 is None:
                 return None, pos, None
         return vtype, pos, None
@@ -440,7 +647,7 @@ def _skip_gdc_variant(raw: bytes, pos: int, n: int, depth: int = 0) -> Tuple[Opt
         if cnt > 200_000:
             return None, pos, None
         for _ in range(cnt):
-            it, pos, _ = _skip_gdc_variant(raw, pos, n, depth + 1)
+            it, pos, _ = _skip_gdc_variant(raw, pos, n, depth + 1, is_godot4=is_godot4)
             if it is None:
                 return None, pos, None
         return vtype, pos, None
@@ -509,12 +716,105 @@ def _skip_gdc_variant(raw: bytes, pos: int, n: int, depth: int = 0) -> Tuple[Opt
     return None, pos, None
 
 
-def parse_gdc_bytecode(raw_bytes: bytes) -> Optional[GdcParsed]:
-    """تحليل ثنائي لملف GDScript bytecode (.gdc) في Godot 3 مع تحقق صارم حتى نهاية الملف."""
-    n = len(raw_bytes)
-    if n < 24 or raw_bytes[:4] != GDSC_MAGIC:
+def _parse_godot4_gdc_bytecode(raw_bytes: bytes, ver: int) -> Optional[GdcParsed]:
+    """تحليل ثنائي لملف GDScript bytecode (.gdc) في Godot 4 (الإصدارات >= 100 بما فيها المضغوطة بـ Zstd)."""
+    n_raw = len(raw_bytes)
+    if ver == 100:
+        if n_raw < 24:
+            return None
+        payload = raw_bytes[8:]
+    else:
+        if n_raw < 12:
+            return None
+        uncomp_sz = struct.unpack_from("<I", raw_bytes, 8)[0]
+        body = raw_bytes[12:]
+        if uncomp_sz == 0:
+            payload = body
+        else:
+            dec = _try_gdc_zstd_decompress(body, uncomp_sz)
+            if dec is None:
+                return None
+            payload = dec
+
+    n = len(payload)
+    if n < 16:
+        return None
+    id_cnt, c_cnt, l_cnt, t_cnt = struct.unpack_from("<IIII", payload, 0)
+    if id_cnt > 500_000 or c_cnt > 500_000 or l_cnt > 5_000_000 or t_cnt > 10_000_000:
         return None
 
+    pos = 16
+    identifiers: List[str] = []
+    for _ in range(id_cnt):
+        if pos + 4 > n:
+            return None
+        slen = struct.unpack_from("<I", payload, pos)[0]
+        pos += 4
+        byte_len = slen * 4
+        if slen > 1_000_000 or pos + byte_len > n:
+            return None
+        chars = struct.unpack_from(f"<{slen}I", payload, pos)
+        pos += byte_len
+        ident_chars: List[str] = []
+        for ch_code in chars:
+            uc = ch_code ^ 0xB6B6B6B6
+            if uc == 0:
+                continue
+            ident_chars.append(chr(uc) if 0 <= uc <= 0x10FFFF else "\ufffd")
+        identifiers.append("".join(ident_chars))
+
+    const_start = pos
+    constants: List[GdcConstant] = []
+    for ci in range(c_cnt):
+        start_off = pos
+        vtype, next_pos, val = _skip_gdc_variant(payload, pos, n, is_godot4=True)
+        if vtype is None:
+            return None
+        constants.append(
+            GdcConstant(
+                index=ci,
+                vtype=vtype,
+                start_off=start_off,
+                end_off=next_pos,
+                value=val,
+            )
+        )
+        pos = next_pos
+    const_end = pos
+
+    rem = n - pos
+    tokens_bytes_len = t_cnt * 8
+    lines_bytes = rem - tokens_bytes_len
+    if lines_bytes not in (l_cnt * 16, l_cnt * 8) or pos + lines_bytes + tokens_bytes_len != n:
+        return None
+    tokens_start = pos + lines_bytes
+
+    return GdcParsed(
+        version=ver,
+        identifiers=identifiers,
+        constants=constants,
+        const_start=const_start,
+        const_end=const_end,
+        line_count=l_cnt,
+        token_count=t_cnt,
+        tokens=payload[tokens_start:],
+        payload=payload,
+        is_godot4=True,
+    )
+
+
+def parse_gdc_bytecode(raw_bytes: bytes) -> Optional[GdcParsed]:
+    """تحليل ثنائي لملف GDScript bytecode (.gdc) في Godot 3 و Godot 4 مع تحقق صارم حتى نهاية الملف."""
+    n = len(raw_bytes)
+    if n < 12 or raw_bytes[:4] != GDSC_MAGIC:
+        return None
+
+    ver = struct.unpack_from("<I", raw_bytes, 4)[0]
+    if ver >= 100:
+        return _parse_godot4_gdc_bytecode(raw_bytes, ver)
+
+    if n < 24:
+        return None
     _, ver, id_cnt, c_cnt, l_cnt, t_cnt = struct.unpack_from("<4sIIIII", raw_bytes, 0)
     if id_cnt > 500_000 or c_cnt > 500_000 or l_cnt > 5_000_000 or t_cnt > 10_000_000:
         return None
@@ -583,12 +883,13 @@ def parse_gdc_bytecode(raw_bytes: bytes) -> Optional[GdcParsed]:
 
 
 def patch_gdc_bytecode(raw_bytes: bytes, replacements_by_const_idx: Dict[int, str]) -> bytes:
-    """ترقيع الثوابت النصية داخل ملف .gdc مع الحفاظ على المعرّفات والأكواد والأسطر دون تغيير."""
+    """ترقيع الثوابت النصية داخل ملف .gdc (Godot 3 و Godot 4) مع الحفاظ على المعرّفات والأكواد والأسطر."""
     parsed = parse_gdc_bytecode(raw_bytes)
     if parsed is None:
         raise ValueError("تعذر تحليل ملف .gdc أو التثبت من نهايته بشكل سليم.")
 
-    out = bytearray(raw_bytes[: parsed.const_start])
+    src_buf = parsed.payload if parsed.is_godot4 else raw_bytes
+    out = bytearray(src_buf[: parsed.const_start])
     for const in parsed.constants:
         if const.index in replacements_by_const_idx and const.vtype == _GDC_STRING:
             utf8 = replacements_by_const_idx[const.index].encode("utf-8")
@@ -598,10 +899,22 @@ def patch_gdc_bytecode(raw_bytes: bytes, replacements_by_const_idx: Dict[int, st
             if pad:
                 out.extend(b"\x00" * pad)
         else:
-            out.extend(raw_bytes[const.start_off : const.end_off])
-    out.extend(raw_bytes[parsed.const_end :])
+            out.extend(src_buf[const.start_off : const.end_off])
+    out.extend(src_buf[parsed.const_end :])
 
-    patched = bytes(out)
+    if parsed.is_godot4:
+        patched_payload = bytes(out)
+        if parsed.version == 100:
+            patched = GDSC_MAGIC + struct.pack("<I", 100) + patched_payload
+        else:
+            comp = _try_gdc_zstd_compress(patched_payload)
+            if comp is not None:
+                patched = GDSC_MAGIC + struct.pack("<II", parsed.version, len(patched_payload)) + comp
+            else:
+                patched = GDSC_MAGIC + struct.pack("<II", parsed.version, 0) + patched_payload
+    else:
+        patched = bytes(out)
+
     if parse_gdc_bytecode(patched) is None:
         raise ValueError("فشل التحقق من سلامة ملف .gdc المرقّع بعد البناء.")
     return patched
@@ -782,6 +1095,8 @@ def _classify_token_stream(toks: Sequence[Tuple[str, object]]) -> Dict[int, List
             ui_display = False
 
             if prev1_k in ("PREFIX_OP", "KW_DECL"):
+                safe = False
+            elif not stack and prev1_k == "NEWLINE" and next1_k == "NEWLINE":
                 safe = False
             elif prev1_k in ("IN", "EQ", "NEQ") or next1_k in ("IN", "EQ", "NEQ"):
                 safe = False
@@ -1089,6 +1404,11 @@ def is_safe_standalone_script_string(
         return False
     if _DEBUG_LOG_PREFIX_RE.match(without_tokens):
         return False
+    m_br_log = _BRACKET_LOG_PREFIX_RE.match(stripped)
+    if m_br_log:
+        tag_head = m_br_log.group(1).split("=", 1)[0].split(" ", 1)[0].strip().lower()
+        if tag_head not in _BBCODE_TAG_NAMES:
+            return False
     if _HTTP_HEADER_RE.match(stripped) or _JS_SNIPPET_RE.search(stripped) or _CLI_FLAG_LINE_RE.match(stripped):
         return False
     if text != text.lstrip() and not _SENTENCE_PUNCT_RE.search(without_tokens):
@@ -1101,6 +1421,14 @@ def is_safe_standalone_script_string(
         if "?" in without_tokens or "!" in without_tokens:
             return True
         if without_tokens[0].isupper() and without_tokens.endswith("."):
+            return True
+        if (
+            without_tokens != stripped
+            and " " in stripped
+            and not _SNAKE_CASE_TOKEN_RE.search(stripped)
+            and len(words[0]) >= 3
+            and (words[0][0].isupper() or allow_upper_ui_word)
+        ):
             return True
     if allow_single_word and _TITLE_UI_WORD_RE.fullmatch(stripped) and stripped not in _GODOT_BUILTIN_WORDS:
         return True
@@ -1143,8 +1471,71 @@ def _decode_gdc_tokens(tokens_bytes: bytes) -> List[Tuple[int, int]]:
     return decoded
 
 
+def _analyze_godot4_gdc_constant_contexts(parsed: GdcParsed) -> Dict[int, List[Tuple[bool, bool]]]:
+    """تحليل سياق ثوابت Godot 4 .gdc باستخدام جدول الرموز (u32 token_word, u32 line)."""
+    if len(parsed.tokens) < parsed.token_count * 8 or parsed.token_count <= 0:
+        return {}
+    raw_pairs = struct.unpack_from(f"<{parsed.token_count * 2}I", parsed.tokens, 0)
+    abstract_toks: List[Tuple[str, object]] = []
+    prev_ln = -1
+    for idx in range(parsed.token_count):
+        tw = raw_pairs[idx * 2]
+        ln = raw_pairs[idx * 2 + 1]
+        if prev_ln != -1 and ln != prev_ln:
+            abstract_toks.append(("NEWLINE", None))
+        prev_ln = ln
+        t = tw & 0xFF
+        d = tw >> 8
+        if t == 0x82:
+            ident = parsed.identifiers[d] if d < len(parsed.identifiers) else f"ID#{d}"
+            abstract_toks.append(("ID", ident))
+        elif t == 0x83:
+            if d < len(parsed.constants) and parsed.constants[d].vtype == _GDC_STRING:
+                abstract_toks.append(("STR", d))
+            else:
+                abstract_toks.append(("OTHER", d))
+        elif t == 0x88:
+            abstract_toks.append(("EQ", None))
+        elif t == 0x89:
+            abstract_toks.append(("NEQ", None))
+        elif 0x9C <= t <= 0xA7:
+            abstract_toks.append(("ASSIGN", None))
+        elif t in (0xB0, 0xB1):
+            abstract_toks.append(("NEWLINE", None))
+        elif t in (0xB7, 0xB8):
+            abstract_toks.append(("KW_DECL", None))
+        elif t == 0xC9:
+            abstract_toks.append(("[", None))
+        elif t == 0xCA:
+            abstract_toks.append(("]", None))
+        elif t == 0xCB:
+            abstract_toks.append(("{", None))
+        elif t == 0xCC:
+            abstract_toks.append(("}", None))
+        elif t == 0xCD:
+            abstract_toks.append(("(", None))
+        elif t == 0xCE:
+            abstract_toks.append((")", None))
+        elif t == 0xCF:
+            abstract_toks.append((",", None))
+        elif t == 0xD0:
+            abstract_toks.append((";", None))
+        elif t == 0xD1:
+            abstract_toks.append((".", None))
+        elif t == 0xD4:
+            abstract_toks.append((":", None))
+        elif t == 0xD5:
+            abstract_toks.append(("PREFIX_OP", "$"))
+        else:
+            abstract_toks.append(("OTHER", None))
+    return _classify_token_stream(abstract_toks)
+
+
 def analyze_gdc_constant_contexts(parsed: GdcParsed) -> Dict[int, List[Tuple[bool, bool]]]:
     """تحليل سياق كل ثابت نصي في مجرى رموز .gdc لإرجاع [(is_safe, is_ui_display), ...] لكل فهرس ثابت."""
+    if parsed.is_godot4:
+        return _analyze_godot4_gdc_constant_contexts(parsed)
+
     raw_toks = _decode_gdc_tokens(parsed.tokens)
     if not raw_toks:
         return {}

@@ -2,7 +2,7 @@
 
 > **Audit Date:** 2026-12-03 / 2026-12-13  
 > **Project Root:** `c:\Users\asus\OneDrive\Desktop\tr\translator`  
-> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**276 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, and `Batch6bGodotRpgmCrossHardeningTests`)
+> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**278 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, and `Batch6bGodotRpgmCrossHardeningTests`)
 
 ---
 
@@ -39,11 +39,11 @@ Read this section before picking up any issue from this backlog:
 | Core, Pipeline, GUI, Translator & Formats | 21 | 0 | 0 | 0 | 0 | 0 |
 | Unreal Engine & Native C++ Proxy | 20 | 0 | 0 | 0 | — | 0 |
 | Unity Engine & C# Runtime Injector | 11 | 0 | 0 | 0 | 0 | 0 |
-| Godot Engine | 4 | 0 | 0 | 0 | 0 | 0 |
+| Godot Engine | 5 | 0 | 0 | 0 | 0 | 0 |
 | Ren'Py Engine | 9 | 0 | 0 | 0 | 0 | 0 |
 | RPG Maker MV / MZ | 3 | 0 | 0 | 0 | 0 | 0 |
 | Cross-Engine, Security, Packaging & Repo | 4 | 0 | 0 | 2 | 0 | 2 |
-| **Total** | **72** | **0** | **0** | **2** | **0** | **2** |
+| **Total** | **73** | **0** | **0** | **2** | **0** | **2** |
 
 > *Note:* `UNREAL-20`, `CORE-20`, `OPS-01`, and `OPS-02` bundle multiple cohesive Medium/Low sub-items with exact per-item file locations so nothing from the audit is lost.
 
@@ -335,6 +335,11 @@ Read this section before picking up any issue from this backlog:
   - **Fix Applied:** Added `_fonts_patched` one-time font cache (reset only on `_ready` / `_on_lang_changed`), throttled incremental `_pending_nodes` flushing on `node_added`, limited `_process` full-tree guard to the `< 4.0s` startup window followed by lightweight 2s locale checks, and added `msgctxt`, `msgid_plural`, and `msgstr[0]` support (without `msgstr[1..N]` clobbering) in `_load_po_translation_fallback`.
   - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_godot04_no_periodic_full_tree_scan_and_po_fallback_msgctxt_plurals`.
 
+- [x] **GODOT-05 — Godot 4 RTL layout mirroring & button clipping, `.pck` JSON/INI/YAML override path mismatch, technical JSON/workflow filtering, & Godot 4 `.gdc` (`v100`/`v101` Zstd) bytecode unsupported (`engines/godot/`, `formats/godot_pck_handler.py`)** `[High]`
+  - **Root Causes Uncovered:** (1) `TranslationServer.set_locale("ar")` caused Godot 4 `Control` nodes (including `CanvasLayer` children) with `LAYOUT_DIRECTION_INHERITED` to mirror LTR HUD positions/containers horizontally while fixed-width `Button` rects clipped longer Arabic labels; (2) `GodotPckFormatHandler.save()` wrote `.json`/`.ini`/`.yaml` to `arabic_l10n/` instead of `arabic_l10n/_pck_overrides/`, so `arabic_patch.pck` never overrode `res://data/...` paths; (3) `scanner.py` lacked structured-data filtering for engine keys (`type`, `id`, `char`, `expr`, `label`, `jump`, `language`) and ComfyUI/tooling workflow JSONs (`class_type` + `inputs`) / `res://tests/`, and counted `.json` as `TranslationServer`; (4) `gdscript_parser.py` only supported Godot 3 `.gdc`, missing Godot 4 `.gdc` (`version >= 100` / Zstd-compressed `version >= 101`) and formatted UI strings like `"Attraction: %d/10"`.
+  - **Fix Applied:** Locked non-`Control`-parent and `LAYOUT_DIRECTION_LOCALE` controls to `Control.LAYOUT_DIRECTION_LTR` with `Control.TEXT_DIRECTION_AUTO` for Arabic text plus `_fit_fixed_button()` inward width/font-size adjustment in `engines/godot/injector.py`; routed `.pck` `.json`/`.ini`/`.yaml` saves into `_pck_overrides/` in `formats/godot_pck_handler.py`; added `is_translatable_structured_value()`, `_is_non_game_workflow_json()`, `/tests/` path filtering, and `_TRANSLATION_SERVER_EXTS` separation in `engines/godot/scanner.py` and `adapter.py`; added full Godot 4 `.gdc` (`v100`/`v101` Zstd + UTF-32 `0xB6B6B6B6` identifiers + Variant v4 + token context + bare docstring filter + formatted UI template support) in `engines/godot/gdscript_parser.py`.
+  - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_godot4_gdc_v100_v101_parser_context_docstring_and_patcher` & `test_godot_pck_json_override_path_workflow_filter_and_ltr_layout_guard` (278/278 tests passing).
+
 - [x] **RPGM-02 — Runtime plugin & CSS defects: face portrait overlap, broken escape-code RTL in non-message windows, `YEP_MessageCore` WordWrap bypass, global canvas RTL, & hardcoded `format('truetype')` (`injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js`, `engines/rpgmaker/injector.py`)** `[High]`
   - **Fix Applied:** Respected `win.newLineX()` / `textState.left` (`arabicMinX`) with soft line wrapping in `setupMessageLine`/`drawPiece`/`processDrawIcon` so text never overlaps face portraits; hooked `Window_Base.prototype.drawTextEx` and `processNewLine` for RTL escape-code ordering in non-message windows (`Window_Help`, `Window_ChoiceList`, `Window_BattleLog`); preserved `checkWordWrap` (`YEP_MessageCore`) via mirrored LTR X coordinates; added `LRE`/`PDF` isolation on Latin/numeric runs in `wrapDirection`; switched CSS to dynamic `_detect_css_font_format` (`woff2`/`woff`/`opentype`/`truetype`), separated `canvas { direction: ltr; }` from `body { direction: rtl; }`, and extracted MZ `System.json` `advanced` / `FontManager` families.
   - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_rpgm02_js_face_margin_non_message_rtl_wordwrap_lre_and_css_format_mz` & `RpgMakerArabicDialogueFixTests.test_js_plugin_draws_arabic_words_connected_in_mv_and_mz`.
@@ -375,7 +380,7 @@ Read this section before picking up any issue from this backlog:
 
 ### D. Godot Engine
 
-*All 4 audited Godot Engine issues (`GODOT-01` .. `GODOT-04`) have been resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`).*
+*All 5 audited Godot Engine issues (`GODOT-01` .. `GODOT-05`) have been resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`).*
 
 ---
 

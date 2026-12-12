@@ -8,7 +8,11 @@ from core.models import CandidateFile, EngineInfo, InjectionResult
 from engines.base import GameEngineAdapter
 from engines.godot.detector import GodotDetector
 from engines.godot.injector import GodotInjector
-from engines.godot.scanner import GodotLanguageScanner, is_translatable_value
+from engines.godot.scanner import (
+    GodotLanguageScanner,
+    is_translatable_structured_value,
+    is_translatable_value,
+)
 
 
 class GodotAdapter(GameEngineAdapter):
@@ -53,6 +57,20 @@ class GodotAdapter(GameEngineAdapter):
 
     def is_translatable_value(self, key: str, value: str) -> bool:
         return is_translatable_value(key, value)
+
+    def is_translatable_entry(
+        self,
+        doc: object,
+        path_tuple: tuple,
+        key: str,
+        value: str,
+    ) -> bool:
+        fmt = getattr(doc, "format_name", "")
+        raw_data = getattr(doc, "raw_data", None)
+        inner_mode = raw_data.get("inner_mode") if isinstance(raw_data, dict) else None
+        if fmt in ("json", "ini", "yaml") or inner_mode in ("json", "ini", "yaml"):
+            return is_translatable_structured_value(key, value)
+        return self.is_translatable_value(key, value)
 
     def inject(
         self,

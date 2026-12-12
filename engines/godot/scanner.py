@@ -77,7 +77,36 @@ IGNORED_KEY_SUFFIXES = (
     ".locale",
     ".action",
     ".input_action",
+    ".uuid",
+    ".guid",
+    ".class_type",
+    ".ckpt_name",
+    ".lora_name",
+    ".vae_name",
+    ".sampler_name",
+    ".model_repo",
+    ".accent_color",
 )
+
+_LOWER_IDENT_RE = re.compile(r"^[a-z][a-z0-9_-]*$")
+_STRUCTURED_TECH_LEAF_KEYS = frozenset({
+    "type", "id", "uuid", "guid", "jump", "goto", "target", "next", "prev",
+    "char", "character_id", "speaker_id", "expr", "expression", "emotion", "pose",
+    "bg", "background", "sfx", "bgm", "music", "sound", "voice", "anim", "animation",
+    "state", "mode", "flag", "var", "variable", "op", "operator", "cmd", "command",
+    "language", "lang", "locale", "version", "class_type", "sampler_name", "scheduler",
+    "ckpt_name", "lora_name", "vae_name", "model", "model_repo", "filename", "file",
+    "dir", "directory", "folder", "ext", "event", "trigger", "condition", "cond",
+    "color", "accent_color", "hex", "tag", "group", "layer", "bus",
+    "attn_mode", "precision", "download_source", "output_mode",
+    "icon", "avatar", "portrait", "sprite", "texture", "shader", "font", "theme",
+    "script", "scene", "uid", "path", "url", "uri", "key",
+})
+_STRUCTURED_DISPLAY_LEAF_KEYS = frozenset({
+    "text", "title", "subtitle", "caption", "description", "desc",
+    "message", "msg", "dialogue", "dialog", "prompt", "hint", "tooltip",
+    "heading", "summary", "display_name", "label_text", "button_text",
+})
 
 IGNORED_DISK_DIRS = {
     ".arabic_translator",
@@ -100,13 +129,16 @@ IGNORED_DISK_FILES = {
 }
 
 TEXT_FILE_EXTS = {".po", ".pot", ".csv", ".tsv", ".json", ".ini", ".txt", ".yaml", ".yml", ".dtl", ".dialogue", ".dch"}
-_UI_TABLE_EXTS = {".translation", ".po", ".csv", ".tsv", ".json", ".yaml", ".yml", ".ini", ".txt"}
+_TRANSLATION_SERVER_EXTS = {".translation", ".po", ".csv", ".tsv"}
+_STRUCTURED_DATA_EXTS = {".json", ".yaml", ".yml", ".ini", ".txt"}
+_UI_TABLE_EXTS = _TRANSLATION_SERVER_EXTS | _STRUCTURED_DATA_EXTS
 _DIALOGUE_ADDON_EXTS = {".dtl", ".dch", ".dialogue"}
 _STANDARD_PACKED_EXTS = TEXT_FILE_EXTS | {".translation", ".tres"}
 PACKED_EXTS = _STANDARD_PACKED_EXTS | {".gdc", ".gd", ".tscn", ".scn", ".res"}
 
 _BACKUP_OR_TEMP_PATH_TOKENS = (
     "backup", "outdated", "unused", "deprecated", "old_", "_old", "test_", "_test",
+    "/tests/", "/test/",
 )
 _TEMP_SCENE_STEM_RE = re.compile(r"^temp(?:\d+[a-z]*)?$", re.IGNORECASE)
 
@@ -168,6 +200,41 @@ def is_translatable_value(key: str, value: str) -> bool:
         return False
 
     return True
+
+
+def _extract_leaf_key(key: str) -> str:
+    part = (key or "").replace("/", ".").rsplit(".", 1)[-1]
+    if "[" in part:
+        part = part.split("[", 1)[0]
+    return part.strip().lower()
+
+
+def is_translatable_structured_value(key: str, value: str) -> bool:
+    """فلترة إضافية للملفات المهيكلة (.json/.yaml/.ini) لمنع ترجمة المعرّفات والأوامر والأكواد اللغوية."""
+    if not is_translatable_value(key, value):
+        return False
+    leaf = _extract_leaf_key(key)
+    if leaf in _STRUCTURED_TECH_LEAF_KEYS:
+        return False
+    stripped = value.strip()
+    if _LOWER_IDENT_RE.fullmatch(stripped) and leaf not in _STRUCTURED_DISPLAY_LEAF_KEYS:
+        return False
+    return True
+
+
+def _is_non_game_workflow_json(data: object) -> bool:
+    """كشف ملفات سير عمل الأدوات (مثل ComfyUI API/Graph JSON) لاستبعادها من ترجمة اللعبة."""
+    if not isinstance(data, dict) or not data:
+        return False
+    if "nodes" in data and "links" in data and isinstance(data.get("nodes"), list):
+        return True
+    workflow_nodes = 0
+    for val in data.values():
+        if isinstance(val, dict) and "class_type" in val and isinstance(val.get("inputs"), dict):
+            workflow_nodes += 1
+            if workflow_nodes >= 2:
+                return True
+    return False
 
 
 def _extract_stem_tokens(rel_path: str) -> List[str]:
@@ -283,6 +350,8 @@ def _parse_entries_from_bytes(
 
         try:
             data = json.loads(clean_jsonc(text))
+            if _is_non_game_workflow_json(data):
+                return None
             flat = flatten_json_strings(data)
             return [(k, v) for _, k, v in flat], has_arabic
         except Exception:
@@ -835,9 +904,16 @@ class GodotLanguageScanner:
                 except Exception:
                     continue
 
+                if fmt == "json" and _is_non_game_workflow_json(doc.raw_data):
+                    external_res_seen.add(res_path.lower())
+                    continue
+
                 total_entries = len(doc.entries)
+                val_filter = (
+                    is_translatable_structured_value if ext in _STRUCTURED_DATA_EXTS else is_translatable_value
+                )
                 trans_entries = sum(
-                    1 for _, flat_key, val in doc.entries if is_translatable_value(flat_key, val)
+                    1 for _, flat_key, val in doc.entries if val_filter(flat_key, val)
                 )
                 score, reasons = _score_godot_candidate(
                     rel_path, ext, total_entries, trans_entries, hinted_res, res_path=res_path
@@ -847,7 +923,7 @@ class GodotLanguageScanner:
                     reasons.append("يحتوي على نصوص عربية مسبقاً")
 
                 if score >= 45 and trans_entries > 0:
-                    if ext in _UI_TABLE_EXTS:
+                    if ext in _TRANSLATION_SERVER_EXTS:
                         has_standard_l10n = True
                         detected_systems.add("TranslationServer")
                     elif ext in (".dtl", ".dch"):
@@ -915,6 +991,8 @@ class GodotLanguageScanner:
                         continue
                 if low_res in external_res_seen:
                     continue
+                if low_res not in hinted_res and _is_backup_or_temp_res_path(entry.res_path):
+                    continue
                 stage_a_entries.append(entry)
 
             stage_a_bytes = read_pck_entries_batch(pck, stage_a_entries)
@@ -940,7 +1018,10 @@ class GodotLanguageScanner:
                     )
                     continue
                 total_entries = len(pairs)
-                trans_entries = sum(1 for k, v in pairs if is_translatable_value(k, v))
+                val_filter = (
+                    is_translatable_structured_value if ext in _STRUCTURED_DATA_EXTS else is_translatable_value
+                )
+                trans_entries = sum(1 for k, v in pairs if val_filter(k, v))
 
                 rel_display = f"{pck_rel}::{entry.res_path}"
                 score, reasons = _score_godot_candidate(
@@ -956,7 +1037,7 @@ class GodotLanguageScanner:
                     reasons.append("يحتوي على نصوص عربية مسبقاً")
 
                 if score >= 45 and trans_entries > 0:
-                    if ext in _UI_TABLE_EXTS:
+                    if ext in _TRANSLATION_SERVER_EXTS:
                         has_standard_l10n = True
                         detected_systems.add("TranslationServer")
                     elif ext in (".dtl", ".dch"):
