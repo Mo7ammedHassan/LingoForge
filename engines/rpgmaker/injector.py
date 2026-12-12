@@ -73,10 +73,9 @@ def _build_arabic_css_block(font_url: str, extra_families: Optional[List[str]] =
 
 def _upsert_arabic_css_file(game_dir: str, css_path: str, font_url: str) -> None:
     """تحديث أو إنشاء ملف CSS بكتلة الخط العربي ودعم RTL مع النسخ الاحتياطي الكامل."""
-    css_existed = os.path.exists(css_path)
+    BackupManager.track_target_before_write(game_dir, css_path)
     existing_css = ""
-    if css_existed:
-        BackupManager.backup_file(game_dir, css_path)
+    if os.path.exists(css_path):
         with open(css_path, "r", encoding="utf-8", errors="replace") as f:
             existing_css = f.read()
 
@@ -90,8 +89,6 @@ def _upsert_arabic_css_file(game_dir: str, css_path: str, font_url: str) -> None
         sep = "\n\n" if existing_css.strip() else ""
         new_css = existing_css.rstrip() + sep + css_block
 
-    if not css_existed:
-        BackupManager.register_created_file(game_dir, css_path)
     atomic_write_text(css_path, new_css, encoding="utf-8")
 
 
@@ -131,11 +128,7 @@ class RPGMakerInjector:
 
         font_filename = os.path.basename(src_font)
         dst_font = os.path.join(fonts_dir, font_filename)
-        font_existed = os.path.exists(dst_font)
-        if font_existed:
-            BackupManager.backup_file(engine.game_dir, dst_font)
-        else:
-            BackupManager.register_created_file(engine.game_dir, dst_font)
+        BackupManager.track_target_before_write(engine.game_dir, dst_font)
         atomic_copy_file(src_font, dst_font)
 
         updated_css_files: List[str] = []
