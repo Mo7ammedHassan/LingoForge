@@ -8,7 +8,11 @@ import tempfile
 from typing import List, Optional, Tuple
 
 from core.backup import BackupManager, atomic_copy_file, atomic_write_text
-from core.fonts import get_default_arabic_font_filename, resolve_arabic_font_path
+from core.fonts import (
+    deploy_normalized_arabic_font,
+    get_default_arabic_font_filename,
+    resolve_arabic_font_path,
+)
 from core.models import EngineInfo, InjectionResult
 
 
@@ -553,7 +557,7 @@ class UnityInjector:
             self._track_target_file(game_dir, dst_font)
         else:
             BackupManager.register_created_file(game_dir, dst_font)
-        atomic_copy_file(src_font, dst_font)
+        deploy_normalized_arabic_font(src_font, dst_font)
         return dst_font
 
     def update_arabic_font(

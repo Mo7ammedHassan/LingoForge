@@ -10,11 +10,11 @@ BackupManager (نسخ plugins.js احتياطياً وتسجيل ملف الإض
 import json
 import os
 import re
-import shutil
 from typing import Dict, List, Optional, Tuple
 
-from core.backup import BackupManager
+from core.backup import BackupManager, atomic_copy_file, atomic_write_text
 from core.models import EngineInfo
+from formats.json_handler import clean_jsonc
 
 
 PLUGIN_NAME = "AutoTranslator_ArabicText"
@@ -45,25 +45,127 @@ def resolve_js_dir(engine: EngineInfo) -> str:
     return os.path.join(engine.game_dir, "js")
 
 
+def _skip_ws_and_comments(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in (" ", "\t", "\r", "\n"):
+            pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+            pos += 2
+            while pos < n and text[pos] not in ("\r", "\n"):
+                pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+            pos += 2
+            while pos + 1 < n and not (text[pos] == "*" and text[pos + 1] == "/"):
+                pos += 1
+            pos = min(n, pos + 2)
+        else:
+            break
+    return pos
+
+
+def _find_plugins_array_bounds(text: str) -> Tuple[int, int]:
+    """العثور على حدود مصفوفة `$plugins = [...]` مع تجاهل التعليقات والسلاسل النصية."""
+    n = len(text)
+    i = 0
+    in_quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            i += 1
+            continue
+
+        if ch in ('"', "'", "`"):
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in ("\r", "\n"):
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+
+        if text.startswith("$plugins", i):
+            before_ok = i == 0 or not (text[i - 1].isalnum() or text[i - 1] in ("_", "$"))
+            after_pos = i + 8
+            after_ok = after_pos >= n or not (text[after_pos].isalnum() or text[after_pos] in ("_", "$"))
+            if before_ok and after_ok:
+                j = _skip_ws_and_comments(text, after_pos)
+                if j < n and text[j] == "=":
+                    k = _skip_ws_and_comments(text, j + 1)
+                    if k < n and text[k] == "[":
+                        start = k
+                        depth = 0
+                        q: Optional[str] = None
+                        p = start
+                        while p < n:
+                            c = text[p]
+                            if q is not None:
+                                if c == "\\" and p + 1 < n:
+                                    p += 2
+                                    continue
+                                if c == q:
+                                    q = None
+                                p += 1
+                                continue
+                            if c in ('"', "'", "`"):
+                                q = c
+                                p += 1
+                                continue
+                            if c == "/" and p + 1 < n and text[p + 1] == "/":
+                                p += 2
+                                while p < n and text[p] not in ("\r", "\n"):
+                                    p += 1
+                                continue
+                            if c == "/" and p + 1 < n and text[p + 1] == "*":
+                                p += 2
+                                while p + 1 < n and not (text[p] == "*" and text[p + 1] == "/"):
+                                    p += 1
+                                p = min(n, p + 2)
+                                continue
+                            if c == "[":
+                                depth += 1
+                            elif c == "]":
+                                depth -= 1
+                                if depth == 0:
+                                    return start, p + 1
+                            p += 1
+                        raise ValueError("مصفوفة $plugins غير مغلقة داخل plugins.js")
+        i += 1
+
+    if not _PLUGINS_DECL_RE.search(text):
+        raise ValueError("لم يُعثر على تعريف $plugins داخل plugins.js")
+    raise ValueError("لم يُعثر على مصفوفة $plugins داخل plugins.js")
+
+
 def parse_plugins_js(text: str) -> Tuple[str, List[Dict], str]:
     """تحليل js/plugins.js إلى (البادئة، قائمة الإضافات، اللاحقة) دون إتلاف بقية الملف.
 
-    يرفع ValueError عند تعذر العثور على مصفوفة $plugins صالحة بصيغة JSON.
+    يدعم تعليقات JSONC (// و /* */) والفواصل الزائدة داخل مصفوفة $plugins.
+    يرفع ValueError عند تعذر العثور على مصفوفة $plugins صالحة.
     """
-    match = _PLUGINS_DECL_RE.search(text or "")
-    if not match:
-        raise ValueError("لم يُعثر على تعريف $plugins داخل plugins.js")
-    start = text.find("[", match.end())
-    if start < 0:
-        raise ValueError("لم يُعثر على مصفوفة $plugins داخل plugins.js")
-    decoder = json.JSONDecoder()
+    raw = text or ""
+    start, end = _find_plugins_array_bounds(raw)
+    cleaned_array = clean_jsonc(raw[start:end])
     try:
-        plugins, end = decoder.raw_decode(text, start)
+        plugins = json.loads(cleaned_array)
     except json.JSONDecodeError as exc:
         raise ValueError(f"مصفوفة $plugins ليست JSON صالحاً: {exc}") from exc
     if not isinstance(plugins, list):
         raise ValueError("$plugins ليست مصفوفة")
-    return text[:start], plugins, text[end:]
+    return raw[:start], plugins, raw[end:]
 
 
 def build_plugin_entry(enabled: bool = True, mode: str = "word", rtl_messages: bool = True) -> Dict:
@@ -87,6 +189,28 @@ def _serialize_plugins_array(plugins: List[Dict]) -> str:
     return "[\n" + ",\n".join(lines) + "\n]"
 
 
+def _line_has_unquoted_comment(line: str) -> bool:
+    q: Optional[str] = None
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if q is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == q:
+                q = None
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            q = ch
+        elif ch == "/" and i + 1 < n and line[i + 1] == "/":
+            return True
+        i += 1
+    return False
+
+
 def upsert_plugin_entry(text: str, entry: Dict) -> Tuple[str, bool]:
     """إضافة/تحديث سجل الإضافة داخل نص plugins.js وإرجاع (النص الجديد، هل تغيّر).
 
@@ -108,8 +232,15 @@ def upsert_plugin_entry(text: str, entry: Dict) -> Tuple[str, bool]:
         close_idx = array_text.rfind("]")
         body = array_text[:close_idx].rstrip()
         entry_line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        last_line = body.rsplit("\n", 1)[-1]
+        has_trailing_comment = body.endswith("*/") or _line_has_unquoted_comment(last_line)
         if plugins:
-            new_array = body + ",\n" + entry_line + "\n]"
+            if not has_trailing_comment and body.endswith(","):
+                new_array = body + "\n" + entry_line + "\n]"
+            elif not has_trailing_comment and body.endswith("}"):
+                new_array = body + ",\n" + entry_line + "\n]"
+            else:
+                new_array = _serialize_plugins_array(plugins + [entry])
         else:
             new_array = "[\n" + entry_line + "\n]"
         new_text = prefix + new_array + suffix
@@ -120,13 +251,6 @@ def upsert_plugin_entry(text: str, entry: Dict) -> Tuple[str, bool]:
     if count != 1 or len(check_plugins) != len(plugins) + (0 if existing_idx is not None else 1):
         raise ValueError("فشل التحقق من سلامة plugins.js بعد التعديل")
     return new_text, True
-
-
-def _atomic_write_text(path: str, content: str) -> None:
-    tmp_path = path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    os.replace(tmp_path, path)
 
 
 def deploy_arabic_text_plugin(
@@ -166,21 +290,13 @@ def deploy_arabic_text_plugin(
     plugins_dir = os.path.join(js_dir, "plugins")
     os.makedirs(plugins_dir, exist_ok=True)
     dst = os.path.join(plugins_dir, PLUGIN_FILENAME)
-    dst_existed = os.path.exists(dst)
-    if dst_existed:
-        manifest = BackupManager.load_manifest(engine.game_dir)
-        rel = os.path.relpath(os.path.abspath(dst), os.path.abspath(engine.game_dir))
-        already_created = any(p.lower() == rel.lower() for p in manifest.get("created_files", []))
-        if not already_created:
-            BackupManager.backup_file(engine.game_dir, dst)
-    shutil.copy2(src, dst)
-    if not dst_existed:
-        BackupManager.register_created_file(engine.game_dir, dst)
+    BackupManager.track_target_before_write(engine.game_dir, dst)
+    atomic_copy_file(src, dst)
     written.append(dst)
 
     if changed:
-        BackupManager.backup_file(engine.game_dir, plugins_js)
-        _atomic_write_text(plugins_js, new_text)
+        BackupManager.track_target_before_write(engine.game_dir, plugins_js)
+        atomic_write_text(plugins_js, new_text, encoding="utf-8", newline="")
     written.append(plugins_js)
     return written, warnings
 

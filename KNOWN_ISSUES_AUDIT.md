@@ -1,8 +1,8 @@
 # LingoForge (`translator/`) — Known Issues, Future Hazards & Technical Debt Audit
 
-> **Audit Date:** 2026-12-03 / 2026-12-12  
+> **Audit Date:** 2026-12-03 / 2026-12-13  
 > **Project Root:** `c:\Users\asus\OneDrive\Desktop\tr\translator`  
-> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**262 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, and `RenPySupportTests` Batch 6 Ren'Py/Cross-Engine regressions)
+> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**276 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, and `Batch6bGodotRpgmCrossHardeningTests`)
 
 ---
 
@@ -39,11 +39,11 @@ Read this section before picking up any issue from this backlog:
 | Core, Pipeline, GUI, Translator & Formats | 21 | 0 | 0 | 0 | 0 | 0 |
 | Unreal Engine & Native C++ Proxy | 20 | 0 | 0 | 0 | — | 0 |
 | Unity Engine & C# Runtime Injector | 11 | 0 | 0 | 0 | 0 | 0 |
-| Godot Engine | 1 | 0 | 2 | 1 | 0 | 3 |
+| Godot Engine | 4 | 0 | 0 | 0 | 0 | 0 |
 | Ren'Py Engine | 9 | 0 | 0 | 0 | 0 | 0 |
-| RPG Maker MV / MZ | 1 | 0 | 1 | 1 | 0 | 2 |
-| Cross-Engine, Security, Packaging & Repo | 2 | 0 | 0 | 4 | 0 | 4 |
-| **Total** | **65** | **0** | **3** | **6** | **0** | **9** |
+| RPG Maker MV / MZ | 3 | 0 | 0 | 0 | 0 | 0 |
+| Cross-Engine, Security, Packaging & Repo | 4 | 0 | 0 | 2 | 0 | 2 |
+| **Total** | **72** | **0** | **0** | **2** | **0** | **2** |
 
 > *Note:* `UNREAL-20`, `CORE-20`, `OPS-01`, and `OPS-02` bundle multiple cohesive Medium/Low sub-items with exact per-item file locations so nothing from the audit is lost.
 
@@ -55,12 +55,12 @@ Read this section before picking up any issue from this backlog:
 - **Batch 4 (Done `[x]` — Unreal Native C++ Proxy & System32 Exports):** `UNREAL-02`, `UNREAL-03`, `UNREAL-13`, `UNREAL-18`, plus remaining C++/ASM sub-items of `UNREAL-20` (#5, C++ parts of #6 & #11) (`Batch4UnrealProxyHardeningTests` + MSVC/MASM rebuilt `version.dll` / `winhttp.dll` / `dwmapi.dll`).
 - **Batch 5 (Done `[x]` — GUI Concurrency, Worker Protocol, GoogleBatch & Format Handlers):** `CORE-04` .. `CORE-20` (`Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`).
 - **Batch 6a (Done `[x]` — Ren'Py Root-Cause Hardening & Cross-Engine Backup/Registry):** `RENPY-01` .. `RENPY-09`, `CROSS-01`, `CROSS-03`, plus Ren'Py `zlib` bounds of `CROSS-02` (`RenPySupportTests`).
-- **Batch 6b (Godot, RPG Maker & Remaining Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-04`, `RPGM-02`, `RPGM-03`, `CROSS-02` (Unity/Godot), `CROSS-04`.
+- **Batch 6b (Done `[x]` — Godot, RPG Maker & Remaining Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-04`, `RPGM-02`, `RPGM-03`, `CROSS-02` (Unity/Godot), `CROSS-04` (`Batch6bGodotRpgmCrossHardeningTests`).
 - **Batch 7 (Packaging, PyInstaller Readiness & Repo Hygiene):** `OPS-01`, `OPS-02`.
 
 ---
 
-## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5 & Batch 6a — Verified)
+## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5, Batch 6a & Batch 6b — Verified)
 
 - [x] **CORE-01 — Nested rich-text tags sentinel leak & greedy multiline tags (`arabic/shaper.py`)** `[Critical]`
   - **Fix Applied:** Restored `tag_placeholders` in reverse order in `bidi_line_visual`; prevented same-name cross-nesting across the 5 paired-tag regexes; gated `process_text` multiline wrappers via `_is_outer_tag_wrapping_whole` and fixed attribute-less multiline tags (`<b>...\n...</b>`); tightened `_SHAPER_ANGLE_TAG_RE` and `_SHAPER_PRINTF_RE`.
@@ -323,6 +323,34 @@ Read this section before picking up any issue from this backlog:
   - **Fix Applied:** Updated `detect_engine_adapter()` to return a generic `Unknown` multi-engine unsupported message instead of propagating the last adapter's fallback reason when no engine matched.
   - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine` + CLI unsupported-directory test.
 
+- [x] **GODOT-02 — Godot 4 `.scn` `n_name` bitmask (`0x3FFFFFFF` vs `0x3FFFF`) & unconditional RSRC v4+ external UID read (`engines/godot/scene_parser.py`, `pck_parser.py`)** `[High]`
+  - **Fix Applied:** Masked `n_name` with `0x3FFFF` when `bundled_version >= 3` or `ver_format >= 4` in `extract_scn_entries` so child node paths and `_detect_excluded_sibling_subtrees` resolve cleanly; gated external resource 8-byte UID reads on `ver_format >= 4 and (flags & 0x02)` (`FORMAT_FLAG_UIDS`) across `extract_scn_entries`, `extract_binary_res_entries`, and `extract_translation_rsrc_details`.
+  - **Verification:** `Batch7GodotRenPyDeepSmartTests.test_godot_scn_godot4_name_mask_uid_flag_and_rscc_bomb_guard` & `Batch6bGodotRpgmCrossHardeningTests.test_godot02_scn_mask_sibling_exclusion_and_rsrc_v4_ext_uid_gating`.
+
+- [x] **GODOT-03 — Runtime autoload fails on Godot 4.0 (`ThemeDB`), isn't deployed for PCK-only games without fonts/autoloads, & forces `auto_translate=false` controls (`engines/godot/injector.py`)** `[High]`
+  - **Fix Applied:** Preserved dynamic `Engine.get_singleton("ThemeDB")` access plus Godot 4.0 `ProjectSettings.get_setting("gui/theme/custom")` fallback without bare `ThemeDB.` references; deployed `arabic_autoload.gd` for PCK-only games having translation resources or fonts; fixed `_apply_node` in both Godot 3 and Godot 4 templates to skip `LineEdit`/`TextEdit` and controls where `can_auto_translate()` / `auto_translate_mode` / `auto_translate` disables translation.
+  - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_godot03_40_themedb_pck_only_autoload_and_auto_translate_false`.
+
+- [x] **GODOT-04 — Periodic full-`SceneTree` traversal + font reload every 1.5s & incomplete `.po` fallback parser (`engines/godot/injector.py`)** `[Medium]`
+  - **Fix Applied:** Added `_fonts_patched` one-time font cache (reset only on `_ready` / `_on_lang_changed`), throttled incremental `_pending_nodes` flushing on `node_added`, limited `_process` full-tree guard to the `< 4.0s` startup window followed by lightweight 2s locale checks, and added `msgctxt`, `msgid_plural`, and `msgstr[0]` support (without `msgstr[1..N]` clobbering) in `_load_po_translation_fallback`.
+  - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_godot04_no_periodic_full_tree_scan_and_po_fallback_msgctxt_plurals`.
+
+- [x] **RPGM-02 — Runtime plugin & CSS defects: face portrait overlap, broken escape-code RTL in non-message windows, `YEP_MessageCore` WordWrap bypass, global canvas RTL, & hardcoded `format('truetype')` (`injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js`, `engines/rpgmaker/injector.py`)** `[High]`
+  - **Fix Applied:** Respected `win.newLineX()` / `textState.left` (`arabicMinX`) with soft line wrapping in `setupMessageLine`/`drawPiece`/`processDrawIcon` so text never overlaps face portraits; hooked `Window_Base.prototype.drawTextEx` and `processNewLine` for RTL escape-code ordering in non-message windows (`Window_Help`, `Window_ChoiceList`, `Window_BattleLog`); preserved `checkWordWrap` (`YEP_MessageCore`) via mirrored LTR X coordinates; added `LRE`/`PDF` isolation on Latin/numeric runs in `wrapDirection`; switched CSS to dynamic `_detect_css_font_format` (`woff2`/`woff`/`opentype`/`truetype`), separated `canvas { direction: ltr; }` from `body { direction: rtl; }`, and extracted MZ `System.json` `advanced` / `FontManager` families.
+  - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_rpgm02_js_face_margin_non_message_rtl_wordwrap_lre_and_css_format_mz` & `RpgMakerArabicDialogueFixTests.test_js_plugin_draws_arabic_words_connected_in_mv_and_mz`.
+
+- [x] **RPGM-03 — Strict JSON parser rejects valid `js/plugins.js`, non-fsync/read-only write hazard, & `CommonEvents`/`MapInfos` editor names translated (`engines/rpgmaker/plugin_patch.py`, `scanner.py`, `adapter.py`)** `[Medium]`
+  - **Fix Applied:** Added comment/string-aware `_find_plugins_array_bounds` + `clean_jsonc` parsing in `parse_plugins_js` and trailing-comma-safe `upsert_plugin_entry`; replaced local non-atomic file writes with `BackupManager.track_target_before_write`, `atomic_copy_file`, and `atomic_write_text` (`fsync` + read-only clearing); filtered `^\d+\.name$` in `CommonEvents.json` and `MapInfos.json` inside `is_translatable_entry_in_data` while preserving `displayName` and `Actors.json`/`Items.json` names.
+  - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_rpgm03_lenient_plugins_js_jsonc_readonly_and_commonevents_mapinfos`.
+
+- [x] **CROSS-02 — Unbounded decompression (zip-bomb / OOM) across Ren'Py, Unity, and Godot parsers (`engines/renpy/`, `engines/unity/assets_extractor.py`, `engines/godot/pck_parser.py`)** `[Medium]`
+  - **Fix Applied:** Added streaming size-capped `_decompress_zlib_bounded`, `_decompress_gzip_bounded`, and `_decompress_lzma_bounded` in `engines/unity/assets_extractor.py` (covering GZip/Zlib/Raw-Deflate `decode_compressed_or_encoded_payload` and UnityFS LZMA index/block decompression), complementing bounded `RSCC` (`_decompress_zlib_bounded_chunk` in `engines/godot/pck_parser.py`) and Ren'Py (`rpa_parser.py`/`rpyc_parser.py`).
+  - **Verification:** `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, & `Batch6bGodotRpgmCrossHardeningTests.test_cross02_unity_bounded_gzip_zlib_deflate_lzma_bombs`.
+
+- [x] **CROSS-04 — Raw TTF `hhea`/`OS/2` inflated vertical metrics clip legacy Unity `UGUI` (`UI.Text`) & widen line heights in non-TMP engines (`core/fonts.py`, `injectors/unity_runtime/ArabicRuntimeInjector.cs`, `engines/{unity,godot,renpy,rpgmaker}/injector.py`)** `[Medium]`
+  - **Fix Applied:** Added pure-Python `normalize_ttf_vertical_metrics_bytes` and `deploy_normalized_arabic_font` in `core/fonts.py` clamping `hhea` and `OS/2` vertical metrics (`<= 1.30× em`) with exact SFNT per-table and `head.checkSumAdjustment` (`0xB1B0AFBA`) recalculation on deployed copies across Unity, Godot, Ren'Py, and RPG Maker without altering `assets/fonts/`; added `EnsureUguiArabicVerticalOverflow` in `ArabicRuntimeInjector.cs` switching tight fixed-height `Truncate` `UI.Text` controls to `VerticalWrapMode.Overflow`.
+  - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_cross04_ttf_hhea_os2_normalization_checksums_and_ugui_overflow` + real `csc.exe` IL2CPP compilation.
+
 ---
 
 ## 2. Open Issues by Subsystem
@@ -347,30 +375,7 @@ Read this section before picking up any issue from this backlog:
 
 ### D. Godot Engine
 
-- [ ] **GODOT-02 — Godot 4 `.scn` `n_name` bitmask (`0x3FFFFFFF` vs `0x3FFFF`) & unconditional RSRC v4+ external UID read (`engines/godot/scene_parser.py`, `pck_parser.py`)** `[High]`
-  - **Locations:** `engines/godot/scene_parser.py:833-836, 910`, `engines/godot/pck_parser.py:902-903`
-  - **Root Cause:**
-    1. Godot 4 `PackedScene` packs `n_name` in 18 bits (`NAME_INDEX_BITS = 18`, mask `0x3FFFF`). Masking with `0x3FFFFFFF` produces out-of-bounds indices for every child node (`nd.index >= 0`), emptying `node_name` and `cur_node_path` and disabling `_detect_excluded_sibling_subtrees`.
-    2. Both parsers unconditionally read an 8-byte external UID whenever `ver_format >= 4` without checking `flags & 0x02` (`FORMAT_FLAG_UIDS`), misaligning streams in UID-less v4+ RSRC files.
-  - **Failure Scenario:** Non-English sibling UI subtrees in Godot 4 `.scn` get translated; UID-less RSRC v4+ files fail to parse.
-  - **Fix Guidance & Guardrails:** Use `0x3FFFF` when `packed_scene_version >= 3` (or inspect `ver_format >= 4`) and gate external UID `u64` reads on `(flags & 0x02)` (while ensuring existing test blobs with `flags=0` and `uid` in `build_godot_translation_rsrc_blob` don't break — check `ext_count` vs `FORMAT_FLAG_UIDS` carefully!).
-  - **Verification:** Test Godot 4 `.scn` child node path resolution + sibling language subtree exclusion, and UID-less (`flags=0`, `ext_count > 0`) vs UID-enabled (`flags=0x02`) RSRC v4+ files.
-
-- [ ] **GODOT-03 — Runtime autoload fails on Godot 4.0 (`ThemeDB`), isn't deployed for PCK-only games without fonts/autoloads, & forces `auto_translate=false` controls (`engines/godot/injector.py`)** `[High]`
-  - **Locations:** `engines/godot/injector.py:650-658, 1235-1246, 1313-1323, 1364, 1575-1581`
-  - **Root Cause:**
-    1. References `ThemeDB` (added in Godot 4.1), causing parse error on Godot 4.0.
-    2. Returns `None` in `_deploy_runtime_autoload()` if an exported PCK-only game has only `.po`/`.translation` entries (no fonts/autoloads/remaps/loose `project.godot`), while still generating `arabic_patch.pck` that nothing ever loads (`ProjectSettings.load_resource_pack`). Meanwhile `override.cfg` relies solely on `internationalization/locale/test="ar"`, ignored by release export templates on non-Arabic OS locales.
-    3. Overwrites `text` on `Control` nodes even when `auto_translate == false` (corrupting `LineEdit`/`TextEdit` user inputs).
-  - **Failure Scenario:** Godot 4.0 crashes on startup; PCK-only Godot 4 release builds stay in English; editable inputs get overwritten.
-  - **Fix Guidance & Guardrails:** Guard `ThemeDB` dynamically (`Engine.get_singleton("ThemeDB")` or `if ClassDB.class_exists("ThemeDB"): ...` via dynamic calls / Godot 4.0 `ProjectSettings` theme fallback), deploy autoload + `load_resource_pack` whenever `arabic_patch.pck` or runtime locale loading is needed, and skip `LineEdit`/`TextEdit`/nodes where `auto_translate == false` (or `localize_numeral_system` checks).
-  - **Verification:** Test Godot 4.0 version check, PCK-only game with `.translation` and zero fonts generates loaded autoload, and `LineEdit` / `auto_translate=false` controls are skipped.
-
-- [ ] **GODOT-04 — Periodic full-`SceneTree` traversal + font reload every 1.5s & incomplete `.po` fallback parser (`engines/godot/injector.py`)** `[Medium]`
-  - **Locations:** `engines/godot/injector.py:764-803, 1145-1197, 1235-1288`
-  - **Root Cause:** `_process()` runs `_reapply_all()` -> `_patch_cached_fonts()` (`ResourceLoader.load`) + full recursive `_apply_tree(root)` every 1.5s indefinitely; `_load_po_translation_fallback` ignores `msgstr[0]` plurals and `msgctxt` contexts.
-  - **Failure Scenario:** Periodic frame hitches on large scenes; missing plural/context fallback translations.
-  - **Fix Guidance & Guardrails:** Cache patched font resources once, connect `get_tree().node_added` signal to patch newly spawned subtrees incrementally (with light throttling) instead of polling the entire tree every 1.5s, and support `msgctxt` + `msgstr[0]` in `_load_po_translation_fallback`.
+*All 4 audited Godot Engine issues (`GODOT-01` .. `GODOT-04`) have been resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`).*
 
 ---
 
@@ -382,49 +387,13 @@ Read this section before picking up any issue from this backlog:
 
 ### F. RPG Maker MV / MZ
 
-- [ ] **RPGM-02 — Runtime plugin & CSS defects: face portrait overlap, broken escape-code RTL in non-message windows, `YEP_MessageCore` WordWrap bypass, global canvas RTL, & hardcoded `format('truetype')` (`injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js`, `engines/rpgmaker/injector.py`)** `[High]`
-  - **Locations:**
-    - `injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js:171-247` (`setupMessageLine`, `drawPiece`, `Window_Base.prototype.processNormalCharacter`)
-    - `engines/rpgmaker/injector.py:50, 59, 64-67` (`_build_arabic_css_block`)
-  - **Root Cause:**
-    1. `setupMessageLine` sets `textState.x = win.contentsWidth()` with no left-margin stop at `newLineX()` (~`168px` when `$gameMessage.faceName()` is set), drawing text over character portraits.
-    2. Non-`Window_Message` windows (`Window_Help`, `Window_ChoiceList`, `Window_BattleLog`) keep `arabicRtl = false`, advancing `textState.x` left-to-right across inline escape-code segments and reversing phrase order.
-    3. Appended last in `plugins.js` and returning early bypasses `YEP_MessageCore` `checkWordWrap(textState)`.
-    4. `body, canvas { direction: rtl; }` flips Chromium 2D `ctx.direction` globally (breaking `100/200`, `-50`, `HP: 100` in LTR HUDs); `wrapDirection` omits LRE/PDF isolation on Latin pieces.
-    5. `_build_arabic_css_block` hardcodes `format('truetype')` (rejects `.woff`/`.woff2`), and MZ dynamic `FontManager.load` fonts aren't captured by `_extract_css_font_families`.
-  - **Fix Guidance & Guardrails:** Respect `win.newLineX()` / face margin in `setupMessageLine`, support RTL segment ordering for inline escape codes in non-message windows, invoke `checkWordWrap` / delegate properly when Yanfly/VisuStella word-wrap hooks exist, scope `direction: rtl` safely without corrupting global canvas LTR numbers, detect font format dynamically (`woff2`/`woff`/`opentype`/`truetype`), and read MZ `System.json` `advanced.mainFontFilename` / `FontManager` targets.
-  - **Verification:** Extend `_RPGM_JS_HARNESS` tests in `tests/test_translator_pipeline.py` covering face margin, `Window_Help` escape codes, word-wrap hook preservation, and `.woff2` CSS generation.
-
-- [ ] **RPGM-03 — Strict JSON parser rejects valid `js/plugins.js`, non-fsync/read-only write hazard, & `CommonEvents`/`MapInfos` editor names translated (`engines/rpgmaker/`)** `[Medium]`
-  - **Locations:** `engines/rpgmaker/plugin_patch.py:53-66, 125-129, 176`, `engines/rpgmaker/scanner.py:28-29, 98-99, 136`
-  - **Root Cause:** `parse_plugins_js` fails on trailing commas or comments in `$plugins = [...]` (and `_PLUGINS_DECL_RE` matches comments); `_atomic_write_text` lacks `fsync`/read-only clearing and `shutil.copy2` is non-atomic; `EVENT_EDITOR_NAME_RE` only skips `events.\d+.name`, translating `CommonEvents.json` (`1.name`) and `MapInfos.json` (`1.name`) editor names used by plugins for lookups.
-  - **Failure Scenario:** `AutoTranslator_ArabicText.js` silently fails to register (Arabic renders disconnected); plugins referencing `$dataCommonEvents.find(e => e.name === ...)` break.
-  - **Fix Guidance & Guardrails:** Reuse `clean_jsonc` on `plugins.js` (ignoring comments outside strings), reuse `core.backup.atomic_write_text`/`atomic_copy_file`, and filter `CommonEvents.json` / `MapInfos.json` `^\d+\.name$` appropriately (preserving `displayName` on maps).
+*All 3 audited RPG Maker MV / MZ issues (`RPGM-01` .. `RPGM-03`) have been resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch6bGodotRpgmCrossHardeningTests`).*
 
 ---
 
 ### G. Cross-Engine, Security, Packaging & Repo Hygiene
 
-- [ ] **CROSS-02 — Unbounded decompression (zip-bomb / OOM) across Unity and Godot parsers (`engines/`)** `[Medium]`
-  - **Status:** Ren'Py (`engines/renpy/rpa_parser.py`, `rpyc_parser.py`) fixed and verified via `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine`; Unity and Godot paths remain open.
-  - **Locations:**
-    - `engines/unity/assets_extractor.py:233, 239, 277, 1370, 1463`
-    - `engines/godot/pck_parser.py:840-847`
-  - **Root Cause:** `zlib.decompress` / `gzip.decompress` / `lzma.decompress` execute without streaming size limits (`MAX_SCRIPT_LEN` in Unity is checked *after* full decompression).
-  - **Failure Scenario:** Corrupt/malformed archives exhaust RAM and crash the process.
-  - **Fix Guidance & Guardrails:** Use `zlib.decompressobj().decompress(data, max_length=...)` / incremental `lzma.LZMADecompressor().decompress(chunk, max_length=...)` / chunked `gzip.GzipFile` reads with strict `max_bytes` caps.
-  - **Verification:** Unit test oversized compressed bomb (> limit) raises clean bounded exception / skips safely without allocating > cap.
-
-- [ ] **CROSS-04 — Raw TTF `hhea`/`OS/2` inflated vertical metrics clip legacy Unity `UGUI` (`UI.Text`) & widen line heights in non-TMP engines (`core/fonts.py`, `injectors/unity_runtime/ArabicRuntimeInjector.cs`, `engines/{godot,renpy,rpgmaker}/`)** `[Medium]`
-  - **Locations:**
-    - `assets/fonts/{NotoKufiArabic-Regular.ttf,NotoSansArabic-Regular.ttf,Amiri-Regular.ttf}`
-    - `core/fonts.py` (`resolve_arabic_font_path`)
-    - `injectors/unity_runtime/ArabicRuntimeInjector.cs` (`ApplyOsFontTextOverrides`, `Hook_UguiSetText`)
-    - `engines/{godot,renpy,rpgmaker}/injector.py`
-  - **Root Cause:** `UNITY-07` normalized TMP `FaceInfo` in memory, so TextMeshPro controls no longer clip; however, the bundled Arabic TTFs themselves still declare tall vertical `hhea`/`OS/2` metrics (`Noto Kufi Arabic` = `1.897× em`, `Noto Sans Arabic` = `2.112× em`, `Amiri` = `1.758× em`). Renderers that read raw TTF `hhea`/`OS/2` metrics directly — legacy Unity `UGUI` (`UnityEngine.UI.Text` with `verticalOverflow = VerticalWrapMode.Truncate`), `Godot`, `Ren'Py`, and `RPG Maker` — do not receive `FaceInfo` clamping.
-  - **Failure Scenario:** Fixed-height `UnityEngine.UI.Text` buttons with `VerticalWrapMode.Truncate` can clip/blank text similarly to Subnautica's TMP issue; Godot/Ren'Py/RPG Maker buttons or boxes may exhibit overly wide line spacing or slight vertical misalignment.
-  - **Fix Guidance & Guardrails:** Either normalize `hhea`/`OS/2` ascender/descender/lineGap (with valid SFNT table checksum + `head.checkSumAdjustment` recalculation) on a deployed copy in `core/fonts.py` (optional/opt-out if preserving original font metrics is desired), and/or switch clipped `UnityEngine.UI.Text` controls to `VerticalWrapMode.Overflow` when applying Arabic text in `ArabicRuntimeInjector.cs`.
-  - **Verification:** Test deployed TTF `hhea` ascender/descender bounds <= `1.30× em` (or `UI.Text` `verticalOverflow` handling on tight fixed-height rects).
+> `CROSS-01` .. `CROSS-04` have been resolved and verified in Section 1. Remaining open items (`OPS-01`, `OPS-02`) are targeted for Batch 7.
 
 - [ ] **OPS-01 — Frozen/PyInstaller packaging, font lookup gaps, `Translator.bat` Microsoft Store stub, & console encoding (`core/fonts.py`, `translators/glossary.py`, `Translator.bat`, `main.py`)** `[Medium]`
   - **Locations:**

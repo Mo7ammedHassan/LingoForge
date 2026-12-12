@@ -71,6 +71,8 @@
 
     var ARABIC_RE = /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]/;
     var LATIN_RE = /[A-Za-z\u00C0-\u024F]/;
+    var LTR_RUN_RE = /[A-Za-z0-9\u00C0-\u024F]/;
+    var LRE = '\u202A';
     var RLE = '\u202B';
     var PDF = '\u202C';
 
@@ -164,16 +166,48 @@
         return Math.max(i, index + 1);
     };
 
+    function lineStartIndex(text, index) {
+        var i = Math.max(0, (index || 0) - 1);
+        while (i >= 0 && text[i] !== '\n' && text[i] !== '\f') { i--; }
+        return i + 1;
+    }
+
     ArabicText.wrapDirection = function(piece) {
-        return ArabicText.lineIsRtl(piece, 0) ? RLE + piece + PDF : piece;
+        if (ArabicText.lineIsRtl(piece, 0)) {
+            return RLE + piece + PDF;
+        }
+        if (LTR_RUN_RE.test(piece)) {
+            return LRE + piece + PDF;
+        }
+        return piece;
     };
+
+    function getLineBounds(win, textState) {
+        var minX = (textState && typeof textState.arabicMinX === 'number') ? textState.arabicMinX : 0;
+        var rightX = (textState && typeof textState.arabicRightX === 'number')
+            ? textState.arabicRightX
+            : (win && typeof win.contentsWidth === 'function' ? win.contentsWidth() : 0);
+        return { minX: minX, rightX: rightX };
+    }
 
     function drawPiece(win, textState, piece, rtl) {
         var width = win.textWidth(piece);
         var drawn = ArabicText.wrapDirection(piece);
         if (rtl) {
-            textState.x -= width;
-            win.contents.drawText(drawn, textState.x, textState.y, width * 2, textState.height);
+            var bounds = getLineBounds(win, textState);
+            var minX = bounds.minX;
+            var rightX = bounds.rightX;
+            if (rightX > minX && textState.x - width < minX && textState.x < rightX) {
+                textState.y += textState.height || 36;
+                textState.x = rightX;
+            }
+            var avail = Math.max(1, textState.x - minX);
+            textState.x = Math.max(minX, textState.x - width);
+            win.contents.drawText(drawn, textState.x, textState.y, width <= avail ? width * 2 : avail, textState.height);
+            var used = rightX - textState.x;
+            if (used > (textState.arabicMaxWidth || 0)) {
+                textState.arabicMaxWidth = used;
+            }
         } else {
             win.contents.drawText(drawn, textState.x, textState.y, width * 2, textState.height);
             textState.x += width;
@@ -187,6 +221,24 @@
     // RPG Maker MV: processNormalCharacter يرسم حرفاً واحداً في كل مرة
     //-------------------------------------------------------------------------
     if (!isMZ && typeof Window_Base !== 'undefined') {
+        ArabicText.setupMessageLine = function(win, textState, lineStartIdx) {
+            if (!textState) { return; }
+            var leftMargin = textState.arabicKeepLeft
+                ? (typeof textState.left === 'number' ? textState.left : 0)
+                : ((typeof textState.left === 'number' && textState.left > 0)
+                    ? textState.left
+                    : (typeof win.newLineX === 'function' ? win.newLineX() : 0));
+            var rightX = typeof win.contentsWidth === 'function' ? win.contentsWidth() : 0;
+            textState.arabicMinX = leftMargin;
+            textState.arabicRightX = rightX;
+            var checkIdx = typeof lineStartIdx === 'number' ? lineStartIdx : (textState.index || 0);
+            textState.arabicRtl = !!(ArabicText.enabled && ArabicText.rtlMessages &&
+                ArabicText.lineIsRtl(textState.text || '', checkIdx));
+            if (textState.arabicRtl && rightX > leftMargin) {
+                textState.x = rightX;
+            }
+        };
+
         var _MV_processNormalCharacter = Window_Base.prototype.processNormalCharacter;
         Window_Base.prototype.processNormalCharacter = function(textState) {
             if (!ArabicText.enabled || !textState || typeof textState.text !== 'string') {
@@ -194,6 +246,30 @@
             }
             var text = textState.text;
             var index = textState.index;
+            if (textState.arabicRtl === undefined && ArabicText.rtlMessages) {
+                ArabicText.setupMessageLine(this, textState, lineStartIndex(text, index));
+            }
+            if (typeof this.checkWordWrap === 'function') {
+                var shouldWrap = false;
+                if (textState.arabicRtl) {
+                    var savedX = textState.x;
+                    var bounds = getLineBounds(this, textState);
+                    textState.x = (bounds.rightX - savedX) + bounds.minX;
+                    shouldWrap = this.checkWordWrap(textState);
+                    textState.x = savedX;
+                } else {
+                    shouldWrap = this.checkWordWrap(textState);
+                }
+                if (shouldWrap) {
+                    var savedIdx = textState.index;
+                    this.processNewLine(textState);
+                    textState.index = savedIdx;
+                    if (ArabicText.rtlMessages) {
+                        ArabicText.setupMessageLine(this, textState, lineStartIndex(text, savedIdx));
+                    }
+                    return;
+                }
+            }
             var end;
             if (textState.arabicRtl) {
                 end = ArabicText.pieceEnd(text, index, ArabicText.mode);
@@ -210,13 +286,36 @@
             return _MV_processNormalCharacter.apply(this, arguments);
         };
 
-        ArabicText.setupMessageLine = function(win, textState) {
-            textState.arabicRtl = !!(ArabicText.enabled && ArabicText.rtlMessages &&
-                ArabicText.lineIsRtl(textState.text || '', textState.index || 0));
-            if (textState.arabicRtl) {
-                textState.x = win.contentsWidth();
-            }
-        };
+        if (typeof Window_Base.prototype.drawTextEx === 'function') {
+            var _MV_drawTextEx = Window_Base.prototype.drawTextEx;
+            Window_Base.prototype.drawTextEx = function(text, x, y) {
+                if (!ArabicText.enabled || !ArabicText.rtlMessages || !text) {
+                    return _MV_drawTextEx.apply(this, arguments);
+                }
+                var converted = typeof this.convertEscapeCharacters === 'function'
+                    ? this.convertEscapeCharacters(text)
+                    : String(text);
+                if (!ARABIC_RE.test(converted)) {
+                    return _MV_drawTextEx.apply(this, arguments);
+                }
+                if (typeof this.resetFontSettings === 'function') {
+                    this.resetFontSettings();
+                }
+                var textState = { index: 0, x: x, y: y, left: x, arabicKeepLeft: true };
+                textState.text = converted;
+                textState.height = typeof this.calcTextHeight === 'function'
+                    ? this.calcTextHeight(textState, false)
+                    : 36;
+                ArabicText.setupMessageLine(this, textState, 0);
+                while (textState.index < textState.text.length) {
+                    this.processCharacter(textState);
+                }
+                if (typeof textState.arabicMaxWidth === 'number') {
+                    return textState.arabicMaxWidth;
+                }
+                return textState.x - x;
+            };
+        }
 
         if (typeof Window_Message !== 'undefined') {
             var _MV_newPage = Window_Message.prototype.newPage;
@@ -229,17 +328,23 @@
         var _MV_processNewLine = Window_Base.prototype.processNewLine;
         Window_Base.prototype.processNewLine = function(textState) {
             _MV_processNewLine.apply(this, arguments);
-            if (typeof Window_Message !== 'undefined' && this instanceof Window_Message) {
+            if (ArabicText.enabled && textState) {
                 ArabicText.setupMessageLine(this, textState);
-            } else if (textState) {
-                textState.arabicRtl = false;
             }
         };
 
         var _MV_processDrawIcon = Window_Base.prototype.processDrawIcon;
         Window_Base.prototype.processDrawIcon = function(iconIndex, textState) {
             if (ArabicText.enabled && textState && textState.arabicRtl) {
-                textState.x -= Window_Base._iconWidth + 4;
+                var bounds = getLineBounds(this, textState);
+                var minX = bounds.minX;
+                var rightX = bounds.rightX;
+                var iconStep = (Window_Base._iconWidth || 32) + 4;
+                if (rightX > minX && textState.x - iconStep < minX && textState.x < rightX) {
+                    textState.y += textState.height || 36;
+                    textState.x = rightX;
+                }
+                textState.x = Math.max(minX, textState.x - iconStep);
                 this.drawIcon(iconIndex, textState.x + 2, textState.y + 2);
                 return;
             }

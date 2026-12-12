@@ -8,8 +8,12 @@ import struct
 import uuid
 from typing import Dict, List, Optional, Tuple
 
-from core.backup import BackupManager, atomic_copy_file, atomic_write_text
-from core.fonts import resolve_arabic_font_path, resolve_arabic_font_weights
+from core.backup import BackupManager, atomic_write_text
+from core.fonts import (
+    deploy_normalized_arabic_font,
+    resolve_arabic_font_path,
+    resolve_arabic_font_weights,
+)
 from core.models import EngineInfo, InjectionResult
 from engines.renpy.detector import detect_renpy_version_and_harfbuzz, resolve_renpy_game_root
 from engines.renpy.rpa_parser import list_rpa_font_members, parse_rpa_index, read_rpa_member
@@ -1879,7 +1883,7 @@ class RenPyInjector:
             fname = os.path.basename(src)
             dst = os.path.join(tl_fonts_dir, fname)
             BackupManager.track_target_before_write(root_dir, dst)
-            atomic_copy_file(src, dst)
+            deploy_normalized_arabic_font(src, dst)
             copied_files.append(dst)
             if key in rel_map:
                 rel_map[key] = f"tl/arabic/fonts/{fname}"

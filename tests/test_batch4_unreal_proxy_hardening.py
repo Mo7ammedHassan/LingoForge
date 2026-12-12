@@ -656,6 +656,7 @@ int wmain(int argc, wchar_t** argv) {
 '''
         with tempfile.TemporaryDirectory() as tmp:
             harness_cpp = os.path.join(tmp, "test_harness.cpp")
+            harness_obj = os.path.join(tmp, "test_harness.obj")
             harness_exe = os.path.join(tmp, "test_harness.exe")
             bat_path = os.path.join(tmp, "build_test.bat")
             with open(harness_cpp, "w", encoding="utf-8") as f:
@@ -667,7 +668,7 @@ int wmain(int argc, wchar_t** argv) {
                 f'call "{vcvars64}" >nul || exit /b 1',
                 (
                     f'cl.exe /nologo /O2 /MT /W3 /EHsc /std:c++17 /I"{inc_dir}" '
-                    f'"{harness_cpp}" /Fe:"{harness_exe}" kernel32.lib || exit /b 1'
+                    f'"{harness_cpp}" /Fo:"{harness_obj}" /Fe:"{harness_exe}" kernel32.lib || exit /b 1'
                 ),
             ]) + "\r\n"
             with open(bat_path, "w", encoding="ascii") as f:

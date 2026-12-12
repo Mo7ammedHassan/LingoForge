@@ -6,7 +6,8 @@ import re
 import shutil
 from typing import Dict, List, Optional, Tuple
 
-from core.backup import BackupManager, atomic_copy_file, atomic_write_bytes, atomic_write_text
+from core.backup import BackupManager, atomic_write_bytes, atomic_write_text
+from core.fonts import deploy_normalized_arabic_font, resolve_arabic_font_path
 from core.models import EngineInfo, InjectionResult
 from engines.godot.detector import find_godot_containers
 from engines.godot.pck_parser import (
@@ -16,7 +17,6 @@ from engines.godot.pck_parser import (
     parse_project_godot_text,
     read_pck_entry_bytes,
 )
-from engines.unity.injector import resolve_arabic_font_path
 
 
 ARABIC_DIR_NAME = "arabic_l10n"
@@ -557,7 +557,7 @@ class GodotInjector:
         font_filename = os.path.basename(src_font)
         dst_font = os.path.join(l10n_dir, font_filename)
         BackupManager.track_target_before_write(game_dir, dst_font)
-        atomic_copy_file(src_font, dst_font)
+        deploy_normalized_arabic_font(src_font, dst_font)
 
         created_files: List[str] = [dst_font]
         font_res_path = f"res://{ARABIC_DIR_NAME}/{font_filename}"
@@ -619,6 +619,7 @@ class GodotInjector:
         pck_font_paths: Optional[List[str]] = None,
         pck_dynamic_font_tres_paths: Optional[List[str]] = None,
         has_game_autoloads: bool = False,
+        translation_res_paths: Optional[List[str]] = None,
     ) -> Optional[str]:
         """نشر سكربت Autoload لتركيب arabic_patch.pck واستبدال الخطوط والترجمات وقت التشغيل."""
         game_dir = os.path.abspath(engine.game_dir)
@@ -629,13 +630,28 @@ class GodotInjector:
 
         l10n_dir = os.path.join(game_dir, ARABIC_DIR_NAME)
         trans_paths = _collect_patched_translation_res_paths(game_dir)
+        if translation_res_paths:
+            seen_tp = {p.lower() for p in trans_paths}
+            for rp in translation_res_paths:
+                norm_rp = rp.replace("\\", "/")
+                if not norm_rp.startswith("res://"):
+                    norm_rp = "res://" + norm_rp.lstrip("/")
+                if norm_rp.lower() not in seen_tp:
+                    rel_disk = norm_rp[6:].lstrip("/")
+                    if norm_rp.lower().startswith(f"res://{ARABIC_DIR_NAME}/") or os.path.isfile(
+                        os.path.join(game_dir, rel_disk.replace("/", os.sep))
+                    ):
+                        seen_tp.add(norm_rp.lower())
+                        trans_paths.append(norm_rp)
 
+        has_pck_container = False
         has_scn_remaps = False
         pck_files_chk, exe_files_chk, _ = find_godot_containers(game_dir)
         for _c in pck_files_chk + exe_files_chk:
             _p = parse_pck_header_and_entries(_c)
-            if _p and not _p.dir_encrypted:
-                if any(
+            if _p is not None:
+                has_pck_container = True
+                if not _p.dir_encrypted and any(
                     e.res_path.lower().endswith((".tscn.remap", ".scn", ".tres.remap", ".res"))
                     for e in _p.entries
                 ):
@@ -650,6 +666,7 @@ class GodotInjector:
             or has_game_autoloads
             or has_scn_remaps
             or bool(trans_paths)
+            or (has_pck_container and (bool(translation_res_paths) or bool(font_res_path)))
         ):
             return None
 
@@ -687,6 +704,10 @@ class GodotInjector:
                 'const _FONT_SLOTS = ["font", "normal_font", "bold_font", "italics_font", "bold_italics_font", "mono_font"]\n\n'
                 "var _ar_font = null\n"
                 "var _ar_font_data = null\n"
+                "var _fonts_patched = false\n"
+                "var _pending_nodes = []\n"
+                "var _pending_elapsed = 0.0\n"
+                "var _locale_check_elapsed = 0.0\n"
                 "var _guard_elapsed = 0.0\n"
                 "var _guard_total = 0.0\n"
                 "var _wrapped_cache = {}\n\n"
@@ -758,8 +779,9 @@ class GodotInjector:
                 "\t\t\t\tif not theme_res.has_method(\"has_font\") or theme_res.has_font(fn, t):\n"
                 "\t\t\t\t\t_ensure_dynamic_font_arabic(theme_res.get_font(fn, t))\n\n"
                 "func _patch_cached_fonts():\n"
-                "\tif _ar_font_data == null:\n"
+                "\tif _fonts_patched or _ar_font_data == null:\n"
                 "\t\treturn\n"
+                "\t_fonts_patched = true\n"
                 "\tfor dfp in _DYNAMIC_FONT_PATHS:\n"
                 "\t\tif ResourceLoader.exists(dfp):\n"
                 "\t\t\tvar res = ResourceLoader.load(dfp)\n"
@@ -774,11 +796,13 @@ class GodotInjector:
                 "\tif get_tree() != null and get_tree().get_root() != null:\n"
                 "\t\t_apply_tree(get_tree().get_root())\n\n"
                 "func _on_lang_changed(_a = null, _b = null):\n"
+                "\t_fonts_patched = false\n"
                 '\tcall_deferred("_reapply_all")\n\n'
                 "func _ready():\n"
                 '\tTranslationServer.set_locale("ar")\n'
                 "\t_load_arabic_fonts()\n"
                 "\t_reload_translations()\n"
+                "\t_fonts_patched = false\n"
                 "\t_patch_cached_fonts()\n"
                 f"{theme_patch_g3}"
                 '\tget_tree().connect("node_added", self, "_on_node_added")\n'
@@ -790,15 +814,36 @@ class GodotInjector:
                 '\t\t\tif not _ch.is_connected("language_changed", self, "_on_lang_changed"):\n'
                 '\t\t\t\t_ch.connect("language_changed", self, "_on_lang_changed")\n'
                 '\tcall_deferred("_reapply_all")\n\n'
+                "func _flush_pending_nodes():\n"
+                "\tif _pending_nodes.size() == 0:\n"
+                "\t\treturn\n"
+                "\tvar batch = _pending_nodes.duplicate()\n"
+                "\t_pending_nodes.clear()\n"
+                "\tfor n in batch:\n"
+                "\t\tif is_instance_valid(n):\n"
+                "\t\t\t_apply_node(n)\n\n"
                 "func _process(delta):\n"
-                "\t_guard_total += delta\n"
-                "\t_guard_elapsed += delta\n"
-                "\tvar _interval = 0.25 if _guard_total < 5.0 else 1.5\n"
-                "\tif _guard_elapsed >= _interval:\n"
-                "\t\t_guard_elapsed = 0.0\n"
-                "\t\t_reapply_all()\n\n"
+                "\tif _pending_nodes.size() > 0:\n"
+                "\t\t_pending_elapsed += delta\n"
+                "\t\tif _pending_elapsed >= 0.15:\n"
+                "\t\t\t_pending_elapsed = 0.0\n"
+                "\t\t\t_flush_pending_nodes()\n"
+                "\tif _guard_total < 4.0:\n"
+                "\t\t_guard_total += delta\n"
+                "\t\t_guard_elapsed += delta\n"
+                "\t\tif _guard_elapsed >= 0.5:\n"
+                "\t\t\t_guard_elapsed = 0.0\n"
+                "\t\t\t_reapply_all()\n"
+                "\telse:\n"
+                "\t\t_locale_check_elapsed += delta\n"
+                "\t\tif _locale_check_elapsed >= 2.0:\n"
+                "\t\t\t_locale_check_elapsed = 0.0\n"
+                '\t\t\tif TranslationServer.get_locale() != "ar":\n'
+                "\t\t\t\t_reapply_all()\n\n"
                 "func _on_node_added(node):\n"
-                "\t_apply_node(node)\n\n"
+                "\t_apply_node(node)\n"
+                "\tif node is Control and _pending_nodes.size() < 512:\n"
+                "\t\t_pending_nodes.append(node)\n\n"
                 "func _apply_tree(root):\n"
                 "\tif root == null or not is_instance_valid(root):\n"
                 "\t\treturn\n"
@@ -818,7 +863,10 @@ class GodotInjector:
                 "\t\t\t\t\t_ensure_dynamic_font_arabic(cur_f)\n"
                 "\t\t\t\telif cur_f is BitmapFont and _ar_font != null:\n"
                 "\t\t\t\t\tnode.add_font_override(slot, _ar_font)\n"
-                "\t\tif not (node is LineEdit or node is TextEdit):\n"
+                "\t\tvar _auto_tr = true\n"
+                '\t\tif "auto_translate" in node:\n'
+                '\t\t\t_auto_tr = bool(node.get("auto_translate"))\n'
+                "\t\tif not (node is LineEdit or node is TextEdit) and _auto_tr:\n"
                 "\t\t\tif node is Label or node is Button or node is RichTextLabel:\n"
                 '\t\t\t\tvar _cur_t = node.get("text")\n'
                 '\t\t\t\tif typeof(_cur_t) == TYPE_STRING and _cur_t != "":\n'
@@ -1075,6 +1123,10 @@ class GodotInjector:
                 "var _ar_font: Font = null\n"
                 "var _patched_font_refs: Array = []\n"
                 "var _loaded_translations: Array = []\n"
+                "var _fonts_patched: bool = false\n"
+                "var _pending_nodes: Array = []\n"
+                "var _pending_elapsed: float = 0.0\n"
+                "var _locale_check_elapsed: float = 0.0\n"
                 "var _guard_elapsed: float = 0.0\n"
                 "var _guard_total: float = 0.0\n\n"
                 "func _find_patch_pck() -> String:\n"
@@ -1161,6 +1213,7 @@ class GodotInjector:
                 "\tf.close()\n"
                 "\tvar tr_obj: Translation = Translation.new()\n"
                 '\ttr_obj.locale = "ar"\n'
+                '\tvar cur_ctx: String = ""\n'
                 '\tvar cur_id: String = ""\n'
                 '\tvar cur_str: String = ""\n'
                 "\tvar mode: int = 0\n"
@@ -1168,34 +1221,65 @@ class GodotInjector:
                 '\tfor raw_ln in text.split("\\n"):\n'
                 "\t\tvar ln: String = raw_ln.strip_edges()\n"
                 '\t\tif ln == "" or ln.begins_with("#"):\n'
-                '\t\t\tif mode == 2 and cur_id != "" and cur_str != "":\n'
-                "\t\t\t\ttr_obj.add_message(cur_id, cur_str)\n"
+                '\t\t\tif cur_id != "" and cur_str != "":\n'
+                '\t\t\t\tif cur_ctx != "":\n'
+                "\t\t\t\t\ttr_obj.add_message(cur_id, cur_str, cur_ctx)\n"
+                "\t\t\t\telse:\n"
+                "\t\t\t\t\ttr_obj.add_message(cur_id, cur_str)\n"
                 "\t\t\t\tcount += 1\n"
+                '\t\t\tcur_ctx = ""\n'
                 '\t\t\tcur_id = ""\n'
                 '\t\t\tcur_str = ""\n'
                 "\t\t\tmode = 0\n"
-                '\t\telif ln.begins_with("msgid "):\n'
-                '\t\t\tif mode == 2 and cur_id != "" and cur_str != "":\n'
-                "\t\t\t\ttr_obj.add_message(cur_id, cur_str)\n"
+                '\t\telif ln.begins_with("msgctxt "):\n'
+                '\t\t\tif cur_id != "" and cur_str != "":\n'
+                '\t\t\t\tif cur_ctx != "":\n'
+                "\t\t\t\t\ttr_obj.add_message(cur_id, cur_str, cur_ctx)\n"
+                "\t\t\t\telse:\n"
+                "\t\t\t\t\ttr_obj.add_message(cur_id, cur_str)\n"
                 "\t\t\t\tcount += 1\n"
+                "\t\t\tvar q1c: int = ln.find('\"')\n"
+                "\t\t\tvar q2c: int = ln.rfind('\"')\n"
+                '\t\t\tcur_ctx = _unescape_po_str(ln.substr(q1c + 1, q2c - q1c - 1)) if (q1c >= 0 and q2c > q1c) else ""\n'
+                '\t\t\tcur_id = ""\n'
+                '\t\t\tcur_str = ""\n'
+                "\t\t\tmode = 3\n"
+                '\t\telif ln.begins_with("msgid "):\n'
+                "\t\t\tif mode != 3:\n"
+                '\t\t\t\tif cur_id != "" and cur_str != "":\n'
+                '\t\t\t\t\tif cur_ctx != "":\n'
+                "\t\t\t\t\t\ttr_obj.add_message(cur_id, cur_str, cur_ctx)\n"
+                "\t\t\t\t\telse:\n"
+                "\t\t\t\t\t\ttr_obj.add_message(cur_id, cur_str)\n"
+                "\t\t\t\t\tcount += 1\n"
+                '\t\t\t\tcur_ctx = ""\n'
                 "\t\t\tvar q1: int = ln.find('\"')\n"
                 "\t\t\tvar q2: int = ln.rfind('\"')\n"
                 '\t\t\tcur_id = _unescape_po_str(ln.substr(q1 + 1, q2 - q1 - 1)) if (q1 >= 0 and q2 > q1) else ""\n'
                 '\t\t\tcur_str = ""\n'
                 "\t\t\tmode = 1\n"
-                '\t\telif ln.begins_with("msgstr "):\n'
+                '\t\telif ln.begins_with("msgid_plural "):\n'
+                "\t\t\tmode = 4\n"
+                '\t\telif ln.begins_with("msgstr ") or ln.begins_with("msgstr[0] "):\n'
                 "\t\t\tvar q1: int = ln.find('\"')\n"
                 "\t\t\tvar q2: int = ln.rfind('\"')\n"
                 '\t\t\tcur_str = _unescape_po_str(ln.substr(q1 + 1, q2 - q1 - 1)) if (q1 >= 0 and q2 > q1) else ""\n'
                 "\t\t\tmode = 2\n"
+                '\t\telif ln.begins_with("msgstr["):\n'
+                "\t\t\tmode = 4\n"
                 "\t\telif ln.begins_with('\"') and ln.ends_with('\"') and ln.length() >= 2:\n"
                 "\t\t\tvar seg: String = _unescape_po_str(ln.substr(1, ln.length() - 2))\n"
                 "\t\t\tif mode == 1:\n"
                 "\t\t\t\tcur_id += seg\n"
                 "\t\t\telif mode == 2:\n"
                 "\t\t\t\tcur_str += seg\n"
-                '\tif mode == 2 and cur_id != "" and cur_str != "":\n'
-                "\t\ttr_obj.add_message(cur_id, cur_str)\n"
+                "\t\t\telif mode == 3:\n"
+                "\t\t\t\tcur_ctx += seg\n"
+                '\tif cur_id != "" and cur_str != "":\n'
+                '\t\tif cur_ctx != "":\n'
+                "\t\t\ttr_obj.add_message(cur_id, cur_str, cur_ctx)\n"
+                "\t\telse:\n"
+                "\t\t\ttr_obj.add_message(cur_id, cur_str)\n"
                 "\t\tcount += 1\n"
                 "\treturn tr_obj if count > 0 else null\n\n"
                 "func _reload_translations() -> void:\n"
@@ -1236,6 +1320,9 @@ class GodotInjector:
                 "\t\t\t\tif not theme_res.has_method(\"has_font\") or theme_res.has_font(fn, t):\n"
                 "\t\t\t\t\t_ensure_font_arabic(theme_res.get_font(fn, t))\n\n"
                 "func _patch_cached_fonts() -> void:\n"
+                "\tif _fonts_patched:\n"
+                "\t\treturn\n"
+                "\t_fonts_patched = true\n"
                 "\tif _ar_font is Font:\n"
                 '\t\tvar _tdb = Engine.get_singleton("ThemeDB") if Engine.has_singleton("ThemeDB") else null\n'
                 "\t\tif _tdb != null:\n"
@@ -1250,6 +1337,12 @@ class GodotInjector:
                 "\t\t\t\t_ensure_font_arabic(fb_f)\n"
                 "\t\t\telse:\n"
                 '\t\t\t\t_tdb.set("fallback_font", _ar_font)\n'
+                "\t\telse:\n"
+                '\t\t\tvar _proj_theme_path: String = str(ProjectSettings.get_setting("gui/theme/custom", ""))\n'
+                '\t\t\tif _proj_theme_path != "" and ResourceLoader.exists(_proj_theme_path):\n'
+                "\t\t\t\tvar _pt_res = ResourceLoader.load(_proj_theme_path)\n"
+                "\t\t\t\tif _pt_res is Theme:\n"
+                "\t\t\t\t\t_patch_theme_fonts(_pt_res)\n"
                 "\t\tfor fp in _FONT_DATA_PATHS + _DYNAMIC_FONT_PATHS:\n"
                 "\t\t\tif ResourceLoader.exists(fp):\n"
                 "\t\t\t\tvar f = ResourceLoader.load(fp)\n"
@@ -1266,11 +1359,13 @@ class GodotInjector:
                 "\tif get_tree() != null and get_tree().root != null:\n"
                 "\t\t_apply_tree(get_tree().root)\n\n"
                 "func _on_lang_changed(_a = null, _b = null) -> void:\n"
+                "\t_fonts_patched = false\n"
                 '\tcall_deferred("_reapply_all")\n\n'
                 "func _ready() -> void:\n"
                 '\tTranslationServer.set_locale("ar")\n'
                 "\t_load_arabic_fonts()\n"
                 "\t_reload_translations()\n"
+                "\t_fonts_patched = false\n"
                 "\t_patch_cached_fonts()\n"
                 f"{theme_patch_g4}"
                 "\tget_tree().node_added.connect(_on_node_added)\n"
@@ -1284,16 +1379,38 @@ class GodotInjector:
                 '\tcall_deferred("_reapply_all")\n\n'
                 "func _exit_tree() -> void:\n"
                 "\t_patched_font_refs.clear()\n"
-                "\t_loaded_translations.clear()\n\n"
+                "\t_loaded_translations.clear()\n"
+                "\t_pending_nodes.clear()\n\n"
+                "func _flush_pending_nodes() -> void:\n"
+                "\tif _pending_nodes.is_empty():\n"
+                "\t\treturn\n"
+                "\tvar batch: Array = _pending_nodes.duplicate()\n"
+                "\t_pending_nodes.clear()\n"
+                "\tfor n in batch:\n"
+                "\t\tif is_instance_valid(n):\n"
+                "\t\t\t_apply_node(n)\n\n"
                 "func _process(delta: float) -> void:\n"
-                "\t_guard_total += delta\n"
-                "\t_guard_elapsed += delta\n"
-                "\tvar _interval: float = 0.25 if _guard_total < 5.0 else 1.5\n"
-                "\tif _guard_elapsed >= _interval:\n"
-                "\t\t_guard_elapsed = 0.0\n"
-                "\t\t_reapply_all()\n\n"
+                "\tif not _pending_nodes.is_empty():\n"
+                "\t\t_pending_elapsed += delta\n"
+                "\t\tif _pending_elapsed >= 0.15:\n"
+                "\t\t\t_pending_elapsed = 0.0\n"
+                "\t\t\t_flush_pending_nodes()\n"
+                "\tif _guard_total < 4.0:\n"
+                "\t\t_guard_total += delta\n"
+                "\t\t_guard_elapsed += delta\n"
+                "\t\tif _guard_elapsed >= 0.5:\n"
+                "\t\t\t_guard_elapsed = 0.0\n"
+                "\t\t\t_reapply_all()\n"
+                "\telse:\n"
+                "\t\t_locale_check_elapsed += delta\n"
+                "\t\tif _locale_check_elapsed >= 2.0:\n"
+                "\t\t\t_locale_check_elapsed = 0.0\n"
+                '\t\t\tif TranslationServer.get_locale() != "ar":\n'
+                "\t\t\t\t_reapply_all()\n\n"
                 "func _on_node_added(node: Node) -> void:\n"
-                "\t_apply_node(node)\n\n"
+                "\t_apply_node(node)\n"
+                "\tif node is Control and _pending_nodes.size() < 512:\n"
+                "\t\t_pending_nodes.append(node)\n\n"
                 "func _apply_tree(root: Node) -> void:\n"
                 "\tif root == null or not is_instance_valid(root):\n"
                 "\t\treturn\n"
@@ -1317,13 +1434,15 @@ class GodotInjector:
                 "\t\t\t\t\telif node.has_theme_font_override(slot):\n"
                 "\t\t\t\t\t\tnode.add_theme_font_override(slot, _ar_font)\n"
                 "\t\tvar _is_editable: bool = (node is LineEdit or node is TextEdit)\n"
-                "\t\tvar _is_display_ctrl: bool = (node is Label or node is Button or node is RichTextLabel)\n"
+                "\t\tvar _is_display_ctrl: bool = (node is Label or node is Button or node is RichTextLabel or node is LinkButton)\n"
                 "\t\tvar _auto_tr: bool = true\n"
                 '\t\tif node.has_method("can_auto_translate"):\n'
                 "\t\t\t_auto_tr = node.can_auto_translate()\n"
+                '\t\telif "auto_translate_mode" in node:\n'
+                '\t\t\t_auto_tr = int(node.get("auto_translate_mode")) != 2\n'
                 '\t\telif "auto_translate" in node:\n'
                 '\t\t\t_auto_tr = bool(node.get("auto_translate"))\n'
-                '\t\tif not _is_editable and (not _auto_tr or _is_display_ctrl) and "text" in node:\n'
+                '\t\tif not _is_editable and _auto_tr and _is_display_ctrl and "text" in node:\n'
                 '\t\t\tvar _cur_t = node.get("text")\n'
                 '\t\t\tif _cur_t is String and _cur_t != "":\n'
                 "\t\t\t\tvar _xlated: String = TranslationServer.translate(_cur_t)\n"
@@ -1498,6 +1617,7 @@ class GodotInjector:
                 pck_font_paths=[],
                 pck_dynamic_font_tres_paths=[],
                 has_game_autoloads=has_game_autoloads,
+                translation_res_paths=translation_res_paths,
             )
             if not translation_res_paths and not autoload_res_path:
                 return InjectionResult(
@@ -1559,6 +1679,7 @@ class GodotInjector:
             pck_font_paths=pck_font_paths,
             pck_dynamic_font_tres_paths=pck_dyn_fonts,
             has_game_autoloads=has_game_autoloads,
+            translation_res_paths=translation_res_paths,
         )
         cfg_path = self._upsert_override_cfg(
             engine,
@@ -1623,6 +1744,7 @@ class GodotInjector:
             )
 
         raw_font_res_path = f"res://{ARABIC_DIR_NAME}/{os.path.basename(dst_font)}"
+        translation_res_paths = _collect_translation_res_paths(engine)
         autoload_res_path = self._deploy_runtime_autoload(
             engine,
             font_res_path=font_res_path,
@@ -1631,11 +1753,11 @@ class GodotInjector:
             pck_font_paths=pck_font_paths,
             pck_dynamic_font_tres_paths=pck_dyn_fonts,
             has_game_autoloads=has_game_autoloads,
+            translation_res_paths=translation_res_paths,
         )
 
         cfg_path = os.path.join(os.path.abspath(engine.game_dir), OVERRIDE_FILENAME)
         cfg_exists = os.path.isfile(cfg_path)
-        translation_res_paths = _collect_translation_res_paths(engine)
         cfg_path = self._upsert_override_cfg(
             engine,
             font_res_path=font_res_path,

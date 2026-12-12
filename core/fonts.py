@@ -3,7 +3,10 @@
 
 from dataclasses import dataclass
 import os
+import struct
 from typing import Dict, List, Optional, Tuple
+
+from core.backup import atomic_copy_file, atomic_write_bytes
 
 
 @dataclass(frozen=True)
@@ -216,3 +219,147 @@ def resolve_arabic_font_weights(
                 weights[key] = cand
 
     return weights
+
+
+_SFNT_MAGICS = (b"\x00\x01\x00\x00", b"true", b"OTTO")
+
+
+def _sfnt_table_checksum(data: bytes) -> int:
+    """حساب مجموع تدقيق SFNT القياسي (Big-Endian 32-bit word sum)."""
+    rem = len(data) % 4
+    if rem:
+        data = data + (b"\x00" * (4 - rem))
+    total = 0
+    for (word,) in struct.iter_unpack(">I", data):
+        total = (total + word) & 0xFFFFFFFF
+    return total
+
+
+def normalize_ttf_vertical_metrics_bytes(
+    font_bytes: bytes,
+    max_line_height_ratio: float = 1.30,
+    max_ascender_ratio: float = 0.95,
+    max_descender_ratio: float = 0.35,
+) -> bytes:
+    """تطبيع مقاييس الارتفاع العمودي (hhea / OS/2) في ملف TTF/OTF مع إعادة حساب Checksum."""
+    if not font_bytes or len(font_bytes) < 12 or font_bytes[:4] not in _SFNT_MAGICS:
+        return font_bytes
+
+    num_tables = struct.unpack_from(">H", font_bytes, 4)[0]
+    if num_tables <= 0 or 12 + num_tables * 16 > len(font_bytes):
+        return font_bytes
+
+    tables: Dict[bytes, Tuple[int, int, int]] = {}
+    for idx in range(num_tables):
+        rec_off = 12 + idx * 16
+        tag = font_bytes[rec_off : rec_off + 4]
+        _chk, tbl_off, tbl_len = struct.unpack_from(">III", font_bytes, rec_off + 4)
+        if tbl_off + tbl_len > len(font_bytes):
+            return font_bytes
+        tables[tag] = (rec_off, tbl_off, tbl_len)
+
+    if b"head" not in tables or b"hhea" not in tables:
+        return font_bytes
+    head_rec, head_off, head_len = tables[b"head"]
+    hhea_rec, hhea_off, hhea_len = tables[b"hhea"]
+    if head_len < 54 or hhea_len < 10:
+        return font_bytes
+
+    upem = struct.unpack_from(">H", font_bytes, head_off + 18)[0]
+    if upem <= 0:
+        return font_bytes
+
+    max_asc = max(1, int(round(upem * max_ascender_ratio)))
+    max_desc = max(1, int(round(upem * max_descender_ratio)))
+    max_lh = max(1, int(round(upem * max_line_height_ratio)))
+
+    def _clamp_pair(asc: int, desc: int, gap: int) -> Tuple[int, int, int]:
+        n_asc = min(asc, max_asc)
+        n_desc = max(desc, -max_desc) if desc <= 0 else 0
+        n_gap = max(0, gap)
+        if n_asc - n_desc + n_gap > max_lh:
+            n_gap = max(0, max_lh - (n_asc - n_desc))
+            if n_asc - n_desc > max_lh:
+                span = max(1, n_asc - n_desc)
+                scale = max_lh / float(span)
+                n_asc = max(1, int(round(n_asc * scale)))
+                n_desc = -(max_lh - n_asc)
+                n_gap = 0
+        return n_asc, n_desc, n_gap
+
+    buf = bytearray(font_bytes)
+    changed = False
+
+    hhea_asc, hhea_desc, hhea_gap = struct.unpack_from(">hhh", buf, hhea_off + 4)
+    n_hhea_asc, n_hhea_desc, n_hhea_gap = _clamp_pair(hhea_asc, hhea_desc, hhea_gap)
+    if (n_hhea_asc, n_hhea_desc, n_hhea_gap) != (hhea_asc, hhea_desc, hhea_gap):
+        struct.pack_into(">hhh", buf, hhea_off + 4, n_hhea_asc, n_hhea_desc, n_hhea_gap)
+        changed = True
+
+    if b"OS/2" in tables:
+        os2_rec, os2_off, os2_len = tables[b"OS/2"]
+        if os2_len >= 78:
+            typo_asc, typo_desc, typo_gap, win_asc, win_desc = struct.unpack_from(
+                ">hhhHH", buf, os2_off + 68
+            )
+            n_typo_asc, n_typo_desc, n_typo_gap = _clamp_pair(
+                typo_asc, typo_desc, typo_gap
+            )
+            n_win_asc = min(win_asc, max_asc)
+            n_win_desc = min(win_desc, max_desc)
+            if n_win_asc + n_win_desc > max_lh:
+                span_w = max(1, n_win_asc + n_win_desc)
+                scale_w = max_lh / float(span_w)
+                n_win_asc = max(1, int(round(n_win_asc * scale_w)))
+                n_win_desc = max(0, max_lh - n_win_asc)
+            if (n_typo_asc, n_typo_desc, n_typo_gap, n_win_asc, n_win_desc) != (
+                typo_asc,
+                typo_desc,
+                typo_gap,
+                win_asc,
+                win_desc,
+            ):
+                struct.pack_into(
+                    ">hhhHH",
+                    buf,
+                    os2_off + 68,
+                    n_typo_asc,
+                    n_typo_desc,
+                    n_typo_gap,
+                    n_win_asc,
+                    n_win_desc,
+                )
+                changed = True
+                os2_chk = _sfnt_table_checksum(bytes(buf[os2_off : os2_off + os2_len]))
+                struct.pack_into(">I", buf, os2_rec + 4, os2_chk)
+
+    if not changed:
+        return font_bytes
+
+    hhea_chk = _sfnt_table_checksum(bytes(buf[hhea_off : hhea_off + hhea_len]))
+    struct.pack_into(">I", buf, hhea_rec + 4, hhea_chk)
+
+    struct.pack_into(">I", buf, head_off + 8, 0)
+    head_chk = _sfnt_table_checksum(bytes(buf[head_off : head_off + head_len]))
+    struct.pack_into(">I", buf, head_rec + 4, head_chk)
+
+    whole_sum = _sfnt_table_checksum(bytes(buf))
+    adj = (0xB1B0AFBA - whole_sum) & 0xFFFFFFFF
+    struct.pack_into(">I", buf, head_off + 8, adj)
+    return bytes(buf)
+
+
+def deploy_normalized_arabic_font(
+    src_path: str,
+    dst_path: str,
+    normalize_metrics: bool = True,
+) -> None:
+    """نشر ملف الخط العربي ذرياً مع تطبيع مقاييس الارتفاع العمودي في نسخه المنسوخة."""
+    ext = os.path.splitext(src_path or "")[1].lower()
+    if normalize_metrics and ext in (".ttf", ".otf"):
+        with open(src_path, "rb") as f:
+            raw = f.read()
+        patched = normalize_ttf_vertical_metrics_bytes(raw)
+        atomic_write_bytes(dst_path, patched)
+        return
+    atomic_copy_file(src_path, dst_path)

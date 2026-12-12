@@ -3063,6 +3063,7 @@ namespace ArabicTranslatorRuntime
                         }
                         if (string.Equals(label, "UGUI", StringComparison.Ordinal))
                         {
+                            EnsureUguiArabicVerticalOverflow(comp);
                             string wrappedUgui;
                             if (TryWrapUguiText(comp, effectiveText, out wrappedUgui) && !string.Equals(wrappedUgui, textChanged ? effectiveText : curText, StringComparison.Ordinal))
                             {
@@ -3499,6 +3500,74 @@ namespace ArabicTranslatorRuntime
         private static FieldInfo _tgsHorizOvField;
         private static object _tgsOverflowEnum;
         private static object _uguiZeroVec2;
+
+        private static bool _uguiVertInit;
+        private static PropertyInfo _uguiVertOvProp;
+        private static PropertyInfo _uguiFontSizeProp;
+        private static PropertyInfo _uguiVertRtProp;
+        private static object _uguiVertOverflowEnum;
+
+        internal static void EnsureUguiArabicVerticalOverflow(object comp)
+        {
+            if (comp == null)
+            {
+                return;
+            }
+            try
+            {
+                if (!_uguiVertInit)
+                {
+                    Type tType = GetUguiTextType();
+                    if (tType != null)
+                    {
+                        _uguiVertInit = true;
+                        _uguiVertOvProp = tType.GetProperty("verticalOverflow", BindingFlags.Public | BindingFlags.Instance);
+                        _uguiFontSizeProp = tType.GetProperty("fontSize", BindingFlags.Public | BindingFlags.Instance);
+                        _uguiVertRtProp = tType.GetProperty("rectTransform", BindingFlags.Public | BindingFlags.Instance);
+                        if (_uguiVertOvProp != null && _uguiVertOvProp.PropertyType.IsEnum)
+                        {
+                            _uguiVertOverflowEnum = Enum.ToObject(_uguiVertOvProp.PropertyType, 1);
+                        }
+                    }
+                }
+                if (_uguiVertOvProp == null || _uguiVertOverflowEnum == null)
+                {
+                    return;
+                }
+                object curVo = _uguiVertOvProp.GetValue(comp, null);
+                if (curVo == null || Convert.ToInt32(curVo) != 0)
+                {
+                    return;
+                }
+                float rectH = 0f;
+                if (_uguiVertRtProp != null)
+                {
+                    object rtObj = _uguiVertRtProp.GetValue(comp, null);
+                    object rectObj = RuntimeOverrideReflection.GetMemberValue(rtObj, "rect");
+                    object hObj = RuntimeOverrideReflection.GetMemberValue(rectObj, "height");
+                    if (hObj is float)
+                    {
+                        rectH = (float)hObj;
+                    }
+                }
+                float fontSize = 14f;
+                if (_uguiFontSizeProp != null)
+                {
+                    object fsObj = _uguiFontSizeProp.GetValue(comp, null);
+                    if (fsObj != null)
+                    {
+                        fontSize = Convert.ToSingle(fsObj);
+                    }
+                }
+                if (rectH <= 0f || rectH < fontSize * 1.65f)
+                {
+                    _uguiVertOvProp.SetValue(comp, _uguiVertOverflowEnum, null);
+                }
+            }
+            catch
+            {
+            }
+        }
 
         internal static bool TryWrapUguiText(object comp, string text, out string wrapped)
         {
@@ -5104,6 +5173,7 @@ namespace ArabicTranslatorRuntime
                             }
                         }
                     }
+                    ArabicFontInjector.EnsureUguiArabicVerticalOverflow(self);
                     string wrapped;
                     if (ArabicFontInjector.TryWrapUguiText(self, finalValue, out wrapped))
                     {

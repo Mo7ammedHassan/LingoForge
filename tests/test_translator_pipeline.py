@@ -3697,7 +3697,10 @@ class RpgMakerArabicDialogueFixTests(unittest.TestCase):
                 return json.loads(proc.stdout)
 
             mv = run("mv")
-            texts = [t.replace("\u202b", "").replace("\u202c", "") for t, _ in mv["draws"]]
+            texts = [
+                t.replace("\u202a", "").replace("\u202b", "").replace("\u202c", "")
+                for t, _ in mv["draws"]
+            ]
             # الكلمات العربية تُرسم كاملة (لا حروف منفردة) والسطر الإنجليزي يبقى حرفاً حرفاً كالأصل
             self.assertIn("مرحبا ", texts)
             self.assertIn("بك ", texts)

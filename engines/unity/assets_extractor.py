@@ -221,6 +221,90 @@ def _read_aligned_bytes(
     return raw, aligned_next
 
 
+def _decompress_zlib_bounded(
+    raw_bytes: bytes, wbits: int, max_bytes: int
+) -> Optional[bytes]:
+    if max_bytes <= 0 or not raw_bytes:
+        return None
+    try:
+        decomp = zlib.decompressobj(wbits)
+        out_chunks: List[bytes] = []
+        total = 0
+        step = 65536
+        for pos in range(0, len(raw_bytes), step):
+            chunk = raw_bytes[pos : pos + step]
+            while chunk:
+                piece = decomp.decompress(chunk, max_bytes - total + 1)
+                total += len(piece)
+                if total > max_bytes:
+                    return None
+                if piece:
+                    out_chunks.append(piece)
+                chunk = decomp.unconsumed_tail
+        tail = decomp.flush(max_bytes - total + 1)
+        total += len(tail)
+        if total > max_bytes:
+            return None
+        if tail:
+            out_chunks.append(tail)
+        if wbits == zlib.MAX_WBITS and not decomp.eof:
+            return None
+        return b"".join(out_chunks)
+    except Exception:
+        return None
+
+
+def _decompress_gzip_bounded(raw_bytes: bytes, max_bytes: int) -> Optional[bytes]:
+    if max_bytes <= 0 or not raw_bytes:
+        return None
+    try:
+        out_chunks: List[bytes] = []
+        total = 0
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as gz:
+            while True:
+                to_read = min(65536, max_bytes - total + 1)
+                piece = gz.read(to_read)
+                if not piece:
+                    break
+                total += len(piece)
+                if total > max_bytes:
+                    return None
+                out_chunks.append(piece)
+        return b"".join(out_chunks)
+    except Exception:
+        return None
+
+
+def _decompress_lzma_bounded(raw_bytes: bytes, max_bytes: int) -> Optional[bytes]:
+    if max_bytes <= 0 or not raw_bytes:
+        return None
+    try:
+        decomp = lzma.LZMADecompressor()
+        out_chunks: List[bytes] = []
+        total = 0
+        step = 65536
+        for pos in range(0, len(raw_bytes), step):
+            chunk = raw_bytes[pos : pos + step]
+            piece = decomp.decompress(chunk, max_bytes - total + 1)
+            total += len(piece)
+            if total > max_bytes:
+                return None
+            if piece:
+                out_chunks.append(piece)
+            while not decomp.needs_input and not decomp.eof:
+                piece = decomp.decompress(b"", max_bytes - total + 1)
+                total += len(piece)
+                if total > max_bytes:
+                    return None
+                if piece:
+                    out_chunks.append(piece)
+                elif not decomp.needs_input and not decomp.eof:
+                    break
+        return b"".join(out_chunks)
+    except Exception:
+        return None
+
+
 def decode_compressed_or_encoded_payload(raw_bytes: bytes, depth: int = 0) -> Optional[str]:
     """فك ضغط/تغليف الحزم القياسية الشائعة (GZip / Zlib / Deflate / Base64) وإرجاع النص المهيكل."""
     if not raw_bytes or depth > 2 or len(raw_bytes) > MAX_SCRIPT_LEN:
@@ -229,16 +313,10 @@ def decode_compressed_or_encoded_payload(raw_bytes: bytes, depth: int = 0) -> Op
     decompressed: Optional[bytes] = None
     # 1) GZip
     if raw_bytes.startswith(b"\x1f\x8b\x08"):
-        try:
-            decompressed = gzip.decompress(raw_bytes)
-        except Exception:
-            decompressed = None
+        decompressed = _decompress_gzip_bounded(raw_bytes, MAX_SCRIPT_LEN)
     # 2) Zlib
     elif len(raw_bytes) >= 6 and raw_bytes[0] == 0x78 and raw_bytes[1] in (0x01, 0x5E, 0x9C, 0xDA):
-        try:
-            decompressed = zlib.decompress(raw_bytes)
-        except Exception:
-            decompressed = None
+        decompressed = _decompress_zlib_bounded(raw_bytes, zlib.MAX_WBITS, MAX_SCRIPT_LEN)
 
     if decompressed is not None and len(decompressed) <= MAX_SCRIPT_LEN:
         try:
@@ -273,14 +351,14 @@ def decode_compressed_or_encoded_payload(raw_bytes: bytes, depth: int = 0) -> Op
 
     # 4) Raw Deflate كخيار احتياطي أخير إذا أنتج نصاً مهيكلاً نظيفاً
     if decompressed is None and len(raw_bytes) >= 8:
-        try:
-            raw_def = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
-            if raw_def and len(raw_def) <= MAX_SCRIPT_LEN:
+        raw_def = _decompress_zlib_bounded(raw_bytes, -zlib.MAX_WBITS, MAX_SCRIPT_LEN)
+        if raw_def and len(raw_def) <= MAX_SCRIPT_LEN:
+            try:
                 text = raw_def.decode("utf-8-sig")
                 if _looks_like_structured_text(text):
                     return text
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     return None
 
@@ -1364,11 +1442,13 @@ def _decode_unityfs_blocks_and_nodes(
     if info_comp == 0:
         info = info_raw
     elif info_comp in (2, 3):
+        if u_info_sz <= 0 or u_info_sz > MAX_ASSET_READ_BYTES:
+            return None
         info = lz4_decompress_block(info_raw, u_info_sz)
     elif info_comp == 1:
-        try:
-            info = lzma.decompress(info_raw)
-        except lzma.LZMAError:
+        info_cap = min(u_info_sz, MAX_ASSET_READ_BYTES) if u_info_sz > 0 else MAX_ASSET_READ_BYTES
+        info = _decompress_lzma_bounded(info_raw, info_cap)
+        if info is None:
             return None
     else:
         return None
@@ -1457,13 +1537,17 @@ def _assemble_unityfs_nodes(
                 if comp_t == 0:
                     dec = raw_blk
                 elif comp_t in (2, 3):
-                    dec = lz4_decompress_block(raw_blk, b_u_sz)
-                elif comp_t == 1:
-                    try:
-                        dec = lzma.decompress(raw_blk)
-                    except lzma.LZMAError:
+                    if b_u_sz <= 0 or b_u_sz > MAX_ASSET_READ_BYTES:
                         failed = True
                         break
+                    dec = lz4_decompress_block(raw_blk, b_u_sz)
+                elif comp_t == 1:
+                    blk_cap = min(b_u_sz, MAX_ASSET_READ_BYTES) if b_u_sz > 0 else MAX_ASSET_READ_BYTES
+                    dec_opt = _decompress_lzma_bounded(raw_blk, blk_cap)
+                    if dec_opt is None:
+                        failed = True
+                        break
+                    dec = dec_opt
                 else:
                     failed = True
                     break

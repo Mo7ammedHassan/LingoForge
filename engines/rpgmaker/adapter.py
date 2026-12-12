@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """محوّل محرك RPG Maker MV / MZ الكامل عبر GameEngineAdapter."""
 
+import os
 from typing import List, Optional, Tuple
 
 from core.models import CandidateFile, EngineInfo, InjectionResult
@@ -61,7 +62,11 @@ class RPGMakerAdapter(GameEngineAdapter):
         value: str,
     ) -> bool:
         raw_data = getattr(doc, "raw_data", None)
-        return is_translatable_entry_in_data(raw_data, path_tuple, key, value)
+        file_path = getattr(doc, "file_path", None) or ""
+        fname = os.path.basename(file_path) if file_path else None
+        return is_translatable_entry_in_data(
+            raw_data, path_tuple, key, value, filename=fname
+        )
 
     def inject(
         self,

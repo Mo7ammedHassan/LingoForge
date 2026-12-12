@@ -3,7 +3,7 @@
 
 import os
 import re
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from core.backup import is_file_likely_arabic
 from core.models import CandidateFile, EngineInfo
@@ -99,6 +99,8 @@ IGNORED_KEY_PREFIXES = (
 
 EVENT_EDITOR_NAME_RE = re.compile(r"(?:^|\.)events\.\d+\.name$", re.IGNORECASE)
 PARAM_OBJECT_NAME_RE = re.compile(r"\.parameters\.\d+\.name$", re.IGNORECASE)
+ROOT_INDEX_NAME_RE = re.compile(r"^\d+\.name$", re.IGNORECASE)
+EDITOR_ONLY_NAME_FILES = frozenset({"commonevents.json", "mapinfos.json"})
 
 ASSET_EXT_RE = re.compile(
     r"\.(?:png|jpe?g|webp|gif|bmp|ogg|m4a|wav|mp3|webm|mp4|js|json|css|html?|ttf|otf|woff2?)$",
@@ -160,10 +162,27 @@ def is_translatable_entry_in_data(
     path_tuple: tuple,
     key: str,
     value: str,
+    filename: Optional[str] = None,
 ) -> bool:
     """التحقق من قابلية الترجمة مع فحص رمز أمر الحدث (code) في RPG Maker MV/MZ."""
     if not is_translatable_value(key, value):
         return False
+
+    key_lower = key.lower()
+    if ROOT_INDEX_NAME_RE.match(key_lower) or (
+        len(path_tuple) == 2 and str(path_tuple[1]).lower() == "name"
+    ):
+        if filename and os.path.basename(filename).lower() in EDITOR_ONLY_NAME_FILES:
+            return False
+        if isinstance(raw_data, list) and isinstance(path_tuple[0], int):
+            idx = path_tuple[0]
+            if 0 <= idx < len(raw_data):
+                entry_obj = raw_data[idx]
+                if isinstance(entry_obj, dict) and (
+                    isinstance(entry_obj.get("list"), list)
+                    or ("parentId" in entry_obj and "order" in entry_obj)
+                ):
+                    return False
 
     if "parameters" not in path_tuple or raw_data is None:
         return True
@@ -254,7 +273,9 @@ class RPGMakerLanguageScanner:
                 translatable_entries = sum(
                     1
                     for path_tuple, flat_key, val in flat_items
-                    if is_translatable_entry_in_data(raw_data, path_tuple, flat_key, val)
+                    if is_translatable_entry_in_data(
+                        raw_data, path_tuple, flat_key, val, filename=fname
+                    )
                 )
             score = _score_data_file(fname, translatable_entries)
             contains_arabic = is_file_likely_arabic(full_path)
