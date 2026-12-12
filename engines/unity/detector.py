@@ -100,13 +100,6 @@ def _detect_other_engine(game_dir: str) -> EngineInfo:
                 game_dir=abs_dir,
                 unsupported_reason="تم اكتشاف محرك Godot، وهو غير مدعوم في المرحلة الأولى (مخطط إضافته كـ Adapter لاحقاً).",
             )
-        if "renpy" in low_dirs:
-            return EngineInfo(
-                engine_name="Ren'Py",
-                supported=False,
-                game_dir=abs_dir,
-                unsupported_reason="تم اكتشاف محرك Ren'Py، وهو غير مدعوم في المرحلة الأولى (مخطط إضافته كـ Adapter لاحقاً).",
-            )
         if "rpgproject" in "".join(low_files) or ("www" in low_dirs and os.path.isdir(os.path.join(root, "www", "data"))):
             return EngineInfo(
                 engine_name="RPG Maker",

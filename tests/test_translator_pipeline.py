@@ -15444,6 +15444,2421 @@ class BundledArabicFontsAndSwitcherTests(unittest.TestCase):
                 root.destroy()
 
 
+class RenPySupportTests(unittest.TestCase):
+    """اختبارات الدعم الحقيقي الكامل لمحرك Ren'Py (6.99–8.4+ / RPA / RPYC / RPY / RTL / Rollback)."""
+
+    @staticmethod
+    def _exec_renpy_hook_script(hook_text: str, env: dict, run_none: bool = False) -> None:
+        """محاكاة تنفيذ كتل بايثون في Ren'Py بدقة (مع عزل النطاق في python hide)."""
+        import re as _re
+
+        hdr_re = _re.compile(
+            r"^(?:init(?:\s+-?\d+)?\s+python(?:\s+hide)?|translate\s+(?:arabic|None)\s+python)\s*:$"
+        )
+        py_blocks = []
+        cur_block = None
+        cur_indent = None
+        for raw_ln in hook_text.splitlines():
+            stripped = raw_ln.strip()
+            if hdr_re.match(stripped):
+                if cur_block is not None:
+                    py_blocks.append((cur_block[0], "\n".join(cur_block[1])))
+                cur_block = (stripped, [])
+                cur_indent = None
+                continue
+            if cur_block is not None:
+                if stripped and not raw_ln.startswith((" ", "\t")):
+                    py_blocks.append((cur_block[0], "\n".join(cur_block[1])))
+                    cur_block = None
+                else:
+                    if stripped and cur_indent is None:
+                        cur_indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+                    if cur_indent is not None and len(raw_ln) >= cur_indent:
+                        cur_block[1].append(raw_ln[cur_indent:])
+                    else:
+                        cur_block[1].append("")
+        if cur_block is not None:
+            py_blocks.append((cur_block[0], "\n".join(cur_block[1])))
+
+        for hdr, code in py_blocks:
+            is_none_block = hdr == "translate None python:"
+            if run_none and not is_none_block:
+                continue
+            if not run_none and is_none_block:
+                continue
+            compiled = compile(code, f"<renpy:{hdr}>", "exec")
+            if hdr.endswith("hide:"):
+                exec(compiled, env, {})
+            else:
+                exec(compiled, env)
+
+    def test_renpy_detection_versions_and_registry(self) -> None:
+        from engines.registry import detect_engine_adapter
+        from engines.renpy.adapter import RenPyAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Ren'Py 8.2+ (HarfBuzz + Python 3 + x64) + اختبار عدم وجود بقايا الوحدة القديمة
+            g8 = os.path.join(tmp, "Game8")
+            os.makedirs(os.path.join(g8, "game"))
+            os.makedirs(os.path.join(g8, "renpy", "text"))
+            os.makedirs(os.path.join(g8, "lib", "py3-windows-x86_64"))
+            with open(os.path.join(g8, "Game8.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(g8, "renpy", "vc_version.py"), "w", encoding="utf-8") as f:
+                f.write("version_tuple = (8, 2, 3, 24061702)\n")
+            with open(os.path.join(g8, "game", "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hello world!"\n')
+
+            adapter, eng = detect_engine_adapter(g8)
+            self.assertIsInstance(adapter, RenPyAdapter)
+            self.assertEqual(eng.engine_name, "Ren'Py")
+            self.assertTrue(eng.supported)
+            self.assertFalse(eng.requires_arabic_shaping)
+            self.assertEqual(eng.architecture, "x64")
+            self.assertIn("8.2.3", eng.scripting_backend)
+            self.assertIn("HarfBuzz RTL", eng.localization_systems)
+
+            # تحديد مجلد game/ الفرعي مباشرة يجب أن يرجع الجذر الصحيح
+            adapter_sub, eng_sub = detect_engine_adapter(os.path.join(g8, "game"))
+            self.assertIsInstance(adapter_sub, RenPyAdapter)
+            self.assertEqual(os.path.abspath(eng_sub.game_dir), os.path.abspath(g8))
+
+            # 2. Ren'Py 7.4 (FriBidi + Python 2 + x86)
+            g7 = os.path.join(tmp, "Game7")
+            os.makedirs(os.path.join(g7, "game"))
+            os.makedirs(os.path.join(g7, "renpy"))
+            os.makedirs(os.path.join(g7, "lib", "py2-windows-i686"))
+            with open(os.path.join(g7, "renpy", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("version_tuple = (7, 4, 11, 2266)\n")
+            with open(os.path.join(g7, "game", "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Old RenPy"\n')
+
+            adapter7, eng7 = detect_engine_adapter(g7)
+            self.assertIsInstance(adapter7, RenPyAdapter)
+            self.assertTrue(eng7.supported)
+            self.assertFalse(eng7.requires_arabic_shaping)
+            self.assertEqual(eng7.architecture, "x86")
+            self.assertIn("7.4.11", eng7.scripting_backend)
+            self.assertIn("FriBidi RTL", eng7.localization_systems)
+
+    def test_rpa_v2_and_v3_with_prefix_parsing_without_modifying_archive(self) -> None:
+        import pickle
+        import zlib
+        from core.backup import compute_sha256
+        from engines.renpy.rpa_parser import (
+            build_rpa_v2_bytes,
+            build_rpa_v3_bytes,
+            parse_rpa_index,
+            read_rpa_member,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p2 = os.path.join(tmp, "legacy.rpa")
+            raw_v2 = build_rpa_v2_bytes({"script.rpy": b'label start:\n    "From v2"\n'})
+            with open(p2, "wb") as f:
+                f.write(raw_v2)
+            arc2 = parse_rpa_index(p2)
+            self.assertIsNotNone(arc2)
+            assert arc2 is not None
+            self.assertEqual(arc2.version, "RPA-2.0")
+            self.assertEqual(
+                read_rpa_member(p2, arc2, "script.rpy"),
+                b'label start:\n    "From v2"\n',
+            )
+
+            p3 = os.path.join(tmp, "archive.rpa")
+            payload = b"RENPY RPC2" + b"\x00" * 24 + b"hello_rpyc_payload"
+            raw_v3 = build_rpa_v3_bytes(
+                {"sub/script.rpyc": payload, "fonts/Game.ttf": b"TTFDATA"},
+                key=0xCAFEBABE,
+                prefix_len=6,
+            )
+            with open(p3, "wb") as f:
+                f.write(raw_v3)
+            sha_before = compute_sha256(p3)
+
+            arc3 = parse_rpa_index(p3)
+            self.assertIsNotNone(arc3)
+            assert arc3 is not None
+            self.assertEqual(arc3.version, "RPA-3.0")
+            self.assertEqual(read_rpa_member(p3, arc3, "sub/script.rpyc"), payload)
+            self.assertEqual(read_rpa_member(p3, arc3, "fonts/Game.ttf"), b"TTFDATA")
+            self.assertEqual(compute_sha256(p3), sha_before)
+
+            # التحقق من رفض فهارس pickle الخبيثة في RPA بدون تنفيذها
+            marker = os.path.join(tmp, "pwned_rpa.txt")
+
+            class EvilRpa:
+                def __reduce__(self):
+                    return (os.system, (f"echo pwned > {marker}",))
+
+            evil_idx = zlib.compress(pickle.dumps(EvilRpa(), protocol=2))
+            bad_rpa = os.path.join(tmp, "evil.rpa")
+            hdr = f"RPA-3.0 {34:016x} {0:08x}\n".encode("ascii")
+            with open(bad_rpa, "wb") as f:
+                f.write(hdr + evil_idx)
+            self.assertIsNone(parse_rpa_index(bad_rpa))
+            self.assertFalse(os.path.exists(marker))
+
+    def test_rpyc_inert_ast_extraction_and_malicious_pickle_rejection(self) -> None:
+        import pickle
+        import struct
+        import zlib
+        from engines.renpy.rpyc_parser import (
+            RpycAstNode,
+            build_rpyc_v2_bytes,
+            extract_rpyc_entries,
+        )
+
+        say_node = RpycAstNode(
+            "renpy.ast",
+            "Say",
+            {
+                "who": "e",
+                "what": "Welcome to the academy!",
+                "identifier": "start_11223344",
+                "linenumber": 10,
+            },
+        )
+        tl_node = RpycAstNode(
+            "renpy.ast",
+            "Translate",
+            {
+                "identifier": "start_55667788",
+                "alternate": "start_alt_01",
+                "language": None,
+                "block": [
+                    RpycAstNode(
+                        "renpy.ast",
+                        "Say",
+                        {"who": '"Guard"', "what": "Halt, traveler!", "linenumber": 14},
+                    )
+                ],
+            },
+        )
+        menu_node = RpycAstNode(
+            "renpy.ast",
+            "Menu",
+            {
+                "linenumber": 20,
+                "items": [
+                    ("Where will you go?", "True", None),
+                    ("Enter the castle", "True", [
+                        RpycAstNode("renpy.ast", "Say", {"who": None, "what": "The gates creak open.", "linenumber": 24})
+                    ]),
+                ],
+            },
+        )
+        screen_node = RpycAstNode(
+            "renpy.sl2.slast",
+            "SLScreen",
+            {
+                "name": "main_menu",
+                "children": [
+                    RpycAstNode(
+                        "renpy.sl2.slast",
+                        "SLDisplayable",
+                        {
+                            "name": "textbutton",
+                            "positional": ['"Start Game"'],
+                            "keyword": [("tooltip", '"Begin your adventure"'), ("action", 'Notify("Starting...")')],
+                            "linenumber": 30,
+                        },
+                    )
+                ],
+            },
+        )
+        define_node = RpycAstNode(
+            "renpy.ast",
+            "Define",
+            {
+                "varname": "e",
+                "store": "store",
+                "code": RpycAstNode("renpy.ast", "PyCode", {"source": 'Character("Eileen", color="#fff")'}),
+                "linenumber": 35,
+            },
+        )
+        python_node = RpycAstNode(
+            "renpy.ast",
+            "Python",
+            {
+                "code": RpycAstNode(
+                    "renpy.ast",
+                    "PyCode",
+                    {
+                        "source": (
+                            'label_txt = __("Save Slot")\n'
+                            'para = _p("""First line\n    second line.\n\nNew paragraph.""")\n'
+                            'Confirm("Overwrite save?")\n'
+                        )
+                    },
+                ),
+                "linenumber": 40,
+            },
+        )
+        tl_str_node = RpycAstNode(
+            "renpy.ast",
+            "TranslateString",
+            {"language": "english", "old": "開始", "new": "Start", "linenumber": 50},
+        )
+
+        blob = build_rpyc_v2_bytes(
+            [say_node, tl_node, menu_node, screen_node, define_node, python_node, tl_str_node]
+        )
+        entries = extract_rpyc_entries(blob, "script.rpyc")
+        by_text = {e.text: e for e in entries}
+
+        self.assertIn("Welcome to the academy!", by_text)
+        self.assertEqual(by_text["Welcome to the academy!"].identifier, "start_11223344")
+        self.assertIn("Halt, traveler!", by_text)
+        self.assertEqual(by_text["Halt, traveler!"].identifier, "start_55667788")
+        self.assertEqual(by_text["Halt, traveler!"].alternate, "start_alt_01")
+        self.assertIn("Guard", by_text)
+        self.assertEqual(by_text["Guard"].kind, "character_name")
+        self.assertIn("Where will you go?", by_text)
+        self.assertEqual(by_text["Where will you go?"].kind, "menu_caption")
+        self.assertIn("Enter the castle", by_text)
+        self.assertEqual(by_text["Enter the castle"].kind, "menu_choice")
+        self.assertIn("The gates creak open.", by_text)
+        self.assertIn("Start Game", by_text)
+        self.assertIn("Begin your adventure", by_text)
+        self.assertIn("Starting...", by_text)
+        self.assertIn("Eileen", by_text)
+        self.assertEqual(by_text["Eileen"].kind, "character_name")
+        self.assertIn("Save Slot", by_text)
+        self.assertIn("First line second line.\n\nNew paragraph.", by_text)
+        self.assertIn("Overwrite save?", by_text)
+        self.assertIn("Start", by_text)
+        self.assertEqual(by_text["Start"].old_key, "開始")
+
+        # 1b. التحقق من أولوية الشريحة 2 (Slot 2) واستخراج PyCode._raw_state من .rpyc الحقيقي
+        import struct as _st
+        import zlib as _zl
+        import pickle as _pk
+        slot1_raw = _zl.compress(_pk.dumps(({"version": 5003000}, [
+            RpycAstNode("renpy.ast", "Say", {"who": None, "what": "Slot1 raw line", "linenumber": 1})
+        ]), protocol=2)) if False else None
+        slot1_bytes = build_rpyc_v2_bytes([
+            RpycAstNode("renpy.ast", "Say", {"who": None, "what": "Slot1 raw line", "linenumber": 1})
+        ])
+        # استخدام الشريحة 1 كشريحة خام والشريحة 2 كشريحة مترجمة بمعرّفات + PyCode بـ _raw_state
+        from engines.renpy.rpyc_parser import extract_rpyc_slots
+        s1_payload = extract_rpyc_slots(slot1_bytes)[1]
+        s2_buf = bytearray(b"\x80\x02")
+        from engines.renpy.rpyc_parser import _encode_rpyc_pickle_value
+        _encode_rpyc_pickle_value(({"version": 5003000}, [
+            RpycAstNode("renpy.ast", "Translate", {
+                "identifier": "real_slot2_id",
+                "language": None,
+                "block": [RpycAstNode("renpy.ast", "Say", {"who": "Viola", "what": "Slot2 translated ID line", "linenumber": 2})],
+            }),
+            RpycAstNode("renpy.ast", "Define", {
+                "varname": "Viola",
+                "store": "store",
+                "code": RpycAstNode("renpy.ast", "PyCode", {"_raw_state": (1, "Character('Viola', color='#fff')", ("game/script.rpy", 6, "", 1), "eval")}),
+            }),
+        ]), s2_buf)
+        s2_buf.append(ord("."))
+        s2_payload = _zl.compress(bytes(s2_buf))
+        pos1 = 10 + 36
+        pos2 = pos1 + len(s1_payload)
+        dual_slot_rpyc = (
+            b"RENPY RPC2"
+            + _st.pack("<III", 1, pos1, len(s1_payload))
+            + _st.pack("<III", 2, pos2, len(s2_payload))
+            + _st.pack("<III", 0, 0, 0)
+            + s1_payload
+            + s2_payload
+        )
+        dual_entries = extract_rpyc_entries(dual_slot_rpyc, "dual.rpyc")
+        dual_by_text = {e.text: e for e in dual_entries}
+        self.assertIn("Slot2 translated ID line", dual_by_text)
+        self.assertEqual(dual_by_text["Slot2 translated ID line"].identifier, "real_slot2_id")
+        self.assertIn("Viola", dual_by_text)
+        self.assertEqual(dual_by_text["Viola"].kind, "character_name")
+
+        # التحقق الأمني: رفض pickle خبيث يستدعي os.system
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "pwned_rpyc.txt")
+
+            class EvilAst:
+                def __reduce__(self):
+                    return (os.system, (f"echo pwned > {marker}",))
+
+            evil_comp = zlib.compress(pickle.dumps((None, [EvilAst()]), protocol=2))
+            evil_rpyc = (
+                b"RENPY RPC2"
+                + struct.pack("<III", 1, 34, len(evil_comp))
+                + struct.pack("<III", 0, 0, 0)
+                + evil_comp
+            )
+            with self.assertRaises(pickle.UnpicklingError):
+                extract_rpyc_entries(evil_rpyc, "evil.rpyc")
+            self.assertFalse(os.path.exists(marker))
+
+    def test_rpy_source_parser_contexts_and_skips(self) -> None:
+        from engines.renpy.rpy_parser import extract_rpy_entries
+
+        rpy_src = '''
+define e = Character("Eileen", color="#c8ffc8")
+define config.name = "Starlight Novel"
+
+style my_text:
+    font "fonts/SomeFont.ttf"
+    color "#ffffff"
+
+image bg room = "images/room.png"
+
+label start:
+    scene bg room
+    e happy "Hello [player_name], welcome!" id start_abc01
+    extend " Let's begin."
+    "Narrator line with\\nescaped newline."
+    """Multi-line
+triple-quoted text."""
+    menu:
+        "Choose a path."
+        "Go left" if has_key:
+            e "Left looks safe."
+        "Go right":
+            "Right is dark."
+
+screen hud():
+    textbutton "Open Bag" tooltip "Check your items" action Notify("Bag opened")
+
+init python:
+    status = _("Ready for battle")
+
+translate russian start_abc01:
+    e "Привет!"
+'''
+        entries = extract_rpy_entries(rpy_src, "script.rpy")
+        texts = {e.text for e in entries}
+        by_text = {e.text: e for e in entries}
+
+        self.assertIn("Eileen", texts)
+        self.assertEqual(by_text["Eileen"].kind, "character_name")
+        self.assertIn("Starlight Novel", texts)
+        self.assertIn("Hello [player_name], welcome!", texts)
+        self.assertEqual(by_text["Hello [player_name], welcome!"].identifier, "start_abc01")
+        self.assertIn(" Let's begin.", texts)
+        self.assertIn("Narrator line with\nescaped newline.", texts)
+        self.assertIn("Multi-line\ntriple-quoted text.", texts)
+        self.assertIn("Choose a path.", texts)
+        self.assertEqual(by_text["Choose a path."].kind, "menu_caption")
+        self.assertIn("Go left", texts)
+        self.assertEqual(by_text["Go left"].kind, "menu_choice")
+        self.assertIn("Left looks safe.", texts)
+        self.assertIn("Right is dark.", texts)
+        self.assertIn("Open Bag", texts)
+        self.assertIn("Check your items", texts)
+        self.assertIn("Bag opened", texts)
+        self.assertIn("Ready for battle", texts)
+
+        # عدم التقاط الأنماط والصور والترجمات الروسية الشقيقة في مجموعة الأساس
+        self.assertNotIn("fonts/SomeFont.ttf", texts)
+        self.assertNotIn("#ffffff", texts)
+        self.assertNotIn("images/room.png", texts)
+        base_only = {e.text for e in entries if not e.language}
+        self.assertNotIn("Привет!", base_only)
+
+    def test_non_english_base_with_tl_english_selection(self) -> None:
+        from engines.renpy.scanner import collect_renpy_sources
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            tl_en_dir = os.path.join(game_dir, "tl", "english")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(tl_en_dir)
+            with open(os.path.join(game_dir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "こんにちは世界"\n    "今日もいい天気ですね"\n')
+            with open(os.path.join(tl_en_dir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write(
+                    'translate english start_jp001:\n'
+                    '    "Hello world"\n\n'
+                    'translate english strings:\n'
+                    '    old "開始"\n'
+                    '    new "Start"\n'
+                )
+
+            coll = collect_renpy_sources(tmp)
+            self.assertTrue(coll.used_tl_english)
+            tl_grp = next((g for g in coll.groups if g.group_id == "tl_english"), None)
+            self.assertIsNotNone(tl_grp)
+            assert tl_grp is not None
+            by_text = {e.text: e for e in tl_grp.entries}
+            self.assertEqual(by_text["Hello world"].identifier, "start_jp001")
+            self.assertEqual(by_text["Start"].old_key, "開始")
+
+    def test_renpy_placeholder_protection_and_no_regression(self) -> None:
+        from arabic.protector import mask_line, unmask_line, verify_placeholders
+        from engines.renpy.scanner import RENPY_PLACEHOLDER_RE
+
+        src = (
+            "Hello [player_name] ([mc.name!u]), score [score:0=5], item [items[0]], "
+            "[[escaped]], {{braces}}, {#disambig}, {color=#ff0000}gold{/color} {w=0.5} %(rank)s {}"
+        )
+        m = mask_line(src, extra_re=RENPY_PLACEHOLDER_RE)
+        self.assertEqual(
+            m.placeholders,
+            [
+                "[player_name]",
+                "[mc.name!u]",
+                "[score:0=5]",
+                "[items[0]]",
+                "[[",
+                "{{",
+                "}}",
+                "{#disambig}",
+                "{color=#ff0000}",
+                "{/color}",
+                "{w=0.5}",
+                "%(rank)s",
+                "{}",
+            ],
+        )
+        fake_trans = (
+            "مرحباً [[[0]]] ([[[1]]]), النقاط [[[2]]], العنصر [[[3]]], "
+            "[[[4]]]مهرب], [[[5]]]أقواس[[[6]]], [[[7]]], [[[8]]]ذهب[[[9]]] [[[10]]] [[[11]]] [[[12]]]"
+        )
+        unmasked, repairs = unmask_line(fake_trans, m.placeholders, m.lead_ws, m.trail_ws)
+        self.assertEqual(repairs, 0)
+        self.assertEqual(verify_placeholders(m.placeholders, unmasked), [])
+
+        # التحقق من عدم التقاط [Press E] كمتغير ومن عدم تراجع [1] في المحركات الأخرى
+        press_m = mask_line("Press [Press E] to continue", extra_re=RENPY_PLACEHOLDER_RE)
+        self.assertEqual(press_m.placeholders, [])
+        std_m = mask_line("[1] Hello {name}")
+        self.assertEqual(std_m.placeholders, ["{name}"])
+
+    def test_renpy_full_pipeline_mock_runtime_update_font_and_rollback(self) -> None:
+        from types import SimpleNamespace
+        from core.backup import compute_sha256
+        from engines.renpy.rpa_parser import build_rpa_v3_bytes
+        from engines.renpy.rpyc_parser import RpycAstNode, build_rpyc_v2_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            fonts_dir = os.path.join(game_dir, "fonts")
+            os.makedirs(os.path.join(tmp, "renpy", "text"))
+            os.makedirs(os.path.join(tmp, "lib", "py3-windows-x86_64"))
+            os.makedirs(fonts_dir)
+
+            with open(os.path.join(tmp, "MyVN.exe"), "wb") as f:
+                f.write(_make_minimal_x64_pe())
+            with open(os.path.join(tmp, "renpy", "vc_version.py"), "w", encoding="utf-8") as f:
+                f.write("version_tuple = (8, 2, 1, 24030407)\n")
+
+            # أرشيف RPA يحتوي على .rpyc + خط اللعبة الأصلي
+            rpyc_bytes = build_rpyc_v2_bytes(
+                [
+                    RpycAstNode(
+                        "renpy.ast",
+                        "TranslateSay",
+                        {
+                            "who": "e",
+                            "what": "Welcome to the city!",
+                            "identifier": "start_city_01",
+                            "linenumber": 12,
+                        },
+                    ),
+                    RpycAstNode(
+                        "renpy.ast",
+                        "Translate",
+                        {
+                            "identifier": "start_legacy_02",
+                            "language": None,
+                            "block": [
+                                RpycAstNode(
+                                    "renpy.ast",
+                                    "Say",
+                                    {"who": None, "what": "The rain falls softly.", "linenumber": 16},
+                                )
+                            ],
+                        },
+                    ),
+                ]
+            )
+            rpa_path = os.path.join(game_dir, "scripts.rpa")
+            with open(rpa_path, "wb") as f:
+                f.write(
+                    build_rpa_v3_bytes(
+                        {
+                            "story.rpyc": rpyc_bytes,
+                            "fonts/DejaVuSans.ttf": b"FAKE_TTF",
+                        }
+                    )
+                )
+            rpa_sha_before = compute_sha256(rpa_path)
+
+            # سكربت حر إضافي في game/
+            loose_rpy = os.path.join(game_dir, "script.rpy")
+            with open(loose_rpy, "w", encoding="utf-8") as f:
+                f.write(
+                    'define e = Character("Eileen")\n\n'
+                    'label start:\n'
+                    '    e "Hello [player_name]!"\n'
+                    '    menu:\n'
+                    '        "Ask about the map":\n'
+                    '            e "Here it is."\n'
+                )
+            loose_sha_before = compute_sha256(loose_rpy)
+
+            trans_dict = {
+                "Welcome to the city!": "مرحباً بك في المدينة!",
+                "The rain falls softly.": "المطر يتساقط بهدوء.",
+                "Eileen": "إيلين",
+                "Hello [[[0]]]!": "مرحباً [[[0]]]!",
+                "Ask about the map": "اسأل عن الخريطة",
+                "Here it is.": "تفضل ها هي.",
+            }
+
+            def fake_ep(text, ep, src, tgt):
+                lines = text.split("\n")
+                return "\n".join(trans_dict.get(ln, f"ع:{ln}") for ln in lines)
+
+            pipe = AutoTranslatorPipeline(
+                translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep),
+                use_glossary=False,
+            )
+            rep = pipe.translate(tmp)
+            self.assertTrue(rep.success, rep.errors)
+            self.assertEqual(rep.engine.engine_name, "Ren'Py")
+            self.assertFalse(rep.engine.requires_arabic_shaping)
+
+            # الأرشيف والسكربت الأصليان لم يتغيرا بايتاً واحداً
+            self.assertEqual(compute_sha256(rpa_path), rpa_sha_before)
+            self.assertEqual(compute_sha256(loose_rpy), loose_sha_before)
+
+            tl_dir = os.path.join(game_dir, "tl", "arabic")
+            data_json = os.path.join(tl_dir, "zz_arabic_data.json")
+            strings_rpy = os.path.join(tl_dir, "zz_arabic_strings.rpy")
+            hook_rpy = os.path.join(game_dir, "zz_arabic_translator.rpy")
+            font_out = os.path.join(tl_dir, "fonts", "NotoKufiArabic-Regular.ttf")
+
+            self.assertTrue(os.path.isfile(data_json))
+            self.assertTrue(os.path.isfile(strings_rpy))
+            self.assertTrue(os.path.isfile(hook_rpy))
+            self.assertTrue(os.path.isfile(font_out))
+
+            # التأكد من حفظ العربية منطقياً بدون Presentation Forms-B
+            with open(data_json, "r", encoding="utf-8") as f:
+                ar_data = json.load(f)
+            self.assertEqual(ar_data["by_id"]["start_city_01"], "مرحباً بك في المدينة!")
+            self.assertEqual(ar_data["by_id"]["start_legacy_02"], "المطر يتساقط بهدوء.")
+            self.assertEqual(ar_data["by_source"]["Hello [player_name]!"], "مرحباً [player_name]!")
+            self.assertEqual(ar_data["character_names"]["Eileen"], "إيلين")
+            self.assertFalse(any(0xFE70 <= ord(ch) <= 0xFEFF for ch in ar_data["by_id"]["start_city_01"]))
+
+            with open(strings_rpy, "r", encoding="utf-8") as f:
+                strings_content = f.read()
+            self.assertIn("translate arabic strings:", strings_content)
+            self.assertIn('old "Ask about the map"', strings_content)
+            self.assertIn('new "اسأل عن الخريطة"', strings_content)
+
+            # تنفيذ كود game/zz_arabic_translator.rpy فعلياً ضد محاكاة بيئة Ren'Py
+            with open(hook_rpy, "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            executed_log = []
+
+            class MockSay:
+                def __init__(self, what, identifier=None, alternate=None):
+                    self.what = what
+                    self.identifier = identifier
+                    self.alternate = alternate
+
+                def execute(self):
+                    executed_log.append(("say", self.what))
+
+            class MockTranslateSay(MockSay):
+                pass
+
+            class MockTranslate:
+                def __init__(self, identifier, inner):
+                    self.identifier = identifier
+                    self.alternate = None
+                    self.inner = inner
+
+                def execute(self):
+                    self.inner.execute()
+
+            class MockADVCharacter:
+                def __call__(self, what, *args, **kwargs):
+                    executed_log.append(("char_call", what))
+
+                def do_display(self, who, what, *args, **kwargs):
+                    executed_log.append(("do_display", who, what))
+
+            prefs = SimpleNamespace(language=None)
+            mock_config = SimpleNamespace(
+                rtl=False,
+                gamedir=game_dir,
+                font_replacement_map={},
+                replace_text=None,
+                default_language=None,
+                language=None,
+            )
+            mock_gui = SimpleNamespace(text_font="fonts/DejaVuSans.ttf", name_text_font="fonts/DejaVuSans.ttf")
+            mock_style = SimpleNamespace(
+                default=SimpleNamespace(font="fonts/DejaVuSans.ttf", shaper="freetype", reading_order="ltr"),
+                say_dialogue=SimpleNamespace(font="fonts/DejaVuSans.ttf", text_align=0.0),
+                nvl_dialogue=SimpleNamespace(font="fonts/DejaVuSans.ttf", text_align=0.0),
+                history_text=SimpleNamespace(font="fonts/DejaVuSans.ttf", text_align=0.0),
+            )
+            mock_persistent = SimpleNamespace()
+            mock_renpy = SimpleNamespace(
+                ast=SimpleNamespace(Say=MockSay, TranslateSay=MockTranslateSay, Translate=MockTranslate),
+                character=SimpleNamespace(ADVCharacter=MockADVCharacter),
+                exports=SimpleNamespace(
+                    say=lambda who, what: executed_log.append(("exports_say", who, what)),
+                    display_menu=lambda items: executed_log.append(("menu", items)),
+                    notify=lambda msg: executed_log.append(("notify", msg)),
+                ),
+                game=SimpleNamespace(preferences=prefs),
+                change_language=lambda lang: setattr(prefs, "language", lang),
+                file=lambda rel: open(os.path.join(game_dir, rel), "rb"),
+            )
+
+            import sys as _sys
+
+            env = {
+                "config": mock_config,
+                "gui": mock_gui,
+                "style": mock_style,
+                "renpy": mock_renpy,
+                "_preferences": prefs,
+                "persistent": mock_persistent,
+            }
+            _sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+            try:
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+
+                # 1. التحقق من تفعيل اللغة العربية تلقائياً وإعداد RTL والخطوط
+                self.assertEqual(prefs.language, "arabic")
+                self.assertTrue(mock_config.rtl)
+                self.assertEqual(mock_gui.text_font, "tl/arabic/fonts/NotoKufiArabic-Regular.ttf")
+                self.assertEqual(mock_style.default.font, "tl/arabic/fonts/NotoKufiArabic-Regular.ttf")
+                self.assertEqual(mock_style.default.shaper, "harfbuzz")
+                self.assertEqual(mock_style.say_dialogue.text_align, 1.0)
+                self.assertIn(("fonts/DejaVuSans.ttf", False, False), mock_config.font_replacement_map)
+
+                # 2. التحقق من TranslateSay (by_id) و Translate->Say (المكدس) و by_source واستعادة self.what
+                s1 = MockTranslateSay("Welcome to the city!", identifier="start_city_01")
+                s1.execute()
+                self.assertEqual(executed_log[-1], ("say", "مرحباً بك في المدينة!"))
+                self.assertEqual(s1.what, "Welcome to the city!")
+
+                inner_s2 = MockSay("The rain falls softly.")
+                tl_s2 = MockTranslate("start_legacy_02", inner_s2)
+                tl_s2.execute()
+                self.assertEqual(executed_log[-1], ("say", "المطر يتساقط بهدوء."))
+                self.assertEqual(inner_s2.what, "The rain falls softly.")
+
+                s3 = MockSay("Hello [player_name]!")
+                s3.execute()
+                self.assertEqual(executed_log[-1], ("say", "مرحباً [player_name]!"))
+
+                ch = MockADVCharacter()
+                ch("Here it is.")
+                self.assertEqual(executed_log[-1], ("char_call", "تفضل ها هي."))
+                ch.do_display("Eileen", "Here it is.")
+                self.assertEqual(executed_log[-1], ("do_display", "إيلين", "تفضل ها هي."))
+
+                # 3. التبديل للإنجليزية (translate None python:) يجب أن يعيد الحالة الأصلية
+                prefs.language = None
+                self._exec_renpy_hook_script(hook_text, env, run_none=True)
+                self.assertFalse(mock_config.rtl)
+                self.assertEqual(mock_gui.text_font, "fonts/DejaVuSans.ttf")
+                s1.execute()
+                self.assertEqual(executed_log[-1], ("say", "Welcome to the city!"))
+            finally:
+                _sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+            # 4. تحديث الخط العربي عبر update_font بدون لمس ملفات الترجمة
+            data_sha = compute_sha256(data_json)
+            strings_sha = compute_sha256(strings_rpy)
+            uf = pipe.update_font(tmp, font_path="amiri")
+            self.assertTrue(uf.success, uf.errors)
+            self.assertTrue(os.path.isfile(os.path.join(tl_dir, "fonts", "Amiri-Regular.ttf")))
+            self.assertEqual(compute_sha256(data_json), data_sha)
+            self.assertEqual(compute_sha256(strings_rpy), strings_sha)
+
+            # 5. محاكاة ملفات .rpyc المولّدة وقت التشغيل ثم التحقق من Rollback النظيف الكامل
+            compiled_hook = os.path.join(game_dir, "zz_arabic_translator.rpyc")
+            compiled_strings = os.path.join(tl_dir, "zz_arabic_strings.rpyc")
+            with open(compiled_hook, "wb") as f:
+                f.write(b"COMPILED_HOOK")
+            with open(compiled_strings, "wb") as f:
+                f.write(b"COMPILED_STRINGS")
+
+            _, rb_warns = AutoTranslatorPipeline.rollback(tmp)
+            self.assertEqual(rb_warns, [])
+            self.assertFalse(os.path.exists(hook_rpy))
+            self.assertFalse(os.path.exists(compiled_hook))
+            self.assertFalse(os.path.exists(strings_rpy))
+            self.assertFalse(os.path.exists(compiled_strings))
+            self.assertFalse(os.path.exists(data_json))
+            self.assertFalse(os.path.exists(font_out))
+            self.assertFalse(os.path.exists(os.path.join(tl_dir, "fonts", "Amiri-Regular.ttf")))
+            self.assertEqual(compute_sha256(rpa_path), rpa_sha_before)
+            self.assertEqual(compute_sha256(loose_rpy), loose_sha_before)
+
+    def test_renpy_runtime_real_exports_aliasing_and_glossary_confirmations(self) -> None:
+        """محاكاة مطابقة للواقع: store.renpy = renpy.exports فقط، وتنفيذ متسلسل لـ Translate ثم Say، وتصغير quick_button، والقاموس."""
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from translators.glossary import GamingGlossary
+        from core.pipeline import AutoTranslatorPipeline
+        from engines.renpy.injector import RenPyInjector
+        from formats.renpy_handler import clear_renpy_staging
+        from core.backup import atomic_write_text
+
+        # 1. التحقق من القاموس المدمج لعبارات Ren'Py ورسائل التأكيد والتفضيلات
+        glossary = GamingGlossary.load(use_default=True, use_global=False, use_game_glossary=False)
+        for src, expected in (
+            ("Q. Save", "حفظ سريع"),
+            ("Q.Load", "تحميل سريع"),
+            ("Preferences", "الإعدادات"),
+            ("Left", "اليسار"),
+            ("Right", "اليمين"),
+            ("Disable", "تعطيل"),
+            ("Unseen Text", "غير المقروء"),
+            ("Sound Volume", "مستوى المؤثرات"),
+            ("Are you sure you want to quit?", "هل أنت متأكد أنك تريد الخروج؟"),
+            ("Are you sure you want to return to the main menu?", "هل أنت متأكد أنك تريد العودة إلى القائمة الرئيسية؟"),
+            ("This will lose unsaved progress.", "سيؤدي هذا إلى فقدان التقدم غير المحفوظ."),
+        ):
+            self.assertEqual(glossary.match_exact_ui(src), expected)
+
+        # 1b. التحقق من كشف خطوط CJK عبر جدول cmap واستثنائها مع إبقاء الخطوط اللاتينية
+        import struct as _st
+        from engines.renpy.injector import _font_bytes_have_cjk
+
+        def _make_fake_sfnt(start_cp: int, end_cp: int) -> bytes:
+            subtable = _st.pack(">HHHHHHH", 4, 20, 0, 4, 4, 1, 0) + _st.pack(
+                ">HHHHHHHH", end_cp, 0xFFFF, 0, start_cp, 0xFFFF, 0, 0, 0,
+            )
+            # تعديل أطوال subtable ووضع end_off/start_off بدقة: format=4, len=30, lang=0, segCountX2=4, searchRange=4, entrySelector=1, rangeShift=0
+            sub = _st.pack(">HHHHHHH", 4, 30, 0, 4, 4, 1, 0) + _st.pack(
+                ">HH", end_cp, 0xFFFF
+            ) + _st.pack(">H", 0) + _st.pack(">HH", start_cp, 0xFFFF) + _st.pack(">HH", 0, 0) + _st.pack(">HH", 0, 0)
+            cmap = _st.pack(">HH", 0, 1) + _st.pack(">HHI", 3, 1, 12) + sub
+            header = _st.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+            rec = _st.pack(">4sIII", b"cmap", 0, 12 + 16, len(cmap))
+            return header + rec + cmap
+
+        self.assertTrue(_font_bytes_have_cjk(_make_fake_sfnt(0x4E00, 0x4EFF)))
+        self.assertFalse(_font_bytes_have_cjk(_make_fake_sfnt(0x0020, 0x00FF)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(os.path.join(game_dir, "fonts"))
+            with open(os.path.join(game_dir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hi"\n')
+            with open(os.path.join(game_dir, "fonts", "LatinFont.ttf"), "wb") as f:
+                f.write(_make_fake_sfnt(0x0020, 0x00FF))
+            with open(os.path.join(game_dir, "fonts", "CustomAsian.ttf"), "wb") as f:
+                f.write(_make_fake_sfnt(0x4E00, 0x4EFF))
+
+            kept_fonts = RenPyInjector._collect_game_font_paths(tmp)
+            self.assertIn("fonts/LatinFont.ttf", kept_fonts)
+            self.assertNotIn("fonts/CustomAsian.ttf", kept_fonts)
+
+            clear_renpy_staging(tmp)
+            staging_file = os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json")
+            atomic_write_text(
+                staging_file,
+                json.dumps(
+                    {
+                        "by_id": {"id_linked_01": "مرحباً من الشريحة الثانية!"},
+                        "by_source": {"Dynamic speech": "حديث ديناميكي"},
+                        "strings": {"Q. Save": "حفظ سريع", "Q. Load": "تحميل سريع"},
+                        "character_names": {"Viola": "فيولا"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            eng = EngineInfo(engine_name="Ren'Py", supported=True, game_dir=tmp, requires_arabic_shaping=False)
+            res = RenPyInjector().inject(eng)
+            self.assertTrue(res.success, res.message)
+            hook_rpy = os.path.join(game_dir, "zz_arabic_translator.rpy")
+            with open(hook_rpy, "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            # بناء وحدات sys.modules حقيقية بحيث store.renpy == renpy.exports فقط (بدون .ast أو .character أو .game!)
+            executed_log = []
+            prefs = SimpleNamespace(language=None)
+            ctx_obj = SimpleNamespace(translate_identifier=None, alternate_translate_identifier=None)
+
+            class RealSay:
+                def __init__(self, what, identifier=None, alternate=None):
+                    self.what = what
+                    self.identifier = identifier
+                    self.alternate = alternate
+
+                def execute(self):
+                    executed_log.append(("say", self.what))
+
+            class RealTranslate:
+                def __init__(self, identifier, alternate=None):
+                    self.identifier = identifier
+                    self.alternate = alternate
+
+                def execute(self):
+                    # في Ren'Py الحقيقي: Translate.execute ينفّذ ثم يعود قبل أن ينفّذ Say.execute!
+                    ctx_obj.translate_identifier = self.identifier
+                    ctx_obj.alternate_translate_identifier = self.alternate
+
+            class RealEndTranslate:
+                def execute(self):
+                    ctx_obj.translate_identifier = None
+                    ctx_obj.alternate_translate_identifier = None
+
+            class RealADVCharacter:
+                def __init__(self, name):
+                    self.name = name
+
+                def __call__(self, what, *args, **kwargs):
+                    self.do_display(self.name, what)
+
+                def do_display(self, who, what, *args, **kwargs):
+                    # المحاكاة الحقيقية: self.name يبقى غير معدّل أثناء التفاعل والحفظ
+                    executed_log.append(("do_display", self.name, who, what))
+
+            received_rtl_paragraphs = []
+
+            class RealLayout:
+                def rtl_paragraph(self, p):
+                    for _ts, s in p:
+                        if isinstance(s, bytes):
+                            raise TypeError("Argument 's' has incorrect type (expected unicode, got str)")
+                    received_rtl_paragraphs.append(list(p))
+                    return p, True
+
+            text_mod = ModuleType("renpy.text.text")
+            text_mod.Layout = RealLayout
+
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = RealSay
+            ast_mod.Translate = RealTranslate
+            ast_mod.EndTranslate = RealEndTranslate
+
+            char_mod = ModuleType("renpy.character")
+            char_mod.ADVCharacter = RealADVCharacter
+
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            game_mod.context = lambda: ctx_obj
+
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.say = lambda who, what: executed_log.append(("exp_say", who, what))
+            exp_mod.display_menu = lambda items: executed_log.append(("menu", items))
+            exp_mod.notify = lambda msg: executed_log.append(("notify", msg))
+            exp_mod.change_language = lambda lang: setattr(prefs, "language", lang)
+            exp_mod.file = lambda rel: open(os.path.join(game_dir, rel), "rb")
+
+            # التحقق أن exp_mod لا يملك .ast أو .character أو .game
+            self.assertFalse(hasattr(exp_mod, "ast"))
+            self.assertFalse(hasattr(exp_mod, "character"))
+            self.assertFalse(hasattr(exp_mod, "game"))
+
+            saved_sys = {
+                k: sys.modules.get(k)
+                for k in ("renpy.ast", "renpy.character", "renpy.game", "renpy.exports", "renpy.text.text")
+            }
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.character"] = char_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.text.text"] = text_mod
+
+                class FakeRevertableDict(dict):
+                    pass
+
+                class FakeRevertableList(list):
+                    pass
+
+                class FakeFontGroup:
+                    def __init__(self):
+                        self.ranges = []
+
+                    def add(self, font, start, end):
+                        self.ranges.append((font, start, end))
+                        return self
+
+                mock_config = SimpleNamespace(
+                    rtl=False,
+                    gamedir=game_dir,
+                    font_replacement_map=FakeRevertableDict(),
+                    replace_text=None,
+                    default_language=None,
+                    language=None,
+                    change_language_callbacks=FakeRevertableList(),
+                )
+                mock_gui = SimpleNamespace(text_font="gui/font/Alegreya.otf", quick_button_text_size=18)
+                mock_style = SimpleNamespace(
+                    default=SimpleNamespace(font="gui/font/Alegreya.otf"),
+                    say_dialogue=SimpleNamespace(font="gui/font/Alegreya.otf", text_align=0.0),
+                    nvl_dialogue=SimpleNamespace(font="gui/font/Alegreya.otf", text_align=0.0),
+                    history_text=SimpleNamespace(font="gui/font/Alegreya.otf", text_align=0.0),
+                    quick_button_text=SimpleNamespace(font="gui/font/Alegreya.otf", size=18),
+                )
+                mock_persistent = SimpleNamespace()
+
+                py_blocks = []
+                cur_block = None
+                cur_indent = None
+                for raw_ln in hook_text.splitlines():
+                    stripped = raw_ln.strip()
+                    if stripped in ("init -999 python:", "init python:", "translate arabic python:", "translate None python:", "init 999 python:"):
+                        if cur_block is not None:
+                            py_blocks.append((cur_block[0], "\n".join(cur_block[1])))
+                        cur_block = (stripped, [])
+                        cur_indent = None
+                        continue
+                    if cur_block is not None:
+                        if stripped and not raw_ln.startswith((" ", "\t")):
+                            py_blocks.append((cur_block[0], "\n".join(cur_block[1])))
+                            cur_block = None
+                        else:
+                            if stripped and cur_indent is None:
+                                cur_indent = len(raw_ln) - len(raw_ln.lstrip(" "))
+                            if cur_indent is not None and len(raw_ln) >= cur_indent:
+                                cur_block[1].append(raw_ln[cur_indent:])
+                            else:
+                                cur_block[1].append("")
+                if cur_block is not None:
+                    py_blocks.append((cur_block[0], "\n".join(cur_block[1])))
+
+                # تقليد minstore.py بتظليل dict و list بـ RevertableDict/RevertableList
+                env = {
+                    "dict": FakeRevertableDict,
+                    "list": FakeRevertableList,
+                    "FontGroup": FakeFontGroup,
+                    "config": mock_config,
+                    "gui": mock_gui,
+                    "style": mock_style,
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": mock_persistent,
+                }
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+
+                self.assertEqual(prefs.language, "arabic")
+                self.assertTrue(mock_config.rtl)
+                self.assertIsInstance(mock_style.default.font, FakeFontGroup)
+                self.assertEqual(mock_style.quick_button_text.size, 13)
+
+                # محاكاة deferred_styles.apply() ثم استدعاء change_language_callbacks
+                mock_style.quick_button_text.size = 18
+                for cb in mock_config.change_language_callbacks:
+                    cb()
+                self.assertEqual(mock_style.quick_button_text.size, 13)
+
+                # تنفيذ متسلسل: Translate.execute يعود أولاً ثم Say.execute
+                RealTranslate("id_linked_01").execute()
+                say_node = RealSay("Untranslated original line")
+                say_node.execute()
+                RealEndTranslate().execute()
+                self.assertEqual(executed_log[-1], ("say", "مرحباً من الشريحة الثانية!"))
+                self.assertEqual(say_node.what, "Untranslated original line")
+
+                # اختبار ADVCharacter.__call__ -> do_display لترجمة اسم الشخصية والنص دون تعديل self.name أثناء الحوار
+                viola = RealADVCharacter("Viola")
+                viola("Dynamic speech")
+                self.assertEqual(executed_log[-1], ("do_display", "Viola", "فيولا", "حديث ديناميكي"))
+                self.assertEqual(viola.name, "Viola")
+
+                # اختبار حماية rtl_paragraph في Ren'Py 7 ضد مقاطع bytes الناتجة عن {w}/{p}/{fast}
+                flag_start = object()
+                seg_a = object()
+                flag_end = object()
+                out_p, is_rtl = RealLayout().rtl_paragraph([(flag_start, b""), (seg_a, "إذا لم أستطع..."), (flag_end, b"")])
+                self.assertTrue(is_rtl)
+                self.assertEqual(len(received_rtl_paragraphs), 1)
+                passed_p = received_rtl_paragraphs[0]
+                self.assertIs(passed_p[0][0], flag_start)
+                self.assertIs(passed_p[1][0], seg_a)
+                self.assertIs(passed_p[2][0], flag_end)
+                self.assertEqual(passed_p[0][1], "")
+                self.assertEqual(passed_p[1][1], "إذا لم أستطع...")
+                self.assertEqual(passed_p[2][1], "")
+                self.assertEqual(out_p, passed_p)
+
+                # العودة للإنجليزية تستعيد حجم الخط وتوقف الترجمة
+                prefs.language = None
+                self._exec_renpy_hook_script(hook_text, env, run_none=True)
+                self.assertEqual(mock_style.quick_button_text.size, 18)
+                self.assertFalse(mock_config.rtl)
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+    def test_renpy_699_old_gui_rpa_v1_fontgroup_fallback_and_py2_syntax(self) -> None:
+        """محاكاة Ren'Py 6.99: واجهة قديمة بدون gui، أرشيف RPA-1.0/.rpi، صياغة Py2، وتوافق FontGroup."""
+        import pickle
+        import struct
+        import sys
+        import zlib
+        from types import ModuleType, SimpleNamespace
+        from engines.registry import detect_engine_adapter
+        from engines.renpy.injector import RenPyInjector
+        from engines.renpy.rpa_parser import build_rpa_v1_bytes, parse_rpa_index, read_rpa_member
+        from engines.renpy.rpyc_parser import RpycAstNode, build_rpyc_v2_bytes, extract_rpyc_entries
+        from formats.renpy_handler import clear_renpy_staging
+        from core.backup import atomic_write_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(os.path.join(tmp, "lib", "windows-i686"))
+            os.makedirs(game_dir)
+
+            # 1. كشف Ren'Py 6.99: vc_version.py يحتوي vc_version فقط، وversion_tuple في __init__.py
+            with open(os.path.join(tmp, "renpy", "vc_version.py"), "w", encoding="utf-8") as f:
+                f.write("vc_version = 1234\n")
+            with open(os.path.join(tmp, "renpy", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("version_tuple = (6, 99, 14, vc_version)\n")
+            with open(os.path.join(game_dir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Classic 6.99 line"\n')
+
+            _, eng = detect_engine_adapter(tmp)
+            self.assertEqual(eng.engine_name, "Ren'Py")
+            self.assertIn("6.99.14", eng.scripting_backend)
+            self.assertIn("FriBidi RTL", eng.localization_systems)
+
+            # 2. تحليل RPA-1.0 (.rpa + .rpi) مع أسماء UTF-8 مرمزة كبايتات/latin1
+            rpa_bytes, rpi_bytes = build_rpa_v1_bytes(
+                {"café/script.rpy": b'label start:\n    "From RPA v1"\n'}
+            )
+            rpa1_path = os.path.join(tmp, "legacy1.rpa")
+            rpi1_path = os.path.join(tmp, "legacy1.rpi")
+            with open(rpa1_path, "wb") as f:
+                f.write(rpa_bytes)
+            with open(rpi1_path, "wb") as f:
+                f.write(rpi_bytes)
+            arc1 = parse_rpa_index(rpa1_path)
+            self.assertIsNotNone(arc1)
+            assert arc1 is not None
+            self.assertEqual(arc1.version, "RPA-1.0")
+            self.assertEqual(
+                read_rpa_member(rpa1_path, arc1, "café/script.rpy"),
+                b'label start:\n    "From RPA v1"\n',
+            )
+
+            # 3. تحليل .rpyc يحتوي __builtin__.long + بايتات PyCode + صياغة بايثون 2 (except E, e: / print / <>)
+            py2_src = (
+                b'try:\n'
+                b'    x = 1 <> 2\n'
+                b'    print "debug"\n'
+                b'    e = Character("LegacyHero")\n'
+                b'    msg = _("Classic Button")\n'
+                b'except Exception, err:\n'
+                b'    pass\n'
+            )
+            rpyc_py2 = build_rpyc_v2_bytes([
+                RpycAstNode("renpy.ast", "Python", {
+                    "code": RpycAstNode("renpy.ast", "PyCode", {"source": py2_src}),
+                    "linenumber": 5,
+                }),
+            ])
+            # إضافة __builtin__.long عبر pickle خام للتأكد من قبول _InertAstUnpickler
+            py2_long_pickle = (
+                b"\x80\x02N](c__builtin__\nlong\n(U\x0242tR"
+                b"crenpy.ast\nSay\n)\x81}(U\x03whoNU\x04whatU\x10Line after long!ube\x86."
+            )
+            import struct as _st2, zlib as _zl2
+            comp_long = _zl2.compress(py2_long_pickle)
+            rpyc_long = (
+                b"RENPY RPC2"
+                + _st2.pack("<III", 1, 34, len(comp_long))
+                + _st2.pack("<III", 0, 0, 0)
+                + comp_long
+            )
+            long_entries = extract_rpyc_entries(rpyc_long, "py2_long.rpyc")
+            self.assertIn("Line after long!", {e.text for e in long_entries})
+
+            py2_entries = extract_rpyc_entries(rpyc_py2, "py2_legacy.rpyc")
+            py2_texts = {e.text for e in py2_entries}
+            self.assertIn("LegacyHero", py2_texts)
+            self.assertIn("Classic Button", py2_texts)
+
+            # 4. محاكاة وقت التشغيل لـ 6.99: بدون gui، بدون change_language_callbacks، وFontGroup يرفض None
+            clear_renpy_staging(tmp)
+            staging_file = os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json")
+            atomic_write_text(
+                staging_file,
+                json.dumps({
+                    "by_id": {},
+                    "by_source": {"Classic 6.99 line": "سطر كلاسيكي 6.99"},
+                    "strings": {"Start Game": "ابدأ اللعبة"},
+                    "character_names": {},
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            res = RenPyInjector().inject(eng)
+            self.assertTrue(res.success, res.message)
+            with open(os.path.join(game_dir, "zz_arabic_translator.rpy"), "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            class OldFontGroup699:
+                def __init__(self):
+                    self.ranges = []
+
+                def add(self, font, start, end):
+                    if start is None or end is None:
+                        raise TypeError("6.99 FontGroup requires explicit integer codepoints")
+                    self.ranges.append((font, start, end))
+                    return self
+
+            rebuild_calls = []
+
+            class OldStyleManager699:
+                def __init__(self):
+                    self._existing = {
+                        "default": SimpleNamespace(font="DejaVuSans.ttf"),
+                        "say_dialogue": SimpleNamespace(font="DejaVuSans.ttf", text_align=0.0),
+                        "mm_button_text": SimpleNamespace(font="DejaVuSans.ttf"),
+                        "menu_choice": SimpleNamespace(font="DejaVuSans.ttf"),
+                        "prefs_button_text": SimpleNamespace(font="DejaVuSans.ttf"),
+                    }
+
+                def exists(self, name):
+                    return name in self._existing
+
+                def rebuild(self):
+                    rebuild_calls.append(True)
+
+                def __getattr__(self, name):
+                    if name in self._existing:
+                        return self._existing[name]
+                    raise AttributeError(name)
+
+            prefs = SimpleNamespace(language=None)
+            mock_config = SimpleNamespace(
+                rtl=False,
+                gamedir=game_dir,
+                font_replacement_map={},
+                replace_text=None,
+                default_language=None,
+                language=None,
+            )
+            old_styles = OldStyleManager699()
+            mock_pers = SimpleNamespace()
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.change_language = lambda lang: setattr(prefs, "language", lang)
+            exp_mod.file = lambda rel: open(os.path.join(game_dir, rel), "rb")
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = type("OldSay", (), {"execute": lambda self: None})
+
+            saved_sys = {k: sys.modules.get(k) for k in ("renpy.ast", "renpy.exports", "renpy.game")}
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+                env = {
+                    "FontGroup": OldFontGroup699,
+                    "config": mock_config,
+                    "style": old_styles,
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": mock_pers,
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+
+                # التحقق من عدم تلويث store (env) بأي قواميس/حالة قابلة للتسلسل في الحفظ
+                self.assertNotIn("_ar_saved_state", env)
+                self.assertNotIn("_AR_DATA", env)
+                self.assertNotIn("_ar_last_tl_ids", env)
+                self.assertIn("_lingoforge_ar_set_language", env)
+
+                # التحقق من تحديث الأنماط الكلاسيكية عبر fallback (0x0000, 0xFFFF) وإعادة بناء style
+                self.assertIsInstance(old_styles.mm_button_text.font, OldFontGroup699)
+                self.assertEqual(old_styles.mm_button_text.font.ranges[-1], ("DejaVuSans.ttf", 0x0000, 0xFFFF))
+                self.assertIsInstance(old_styles.menu_choice.font, OldFontGroup699)
+                self.assertIsInstance(old_styles.prefs_button_text.font, OldFontGroup699)
+                self.assertGreaterEqual(len(rebuild_calls), 1)
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+    def test_renpy_74_78_dynamic_char_sluse_translate_block_and_harfbuzz_restore(self) -> None:
+        """محاكاة Ren'Py 7.4–7.8: صياغات script، DynamicCharacter، SLUse، TranslateBlock، واستعادة shaper/reading_order."""
+        import struct
+        import sys
+        import zlib
+        from types import ModuleType, SimpleNamespace
+        from engines.registry import detect_engine_adapter
+        from engines.renpy.injector import RenPyInjector
+        from engines.renpy.rpy_parser import extract_rpy_entries
+        from engines.renpy.rpyc_parser import RpycAstNode, _encode_rpyc_pickle_value, extract_rpyc_entries
+        from formats.renpy_handler import clear_renpy_staging
+        from core.backup import atomic_write_text
+
+        # 1. اختبار rpy_parser لصياغات 7.4+: init python early hide / define -1 / menu (nvl=True) / use confirm(message=...) / u"..."
+        rpy_74 = (
+            'init -10 python early hide:\n'
+            '    tip = _("Early hidden tip")\n\n'
+            'define -1 h = Character(u"Heroine")\n\n'
+            'screen ask_box():\n'
+            '    use confirm(message="Delete this slot?", yes_action=NullAction())\n\n'
+            'label start:\n'
+            '    menu (nvl=True):\n'
+            '        "Open the door":\n'
+            '            h "Inside!"\n'
+        )
+        rpy_entries = extract_rpy_entries(rpy_74, "script_74.rpy")
+        rpy_texts = {e.text for e in rpy_entries}
+        self.assertIn("Early hidden tip", rpy_texts)
+        self.assertIn("Heroine", rpy_texts)
+        self.assertIn("Delete this slot?", rpy_texts)
+        self.assertIn("Open the door", rpy_texts)
+        self.assertIn("Inside!", rpy_texts)
+
+        # 2. اختبار rpyc_parser: SLUse + TranslateBlock بلغة روسية مستبعدة + تراجع Slot 2 التالف إلى Slot 1
+        s1_buf = bytearray(b"\x80\x02")
+        _encode_rpyc_pickle_value((
+            {"version": 5003000},
+            [
+                RpycAstNode("renpy.sl2.slast", "SLUse", {
+                    "target": "confirm",
+                    "args": RpycAstNode("renpy.parameter", "ArgumentInfo", {
+                        "arguments": [("message", '"Confirm exit?"'), ("other", '_("Yes please")')],
+                    }),
+                    "linenumber": 10,
+                }),
+                RpycAstNode("renpy.ast", "TranslateBlock", {
+                    "language": "russian",
+                    "block": [
+                        RpycAstNode("renpy.ast", "Python", {
+                            "code": RpycAstNode("renpy.ast", "PyCode", {"source": 'x = _("Russian UI")'}),
+                            "linenumber": 20,
+                        }),
+                    ],
+                }),
+            ],
+        ), s1_buf)
+        s1_buf.append(ord("."))
+        s1_payload = zlib.compress(bytes(s1_buf))
+        bad_s2_payload = b"CORRUPT_SLOT_2_BYTES"
+        p1 = 10 + 36
+        p2 = p1 + len(s1_payload)
+        dual_bad_s2 = (
+            b"RENPY RPC2"
+            + struct.pack("<III", 1, p1, len(s1_payload))
+            + struct.pack("<III", 2, p2, len(bad_s2_payload))
+            + struct.pack("<III", 0, 0, 0)
+            + s1_payload
+            + bad_s2_payload
+        )
+        rpyc_entries = extract_rpyc_entries(dual_bad_s2, "ui_74.rpyc")
+        base_texts = {e.text for e in rpyc_entries if not e.language}
+        self.assertIn("Confirm exit?", base_texts)
+        self.assertIn("Yes please", base_texts)
+        self.assertNotIn("Russian UI", base_texts)
+
+        # 3. كشف Ren'Py 7.8 (VersionTuple + HarfBuzz + Python 2) واختبار DynamicCharacter + glyph_font + استعادة shaper/reading_order
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy", "text"))
+            os.makedirs(os.path.join(tmp, "lib", "py2-windows-x86_64"))
+            os.makedirs(game_dir)
+            with open(os.path.join(tmp, "renpy", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("version_tuple = VersionTuple(7, 8, 7, vc_version)\n")
+            with open(os.path.join(game_dir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hi"\n')
+
+            _, eng = detect_engine_adapter(tmp)
+            self.assertIn("7.8.7", eng.scripting_backend)
+            self.assertIn("Python 2", eng.scripting_backend)
+            self.assertIn("HarfBuzz RTL", eng.localization_systems)
+
+            clear_renpy_staging(tmp)
+            atomic_write_text(
+                os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json"),
+                json.dumps({
+                    "by_id": {},
+                    "by_source": {"Dynamic hello": "مرحباً ديناميكياً"},
+                    "strings": {"Enter name:": "أدخل الاسم:"},
+                    "character_names": {"Hero": "البطل"},
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            res = RenPyInjector().inject(eng)
+            self.assertTrue(res.success, res.message)
+            self.assertEqual(res.warnings, [])
+            with open(os.path.join(game_dir, "zz_arabic_translator.rpy"), "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            call_log = []
+            prefs = SimpleNamespace(language=None)
+
+            class FakeDynChar:
+                def __init__(self, name, dynamic=False):
+                    self.name = name
+                    self.dynamic = dynamic
+
+                def __call__(self, what, *args, **kwargs):
+                    # المحاكاة الحقيقية لـ DynamicCharacter: يقيّم self.name كاسم متغير بايثون ثم يستدعي do_display
+                    resolved = "Hero" if self.dynamic and self.name == "mc_var" else self.name
+                    self.do_display(resolved, what)
+
+                def do_display(self, who, what, *args, **kwargs):
+                    call_log.append((self.name, who, what))
+
+            class FakeFontGroup:
+                def __init__(self):
+                    self.items = []
+
+                def add(self, font, start, end):
+                    self.items.append((font, start, end))
+                    return self
+
+            mock_config = SimpleNamespace(
+                rtl=False,
+                gamedir=game_dir,
+                font_replacement_map={},
+                font_name_map={"body": "fonts/Main.ttf"},
+                replace_text=None,
+                default_language=None,
+                language=None,
+                change_language_callbacks=[],
+            )
+            mock_gui = SimpleNamespace(text_font="body", glyph_font="fonts/EmojiGlyph.ttf")
+            mock_style = SimpleNamespace(
+                default=SimpleNamespace(font="body", shaper="freetype", reading_order="ltr"),
+                say_dialogue=SimpleNamespace(font="body", text_align=0.0),
+                nvl_dialogue=SimpleNamespace(font="body", text_align=0.0),
+                history_text=SimpleNamespace(font="body", text_align=0.0),
+                rebuild=lambda: call_log.append(("rebuild",)),
+            )
+            char_mod = ModuleType("renpy.character")
+            char_mod.ADVCharacter = FakeDynChar
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.change_language = lambda lang: setattr(prefs, "language", lang)
+            exp_mod.input = lambda prompt="", *a, **kw: call_log.append(("input", prompt))
+            exp_mod.file = lambda rel: open(os.path.join(game_dir, rel), "rb")
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = type("Say78", (), {"execute": lambda self: None})
+
+            saved_sys = {k: sys.modules.get(k) for k in ("renpy.ast", "renpy.character", "renpy.exports", "renpy.game")}
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.character"] = char_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+                env = {
+                    "FontGroup": FakeFontGroup,
+                    "config": mock_config,
+                    "gui": mock_gui,
+                    "style": mock_style,
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": SimpleNamespace(),
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+
+                # التحقق من DynamicCharacter(dynamic=True): عدم تخريب تعبير self.name، وترجمة who في do_display
+                dyn = FakeDynChar("mc_var", dynamic=True)
+                dyn("Dynamic hello")
+                self.assertEqual(dyn.name, "mc_var")
+                self.assertEqual(call_log[-1], ("mc_var", "البطل", "مرحباً ديناميكياً"))
+
+                # التحقق من حماية gui.glyph_font وترجمة renpy.input
+                self.assertEqual(mock_gui.glyph_font, "fonts/EmojiGlyph.ttf")
+                exp_mod.input("Enter name:")
+                self.assertEqual(call_log[-1], ("input", "أدخل الاسم:"))
+                self.assertEqual(mock_style.default.shaper, "harfbuzz")
+                self.assertEqual(mock_style.default.reading_order, "wrtl")
+                self.assertEqual(mock_style.say_dialogue.text_align, 1.0)
+
+                # التبديل لـ None يستعيد shaper و reading_order و text_align بدقة
+                prefs.language = None
+                self._exec_renpy_hook_script(hook_text, env, run_none=True)
+                self.assertEqual(mock_style.default.shaper, "freetype")
+                self.assertEqual(mock_style.default.reading_order, "ltr")
+                self.assertEqual(mock_style.say_dialogue.text_align, 0.0)
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+    def test_renpy_80_84_translate_say_override_defer_tl_pfb_warning_and_placeholders(self) -> None:
+        """محاكاة Ren'Py 8.0–8.4+: TranslateSay المستقلة، defer_tl_scripts، تحذير PFB في FriBidi فقط، ووسوم 8.3."""
+        import struct
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from arabic.protector import mask_line
+        from core.backup import atomic_write_text
+        from engines.registry import detect_engine_adapter
+        from engines.renpy.injector import RenPyInjector, _font_bytes_have_arabic_pfb, _font_bytes_have_cjk
+        from engines.renpy.scanner import RENPY_PLACEHOLDER_RE
+        from formats.renpy_handler import clear_renpy_staging
+
+        # 1. اختبار الوسوم المتقدمة في 8.3+ والتعبيرات السلسلية
+        s_83 = "Hello [get_player().name!t], HP [party[0].stats['hp']:02d], {shader=jitter:u__jitter=1.0,1.0}shake{/} {#hint}"
+        m_83 = mask_line(s_83, extra_re=RENPY_PLACEHOLDER_RE)
+        self.assertEqual(
+            m_83.placeholders,
+            [
+                "[get_player().name!t]",
+                "[party[0].stats['hp']:02d]",
+                "{shader=jitter:u__jitter=1.0,1.0}",
+                "{/}",
+                "{#hint}",
+            ],
+        )
+
+        # 2. اختبار فحص .ttc لـ CJK وفحص PFB للخطوط في FriBidi مقابل HarfBuzz
+        def _make_sfnt(start_cp: int, end_cp: int) -> bytes:
+            sub = (
+                struct.pack(">HHHHHHH", 4, 30, 0, 4, 4, 1, 0)
+                + struct.pack(">HH", end_cp, 0xFFFF)
+                + struct.pack(">H", 0)
+                + struct.pack(">HH", start_cp, 0xFFFF)
+                + struct.pack(">HH", 0, 0)
+                + struct.pack(">HH", 0, 0)
+            )
+            cmap = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + sub
+            header = struct.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+            rec = struct.pack(">4sIII", b"cmap", 0, 12 + 16, len(cmap))
+            return header + rec + cmap
+
+        sfnt_no_pfb = _make_sfnt(0x0600, 0x06FF) + (b"\x00" * 1200)
+        sfnt_with_pfb = _make_sfnt(0xFE70, 0xFEFF) + (b"\x00" * 1200)
+        self.assertFalse(_font_bytes_have_arabic_pfb(sfnt_no_pfb))
+        self.assertTrue(_font_bytes_have_arabic_pfb(sfnt_with_pfb))
+
+        cjk_sfnt = _make_sfnt(0x4E00, 0x4EFF)
+        # تغليف داخل حاوية TTC (TrueType Collection) بإزاحة موحّدة
+        ttc_hdr = struct.pack(">4sIII", b"ttcf", 0x00010000, 1, 16)
+        # إعادة حساب إزاحة جدول cmap داخل TTC لتشير للموقع الحقيقي
+        sub_cjk = (
+            struct.pack(">HHHHHHH", 4, 30, 0, 4, 4, 1, 0)
+            + struct.pack(">HH", 0x4EFF, 0xFFFF)
+            + struct.pack(">H", 0)
+            + struct.pack(">HH", 0x4E00, 0xFFFF)
+            + struct.pack(">HH", 0, 0)
+            + struct.pack(">HH", 0, 0)
+        )
+        cmap_cjk = struct.pack(">HH", 0, 1) + struct.pack(">HHI", 3, 1, 12) + sub_cjk
+        ttc_sfnt_hdr = struct.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+        ttc_rec = struct.pack(">4sIII", b"cmap", 0, 16 + 12 + 16, len(cmap_cjk))
+        ttc_blob = ttc_hdr + ttc_sfnt_hdr + ttc_rec + cmap_cjk
+        self.assertTrue(_font_bytes_have_cjk(ttc_blob))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 3. تحذير PFB على Ren'Py 8.0 (FriBidi + __pycache__/vc_version.cpython-39.pyc)
+            g80 = os.path.join(tmp, "Game80")
+            os.makedirs(os.path.join(g80, "renpy", "__pycache__"))
+            os.makedirs(os.path.join(g80, "lib", "py3-windows-x86_64"))
+            os.makedirs(os.path.join(g80, "game"))
+            with open(os.path.join(g80, "renpy", "__pycache__", "vc_version.cpython-39.pyc"), "wb") as f:
+                f.write(b"\x00\x008.0.3.22090809\x00")
+            with open(os.path.join(g80, "game", "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hi"\n')
+            custom_no_pfb_font = os.path.join(tmp, "NoPfbArabic.ttf")
+            with open(custom_no_pfb_font, "wb") as f:
+                f.write(sfnt_no_pfb)
+
+            _, eng80 = detect_engine_adapter(g80)
+            self.assertIn("8.0.3", eng80.scripting_backend)
+            self.assertIn("FriBidi RTL", eng80.localization_systems)
+
+            clear_renpy_staging(g80)
+            res80 = RenPyInjector().inject(eng80, custom_font_path=custom_no_pfb_font)
+            self.assertTrue(res80.success)
+            self.assertTrue(any("Presentation Forms-B" in w for w in res80.warnings))
+
+            # 4. على Ren'Py 8.3+ (HarfBuzz + VersionTuple): لا تحذير PFB، واختبار TranslateSay المستقل + defer_tl_scripts
+            g83 = os.path.join(tmp, "Game83")
+            os.makedirs(os.path.join(g83, "renpy", "text"))
+            os.makedirs(os.path.join(g83, "lib", "py3-windows-x86_64"))
+            os.makedirs(os.path.join(g83, "game"))
+            with open(os.path.join(g83, "renpy", "__init__.py"), "w", encoding="utf-8") as f:
+                f.write("version_tuple = VersionTuple(8, 3, 4, vc_version)\n")
+            with open(os.path.join(g83, "game", "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hi"\n')
+
+            _, eng83 = detect_engine_adapter(g83)
+            self.assertIn("8.3.4", eng83.scripting_backend)
+            self.assertIn("HarfBuzz RTL", eng83.localization_systems)
+
+            clear_renpy_staging(g83)
+            atomic_write_text(
+                os.path.join(g83, ".arabic_translator", "renpy_staging", "translations.json"),
+                json.dumps({
+                    "by_id": {"ts_override_01": "ترجمة عقدة TranslateSay المستقلة"},
+                    "by_source": {},
+                    "strings": {},
+                    "character_names": {},
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            res83 = RenPyInjector().inject(eng83, custom_font_path=custom_no_pfb_font)
+            self.assertTrue(res83.success)
+            self.assertEqual(res83.warnings, [])
+
+            with open(os.path.join(g83, "game", "zz_arabic_translator.rpy"), "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            say_log = []
+            change_lang_calls = []
+            prefs = SimpleNamespace(language=None)
+
+            class Say83:
+                def __init__(self, what, identifier=None):
+                    self.what = what
+                    self.identifier = identifier
+
+                def execute(self):
+                    say_log.append(("Say", self.what))
+
+            class TranslateSay83(Say83):
+                def execute(self):
+                    # تتجاوز execute وتستدعي super() — يجب عدم الترجمة مرتين واستعادة self.what
+                    super().execute()
+
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = Say83
+            ast_mod.TranslateSay = TranslateSay83
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.is_init_phase = lambda: True
+            exp_mod.change_language = lambda lang: change_lang_calls.append(lang)
+            exp_mod.file = lambda rel: open(os.path.join(g83, rel), "rb")
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+
+            saved_sys = {k: sys.modules.get(k) for k in ("renpy.ast", "renpy.exports", "renpy.game")}
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+                mock_config = SimpleNamespace(
+                    rtl=False,
+                    gamedir=os.path.join(g83, "game"),
+                    font_replacement_map={},
+                    replace_text=None,
+                    default_language=None,
+                    language=None,
+                    defer_tl_scripts=True,
+                    change_language_callbacks=[],
+                )
+                env = {
+                    "config": mock_config,
+                    "style": SimpleNamespace(default=SimpleNamespace(font="DejaVuSans.ttf", shaper="harfbuzz", reading_order=None)),
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": SimpleNamespace(),
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+
+                # أثناء init_phase مع defer_tl_scripts: يتم ضبط language بدون استدعاء change_language المبكر
+                self.assertEqual(prefs.language, "arabic")
+                self.assertEqual(change_lang_calls, [])
+
+                # تنفيذ TranslateSay83 المتجاوزة
+                ts_node = TranslateSay83("Original text", identifier="ts_override_01")
+                ts_node.execute()
+                self.assertEqual(say_log[-1], ("Say", "ترجمة عقدة TranslateSay المستقلة"))
+                self.assertEqual(ts_node.what, "Original text")
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+    def test_renpy_699_config_exception_and_no_define_storemodule_regression(self) -> None:
+        """اختبار جذري لـ _Config.__getattr__ (رمي Exception لا AttributeError) ومنع define config.*."""
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from core.backup import atomic_write_text
+        from engines.renpy.injector import RenPyInjector
+        from formats.renpy_handler import clear_renpy_staging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            game_dir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(game_dir)
+            with open(os.path.join(tmp, "renpy", "vc_version.py"), "w", encoding="utf-8") as f:
+                f.write("vc_version = 602\n")
+            with open(os.path.join(game_dir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hi"\n')
+
+            clear_renpy_staging(tmp)
+            atomic_write_text(
+                os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json"),
+                json.dumps({"by_id": {}, "by_source": {"Hi": "أهلاً"}, "strings": {}, "character_names": {}}),
+                encoding="utf-8",
+            )
+            eng = EngineInfo(engine_name="Ren'Py", supported=True, game_dir=tmp, requires_arabic_shaping=False)
+            res = RenPyInjector().inject(eng)
+            self.assertTrue(res.success, res.message)
+
+            hook_path = os.path.join(game_dir, "zz_arabic_translator.rpy")
+            with open(hook_path, "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            # 1. عدم إصدار أي define config.* حتى لا يُنشأ StoreModule لـ store.config في Ren'Py 6.99.5
+            self.assertNotRegex(hook_text, r"(?m)^\s*define\s+config\.")
+
+            # 2. محاكاة Ren'Py _Config.__getattr__ الحقيقي الذي يرمي Exception وليس AttributeError
+            class StrictRenPy699Config:
+                def __init__(self, gdir):
+                    object.__setattr__(self, "_vars", {
+                        "rtl": False,
+                        "gamedir": gdir,
+                        "font_replacement_map": {},
+                        "default_language": None,
+                        "language": None,
+                    })
+
+                def __getattr__(self, name):
+                    cv = object.__getattribute__(self, "_vars")
+                    if name not in cv:
+                        raise Exception(f"config.{name} is not a known configuration variable.")
+                    return cv[name]
+
+                def __setattr__(self, name, value):
+                    cv = object.__getattribute__(self, "_vars")
+                    cv[name] = value
+
+            prefs = SimpleNamespace(language="english")
+            strict_cfg = StrictRenPy699Config(game_dir)
+            pers = SimpleNamespace()
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.change_language = lambda lang: setattr(prefs, "language", lang)
+            exp_mod.file = lambda rel: open(os.path.join(game_dir, rel), "rb")
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = type("Say699", (), {"execute": lambda self: None})
+
+            saved_sys = {k: sys.modules.get(k) for k in ("renpy.ast", "renpy.exports", "renpy.game")}
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+                env = {
+                    "config": strict_cfg,
+                    "style": SimpleNamespace(default=SimpleNamespace(font="DejaVuSans.ttf")),
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": pers,
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+                # RENPY-01: حتى لو كانت اللغة المحفوظة "english"، تُفعّل العربية في أول تشغيل معرّب
+                self.assertEqual(prefs.language, "arabic")
+                self.assertTrue(pers._lingoforge_ar_inited)
+                self.assertTrue(strict_cfg.rtl)
+
+                # وفي التشغيل اللاحق إذا اختار المستخدم الإنجليزية يدوياً، يُحترم اختياره
+                prefs.language = "english"
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+                self.assertEqual(prefs.language, "english")
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+    def test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine(self) -> None:
+        """اختبارات شاملة لـ RENPY-02..05 و CROSS-01..03."""
+        import pickle
+        import struct
+        import sys
+        import zlib
+        from types import ModuleType, SimpleNamespace
+        from core.backup import BackupManager, atomic_write_text
+        from engines.registry import detect_engine_adapter
+        from engines.renpy.injector import RenPyInjector
+        from engines.renpy.rpa_parser import parse_rpa_index, read_rpa_member
+        from engines.renpy.rpy_parser import escape_renpy_string, extract_rpy_entries, unescape_renpy_string
+        from engines.renpy.rpyc_parser import extract_rpyc_entries
+        from engines.renpy.scanner import collect_renpy_sources, invalidate_renpy_collection_cache
+        from formats.renpy_handler import RenPyFormatHandler, clear_renpy_staging
+
+        # 1. RENPY-02: الأسطر المتعددة في define gui.about / textbutton + تطبيع \% و \[ و \{
+        rpy_src = (
+            'define gui.about = _p("""\n'
+            '    First line\n\n'
+            '    Second line\n'
+            '""")\n\n'
+            'screen info():\n'
+            '    textbutton """Click\n'
+            'Me""" action Return()\n'
+            '    textbutton _(\n'
+            '        "Multiline Btn"\n'
+            '    ) action Return()\n\n'
+            'label start:\n'
+            '    "100\\% complete \\[tag] \\{b}"\n'
+        )
+        ents = extract_rpy_entries(rpy_src, "multi.rpy")
+        texts = {e.text for e in ents}
+        self.assertIn("First line\n\nSecond line", texts)
+        self.assertIn("Click\nMe", texts)
+        self.assertIn("Multiline Btn", texts)
+        self.assertIn("100%% complete [[tag] {{b}", texts)
+        self.assertEqual(unescape_renpy_string(r"100\% \[a] \{b}"), "100%% [[a] {{b}")
+        self.assertEqual(escape_renpy_string(unescape_renpy_string(r"100\% complete")), "100%% complete")
+
+        # 2. RENPY-04 (RPA-3.2 multi-part XOR key) & CROSS-02 (zlib bomb guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            k1, k2 = 0x12345678, 0xCAFEBABE
+            combined_key = k1 ^ k2
+            payload = b"hello rpa 3.2"
+            body_prefix = b"RPA-3.2 0000000000000000 12345678 cafebabe\n"
+            offset = len(body_prefix)
+            idx_dict = {"a.txt": [(offset ^ combined_key, len(payload) ^ combined_key)]}
+            comp_idx = zlib.compress(pickle.dumps(idx_dict, protocol=2))
+            idx_off = offset + len(payload)
+            hdr = f"RPA-3.2 {idx_off:016x} {k1:08x} {k2:08x}\n".encode("ascii")
+            rpa32_path = os.path.join(tmp, "test32.rpa")
+            with open(rpa32_path, "wb") as f:
+                f.write(hdr + payload + comp_idx)
+            arc32 = parse_rpa_index(rpa32_path)
+            self.assertIsNotNone(arc32)
+            assert arc32 is not None
+            self.assertEqual(read_rpa_member(rpa32_path, arc32, "a.txt"), payload)
+
+            # CROSS-02: قنبلة zlib تتجاوز الحد تُرفض بأمان بدون استهلاك الذاكرة
+            import engines.renpy.rpa_parser as rpa_mod
+            import engines.renpy.rpyc_parser as rpyc_mod
+            bomb_comp = zlib.compress(b"A" * 4096)
+            old_rpa_cap, old_rpyc_cap = rpa_mod._MAX_RPA_INDEX_BYTES, rpyc_mod._MAX_RPYC_SLOT_BYTES
+            try:
+                rpa_mod._MAX_RPA_INDEX_BYTES = 1024
+                rpyc_mod._MAX_RPYC_SLOT_BYTES = 1024
+                bomb_rpa = os.path.join(tmp, "bomb.rpa")
+                with open(bomb_rpa, "wb") as f:
+                    b_hdr = f"RPA-2.0 {len('RPA-2.0 0000000000000000\n'):016x}\n".encode("ascii")
+                    f.write(b_hdr + bomb_comp)
+                self.assertIsNone(parse_rpa_index(bomb_rpa))
+
+                bomb_rpyc = (
+                    b"RENPY RPC2"
+                    + struct.pack("<III", 1, 34, len(bomb_comp))
+                    + struct.pack("<III", 0, 0, 0)
+                    + bomb_comp
+                )
+                self.assertEqual(extract_rpyc_entries(bomb_rpyc, "bomb.rpyc"), [])
+            finally:
+                rpa_mod._MAX_RPA_INDEX_BYTES = old_rpa_cap
+                rpyc_mod._MAX_RPYC_SLOT_BYTES = old_rpyc_cap
+
+        # 3. RENPY-03: كاش collect_renpy_sources بين scan و RenPyFormatHandler.load + تجدد عند التعديل
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(gdir)
+            sc_path = os.path.join(gdir, "script.rpy")
+            with open(sc_path, "w", encoding="utf-8") as f:
+                f.write('label start:\n    "First line"\n')
+            invalidate_renpy_collection_cache(tmp)
+            c1 = collect_renpy_sources(tmp)
+            c2 = collect_renpy_sources(tmp)
+            self.assertIs(c1, c2)
+            doc = RenPyFormatHandler().load(gdir)
+            self.assertTrue(any(e[2] == "First line" for e in doc.entries))
+            with open(sc_path, "w", encoding="utf-8") as f:
+                f.write('label start:\n    "First line"\n    "Second added line"\n')
+            c3 = collect_renpy_sources(tmp)
+            self.assertIsNot(c1, c3)
+            self.assertTrue(any(e.text == "Second added line" for g in c3.groups for e in g.entries))
+
+        # 4. RENPY-04 (FontGroup unwrap) & RENPY-05 (multi-Say Translate + nested Say) & CROSS-01 (no .bak on rerun)
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Line one"\n    "Line two"\n')
+
+            clear_renpy_staging(tmp)
+            atomic_write_text(
+                os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json"),
+                json.dumps({
+                    "by_id": {"multi_tl_1": "السطر الأول المترجم"},
+                    "by_source": {"Line two": "السطر الثاني المترجم", "Nested line": "سطر متداخل"},
+                    "strings": {},
+                    "character_names": {},
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            eng = EngineInfo(engine_name="Ren'Py", supported=True, game_dir=tmp, requires_arabic_shaping=False)
+            inj = RenPyInjector()
+            r1 = inj.inject(eng)
+            self.assertTrue(r1.success)
+            r2 = inj.inject(eng)
+            self.assertTrue(r2.success)
+            r3 = inj.update_arabic_font(eng, custom_font_path="amiri")
+            self.assertTrue(r3.success)
+            # CROSS-01: إعادة التشغيل و update_font لا تنشئ ملفات .bak للملفات المضافة من الأداة
+            self.assertFalse(os.path.exists(os.path.join(gdir, "zz_arabic_translator.rpy.bak")))
+            self.assertFalse(os.path.exists(os.path.join(gdir, "tl", "arabic", "zz_arabic_strings.rpy.bak")))
+
+            with open(os.path.join(gdir, "zz_arabic_translator.rpy"), "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            class FakeFontGroup8:
+                def __init__(self):
+                    self.map = {}
+
+                def add(self, font, start, end):
+                    if start is None:
+                        self.map[None] = font
+                    else:
+                        for cp in range(start, end + 1):
+                            self.map[cp] = font
+                    return self
+
+            existing_fg = FakeFontGroup8()
+            existing_fg.add("fonts/CJK.ttf", 0x4E00, 0x4E05)
+            existing_fg.add("fonts/BaseLatin.ttf", None, None)
+
+            say_log = []
+            ctx_obj = SimpleNamespace(translate_identifier=None, alternate_translate_identifier=None)
+
+            class SayNode:
+                def __init__(self, what, cb=None):
+                    self.what = what
+                    self.cb = cb
+
+                def execute(self):
+                    say_log.append(self.what)
+                    if self.cb is not None:
+                        self.cb()
+
+            class TlNode:
+                def __init__(self, ident):
+                    self.identifier = ident
+                    self.alternate = None
+
+                def execute(self):
+                    ctx_obj.translate_identifier = self.identifier
+
+            class EndTlNode:
+                def execute(self):
+                    ctx_obj.translate_identifier = None
+
+            prefs = SimpleNamespace(language=None)
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = SayNode
+            ast_mod.Translate = TlNode
+            ast_mod.EndTranslate = EndTlNode
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.change_language = lambda lang: setattr(prefs, "language", lang)
+            exp_mod.file = lambda rel: open(os.path.join(gdir, rel), "rb")
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            game_mod.context = lambda: ctx_obj
+
+            saved_sys = {k: sys.modules.get(k) for k in ("renpy.ast", "renpy.exports", "renpy.game")}
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+                mock_style = SimpleNamespace(default=SimpleNamespace(font=existing_fg))
+                mock_cfg = SimpleNamespace(rtl=False, gamedir=gdir, font_replacement_map={}, language=None)
+                env = {
+                    "FontGroup": FakeFontGroup8,
+                    "config": mock_cfg,
+                    "style": mock_style,
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": SimpleNamespace(),
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+
+                # RENPY-04: جميع قيم FontGroup يجب أن تكون أسماء خطوط نصية لا كائن FontGroup
+                wrapped_fg = mock_style.default.font
+                self.assertIsInstance(wrapped_fg, FakeFontGroup8)
+                self.assertEqual(wrapped_fg.map[0x4E00], "fonts/CJK.ttf")
+                self.assertEqual(wrapped_fg.map[None], "fonts/BaseLatin.ttf")
+                self.assertTrue(all(isinstance(v, str) for v in wrapped_fg.map.values()))
+
+                # RENPY-05: Translate متعددة الأسطر تحفظ المعرّف للسطر الثاني، والـ Say المتداخل يعمل بسياقه الخاص
+                TlNode("multi_tl_1").execute()
+                nested = SayNode("Nested line")
+                SayNode("Untranslated A", cb=nested.execute).execute()
+                SayNode("Untranslated B").execute()
+                EndTlNode().execute()
+                SayNode("Line two").execute()
+                self.assertEqual(say_log[0], "السطر الأول المترجم")
+                self.assertEqual(say_log[1], "سطر متداخل")
+                self.assertEqual(say_log[2], "السطر الأول المترجم")
+                self.assertEqual(say_log[3], "السطر الثاني المترجم")
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+            _, rb_warns = BackupManager.rollback(tmp)
+            self.assertEqual(rb_warns, [])
+            self.assertFalse(os.path.exists(os.path.join(gdir, "zz_arabic_translator.rpy")))
+
+        # 5. CROSS-03: مجلد غير معروف يعطي رسالة عامة لا رسالة Ren'Py الخاصة
+        with tempfile.TemporaryDirectory() as unknown_dir:
+            _, unk_info = detect_engine_adapter(unknown_dir)
+            self.assertFalse(unk_info.supported)
+            self.assertEqual(unk_info.engine_name, "Unknown")
+            self.assertNotIn("لم يتم العثور على بنية محرك Ren'Py", unk_info.unsupported_reason or "")
+            self.assertIn("لم يتم التعرف على محرك مدعوم", unk_info.unsupported_reason or "")
+
+        # 6. استخراج show/call screen (UserStatement و .rpy) + ui.text/Text + خطاف Text.set_text
+        sc_rpy = (
+            'label start:\n'
+            '    show screen phone_message("Kelsey", "I arrived in Mexico!")\n'
+            '    show screen sex_stop("akki_stop_now")\n'
+            '    call screen custom_popup(title="Warning Box")\n'
+            '    $ t = ui.text("Dynamic UI label")\n'
+        )
+        sc_rpy_ents = {e.text for e in extract_rpy_entries(sc_rpy, "sc_call.rpy")}
+        self.assertIn("Kelsey", sc_rpy_ents)
+        self.assertIn("I arrived in Mexico!", sc_rpy_ents)
+        self.assertIn("Warning Box", sc_rpy_ents)
+        self.assertIn("Dynamic UI label", sc_rpy_ents)
+        self.assertNotIn("akki_stop_now", sc_rpy_ents)
+
+        from engines.renpy.rpyc_parser import RpycAstNode, build_rpyc_v2_bytes
+        rpyc_user = build_rpyc_v2_bytes([
+            RpycAstNode("renpy.ast", "UserStatement", {
+                "line": 'show screen phone_message("Chelsea", "Party tonight!")',
+                "linenumber": 12,
+            }),
+            RpycAstNode("renpy.ast", "UserStatement", {
+                "line": 'show screen cum_timer(0.2, "bath_doggy_cum")',
+                "linenumber": 14,
+            }),
+        ])
+        rpyc_user_ents = {e.text for e in extract_rpyc_entries(rpyc_user, "user_stmt.rpyc")}
+        self.assertIn("Chelsea", rpyc_user_ents)
+        self.assertIn("Party tonight!", rpyc_user_ents)
+        self.assertNotIn("bath_doggy_cum", rpyc_user_ents)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "game")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write('label start:\n    "Hi"\n')
+            clear_renpy_staging(tmp)
+            atomic_write_text(
+                os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json"),
+                json.dumps({
+                    "by_id": {},
+                    "by_source": {"I arrived in Mexico!": "وصلت إلى المكسيك!"},
+                    "strings": {"Kelsey": "كيلسي"},
+                    "character_names": {},
+                }, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            eng = EngineInfo(engine_name="Ren'Py", supported=True, game_dir=tmp, requires_arabic_shaping=False)
+            self.assertTrue(RenPyInjector().inject(eng).success)
+            with open(os.path.join(gdir, "zz_arabic_translator.rpy"), "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            rendered_texts = []
+
+            class FakeText:
+                def __init__(self):
+                    self.tokenized = False
+
+                def set_text(self, text, *a, **kw):
+                    rendered_texts.append(text)
+
+            class FakeLayout2:
+                def rtl_paragraph(self, p):
+                    return p, True
+
+            text_mod = ModuleType("renpy.text.text")
+            text_mod.Layout = FakeLayout2
+            text_mod.Text = FakeText
+            prefs = SimpleNamespace(language=None)
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.change_language = lambda lang: setattr(prefs, "language", lang)
+            exp_mod.file = lambda rel: open(os.path.join(gdir, rel), "rb")
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = type("SayTxt", (), {"execute": lambda self: None})
+            saved_sys = {k: sys.modules.get(k) for k in ("renpy.ast", "renpy.exports", "renpy.game", "renpy.text.text")}
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules["renpy.text.text"] = text_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                env = {
+                    "config": SimpleNamespace(rtl=False, gamedir=gdir, font_replacement_map={}, language=None),
+                    "style": SimpleNamespace(default=SimpleNamespace(font="DejaVuSans.ttf")),
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": SimpleNamespace(),
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+                ft = FakeText()
+                ft.set_text("Kelsey")
+                ft.set_text(["I arrived in Mexico!"])
+                self.assertEqual(rendered_texts, ["كيلسي", ["وصلت إلى المكسيك!"]])
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+    def test_renpy_non_english_latin_tl_en_and_language_selector_overlay(self) -> None:
+        """اختبار RENPY-08 (سكربت لاتيني غير إنجليزي مثل الإسبانية مع tl/english) و RENPY-09 (زر العربية في شاشة اللغة وإعادة الحقن)."""
+        import sys
+        from types import ModuleType, SimpleNamespace
+        from core.backup import atomic_write_text
+        from engines.renpy.injector import RenPyInjector
+        from engines.renpy.scanner import collect_renpy_sources, invalidate_renpy_collection_cache
+        from formats.renpy_handler import clear_renpy_staging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "game")
+            tl_en = os.path.join(gdir, "tl", "english")
+            os.makedirs(os.path.join(tmp, "renpy"))
+            os.makedirs(tl_en)
+
+            # 1. RENPY-08: لعبة إسبانية أساسية مع tl/english/
+            base_lines = [
+                'define l = Character("Lucy")',
+                'label start:',
+                '    "Comenzar la aventura con todos los amigos para vivir una nueva historia."',
+                '    "¿Cómo estás hoy? Espero que tengas un buen día con nosotros y mucha suerte."',
+                '    "No sé qué decir sobre la situación en la ciudad pero vamos a ver qué pasa."',
+                '    "Por favor, dime qué quieres hacer ahora porque tenemos poco tiempo para salir."',
+            ]
+            # تكرار كافٍ لعينات الإسبانية مقابل الإنجليزية
+            for idx in range(18):
+                base_lines.append(
+                    f'    "Esta es una frase en español para la escena {idx} con palabras comunes para probar."'
+                )
+            with open(os.path.join(gdir, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write("\n".join(base_lines) + "\n")
+
+            en_lines = [
+                "translate english strings:",
+                '    old "Comenzar"',
+                '    new "Start"',
+                '    old "Salir"',
+                '    new "Exit"',
+            ]
+            for idx in range(22):
+                en_lines.extend([
+                    f"translate english line_{idx}:",
+                    f'    "This is an English line for scene {idx} with common words that should match."',
+                ])
+            with open(os.path.join(tl_en, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write("\n".join(en_lines) + "\n")
+
+            invalidate_renpy_collection_cache(tmp)
+            col = collect_renpy_sources(tmp, use_cache=False)
+            self.assertTrue(col.used_tl_english)
+            tl_grp = next(g for g in col.groups if g.group_id == "tl_english")
+            self.assertTrue(any(e.old_key == "Comenzar" and e.text == "Start" for e in tl_grp.entries))
+            self.assertTrue(any(e.kind == "character_name" and e.text == "Lucy" for e in tl_grp.entries))
+
+            # التحقق أن لعبة إنجليزية حقيقية مع tl/english صغيرة لا تتحول خطأً إلى tl/english
+            eng_tmp = os.path.join(tmp, "EngBase")
+            eng_g = os.path.join(eng_tmp, "game")
+            eng_tl = os.path.join(eng_g, "tl", "english")
+            os.makedirs(os.path.join(eng_tmp, "renpy"))
+            os.makedirs(eng_tl)
+            with open(os.path.join(eng_g, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write(
+                    'label start:\n'
+                    + "\n".join(
+                        f'    "You are standing in the forest and the wind is blowing with that sound {i}."'
+                        for i in range(25)
+                    )
+                    + "\n"
+                )
+            with open(os.path.join(eng_tl, "script.rpy"), "w", encoding="utf-8") as f:
+                f.write(
+                    "translate english strings:\n"
+                    '    old "Start"\n'
+                    '    new "Start"\n'
+                )
+            col_eng = collect_renpy_sources(eng_tmp, use_cache=False)
+            self.assertFalse(col_eng.used_tl_english)
+
+            # 2. RENPY-09: بناء جديد يفعل العربية حتى مع وجود _lingoforge_ar_inited من جولة سابقة + زر العربية في شاشة اللغة
+            clear_renpy_staging(tmp)
+            atomic_write_text(
+                os.path.join(tmp, ".arabic_translator", "renpy_staging", "translations.json"),
+                json.dumps({"by_id": {}, "by_source": {}, "strings": {"Comenzar": "ابدأ"}, "character_names": {}}),
+                encoding="utf-8",
+            )
+            eng_info = EngineInfo(engine_name="Ren'Py", supported=True, game_dir=tmp, requires_arabic_shaping=False)
+            self.assertTrue(RenPyInjector().inject(eng_info).success)
+            with open(os.path.join(gdir, "zz_arabic_translator.rpy"), "r", encoding="utf-8") as f:
+                hook_text = f.read()
+
+            pers = SimpleNamespace(_lingoforge_ar_inited=True)
+            prefs = SimpleNamespace(language="english")
+            active_screens = {"idiomas": True}
+
+            class FakeLangAction:
+                def __init__(self, lang):
+                    self.language = lang
+
+            class FakeRetAction:
+                pass
+
+            class FakeBox:
+                def __init__(self):
+                    self.children = []
+
+                def add(self, d):
+                    self.children.append(d)
+
+            class FakeDetached:
+                def add(self, d, key):
+                    self.child = d
+                    FakeUI.stack.pop()
+
+            class FakeUI:
+                stack = ["layer_master"]
+
+                @staticmethod
+                def detached():
+                    det = FakeDetached()
+                    FakeUI.stack.append(det)
+                    return det
+
+                @staticmethod
+                def textbutton(label, **kw):
+                    text_w = SimpleNamespace(text=label)
+                    btn = SimpleNamespace(
+                        label=label,
+                        child=text_w,
+                        kwargs=kw,
+                        clicked=kw.get("clicked"),
+                        action=kw.get("clicked"),
+                    )
+                    if FakeUI.stack and hasattr(FakeUI.stack[-1], "add"):
+                        FakeUI.stack[-1].add(btn, None)
+                    return text_w
+
+            class FakeScreenDisplayable:
+                def __init__(self, screen_name, builder, transient=False):
+                    self.screen_name = (screen_name,)
+                    self.transient = transient
+                    self.phase = 1
+                    self.restarting = False
+                    self.child = None
+                    self._builder = builder
+
+                def update(self):
+                    self.child = self._builder()
+                    self.phase = 2
+                    return {}
+
+            # محاكاة SL2 AST حقيقية + شاشة تستدعي شاشة فرعية عبر SLUse
+            idiomas_ast = SimpleNamespace(
+                children=[
+                    SimpleNamespace(
+                        keyword=[("action", '[Language("english"), SetVariable("persistent.lang_selected", True), Return()]')],
+                        children=[],
+                    )
+                ],
+                keyword=[],
+            )
+            prefs_sub_ast = SimpleNamespace(
+                children=[SimpleNamespace(keyword=[("action", 'Language("chinese")')], children=[])],
+                keyword=[],
+            )
+            prefs_ast = SimpleNamespace(
+                children=[SimpleNamespace(target="prefs_sub", block=None)],
+                keyword=[],
+            )
+            main_menu_ast = SimpleNamespace(
+                children=[SimpleNamespace(keyword=[("action", "Start()")], children=[])],
+                keyword=[],
+            )
+
+            screen_mod = ModuleType("renpy.display.screen")
+            screen_mod.ScreenDisplayable = FakeScreenDisplayable
+            screen_mod.screens_by_name = {
+                "idiomas": {None: SimpleNamespace(ast=idiomas_ast)},
+                "prefs_sub": {None: SimpleNamespace(ast=prefs_sub_ast)},
+                "preferences": {None: SimpleNamespace(ast=prefs_ast)},
+                "main_menu": {None: SimpleNamespace(ast=main_menu_ast)},
+            }
+
+            tl_mod = ModuleType("renpy.translation")
+
+            def _base_change_language(lang):
+                prefs.language = lang
+                if lang == "chinese":
+                    mock_cfg.font_replacement_map[("Fonts/HandyCasual.ttf", False, False)] = ("Fonts/CJK.ttf", False, False)
+
+            tl_mod.change_language = _base_change_language
+
+            exp_mod = ModuleType("renpy.exports")
+            exp_mod.change_language = _base_change_language
+            exp_mod.file = lambda rel: open(os.path.join(gdir, rel), "rb")
+            # محاكاة prepare_screens(): current_screen() == None وقت @renpy.pure Language(...)
+            exp_mod.current_screen = lambda: None
+            exp_mod.get_screen = lambda sname: object() if active_screens.get(sname) else None
+            game_mod = ModuleType("renpy.game")
+            game_mod.preferences = prefs
+            ast_mod = ModuleType("renpy.ast")
+            ast_mod.Say = type("Say9", (), {"execute": lambda self: None})
+
+            saved_sys = {
+                k: sys.modules.get(k)
+                for k in ("renpy.ast", "renpy.exports", "renpy.game", "renpy.display.screen", "renpy.translation")
+            }
+            try:
+                sys.modules["renpy.ast"] = ast_mod
+                sys.modules["renpy.exports"] = exp_mod
+                sys.modules["renpy.game"] = game_mod
+                sys.modules["renpy.display.screen"] = screen_mod
+                sys.modules["renpy.translation"] = tl_mod
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+
+                # config بدون change_language_callbacks (كما في Ren'Py 8.x) ومع suppress_overlay=True
+                mock_cfg = SimpleNamespace(
+                    rtl=False,
+                    gamedir=gdir,
+                    font_replacement_map={},
+                    language=None,
+                    overlay_functions=[],
+                )
+                def_style = SimpleNamespace(font="Fonts/komika.ttf", shaper="unicode", reading_order="ltr")
+                env = {
+                    "config": mock_cfg,
+                    "style": SimpleNamespace(default=def_style),
+                    "renpy": exp_mod,
+                    "_preferences": prefs,
+                    "persistent": pers,
+                    "Language": FakeLangAction,
+                    "Return": FakeRetAction,
+                    "ui": FakeUI,
+                    "suppress_overlay": True,
+                }
+                self._exec_renpy_hook_script(hook_text, env, run_none=False)
+                # بناء جديد يفرض العربية مرة واحدة حتى لو كان _lingoforge_ar_inited=True من جولة سابقة
+                self.assertEqual(prefs.language, "arabic")
+                self.assertTrue(mock_cfg.rtl)
+                self.assertEqual(def_style.shaper, "harfbuzz")
+
+                # استدعاء Language أثناء prepare_screens (current_screen() == None)
+                FakeLangAction("english")
+
+                # 2أ: شاشة idiomas في splashscreen (suppress_overlay=True) تحصل على زر العربية مباشرة داخل child
+                def _build_idiomas():
+                    box = FakeBox()
+                    box.add(SimpleNamespace(clicked=[FakeLangAction("english"), FakeRetAction()], action=None))
+                    return box
+
+                sd_idiomas = FakeScreenDisplayable("idiomas", _build_idiomas, transient=True)
+                sd_idiomas.update()
+                ar_btns = [c for c in sd_idiomas.child.children if getattr(c, "_lingoforge_ar_lang_btn", False)]
+                self.assertEqual(len(ar_btns), 1)
+                self.assertEqual(ar_btns[0].label, "العربية (Arabic)")
+                self.assertEqual(ar_btns[0].kwargs.get("text_font"), "tl/arabic/fonts/NotoKufiArabic-Regular.ttf")
+                self.assertEqual(ar_btns[0].kwargs.get("text_shaper"), "harfbuzz")
+                self.assertTrue(isinstance(ar_btns[0].clicked, list))
+                self.assertEqual(ar_btns[0].clicked[0].language, "arabic")
+                self.assertIsInstance(ar_btns[0].clicked[1], FakeRetAction)
+                self.assertEqual(FakeUI.stack, ["layer_master"])
+
+                # تحديث متكرر لا يضاعف الزر
+                sd_idiomas.update()
+                self.assertEqual(len([c for c in sd_idiomas.child.children if getattr(c, "_lingoforge_ar_lang_btn", False)]), 1)
+
+                # 2ب: شاشة preferences (ترث SLUse + بدون Return) تحصل على زر العربية بدون Return
+                sd_prefs = FakeScreenDisplayable("preferences", lambda: FakeBox(), transient=False)
+                sd_prefs.update()
+                pref_btns = [c for c in sd_prefs.child.children if getattr(c, "_lingoforge_ar_lang_btn", False)]
+                self.assertEqual(len(pref_btns), 1)
+                self.assertEqual(pref_btns[0].clicked.language, "arabic")
+
+                # 2ج: شاشة SL1/ديناميكية بلا AST (مثل Ren'Py 6.99) تُكتشف من أبنائها في وقت التشغيل
+                def _build_sl1_lang():
+                    box = FakeBox()
+                    box.add(SimpleNamespace(clicked=[FakeLangAction("espanol"), FakeRetAction()], action=None))
+                    return box
+
+                sd_sl1 = FakeScreenDisplayable("alt_lang_sl1", _build_sl1_lang, transient=False)
+                sd_sl1.update()
+                sl1_btns = [c for c in sd_sl1.child.children if getattr(c, "_lingoforge_ar_lang_btn", False)]
+                self.assertEqual(len(sl1_btns), 1)
+                self.assertIsInstance(sl1_btns[0].clicked, list)
+
+                # 2د: شاشة عادية (main_menu) بدون أزرار لغة لا يضاف لها زر العربية
+                sd_mm = FakeScreenDisplayable("main_menu", lambda: FakeBox(), transient=False)
+                sd_mm.update()
+                self.assertEqual([c for c in sd_mm.child.children if getattr(c, "_lingoforge_ar_lang_btn", False)], [])
+
+                # 2هـ: التبديل من العربية إلى الصينية ثم العودة للعربية عبر tl_mod.change_language
+                tl_mod.change_language("chinese")
+                self.assertEqual(prefs.language, "chinese")
+                self.assertFalse(mock_cfg.rtl)
+                self.assertEqual(def_style.font, "Fonts/komika.ttf")
+                self.assertEqual(
+                    mock_cfg.font_replacement_map.get(("Fonts/HandyCasual.ttf", False, False)),
+                    ("Fonts/CJK.ttf", False, False),
+                )
+                tl_mod.change_language("arabic")
+                self.assertEqual(prefs.language, "arabic")
+                self.assertTrue(mock_cfg.rtl)
+                self.assertEqual(def_style.shaper, "harfbuzz")
+                self.assertEqual(def_style.font, "tl/arabic/fonts/NotoKufiArabic-Regular.ttf")
+            finally:
+                sys.modules.pop("_lingoforge_renpy_ar_rt", None)
+                for k, old_v in saved_sys.items():
+                    if old_v is None:
+                        sys.modules.pop(k, None)
+                    else:
+                        sys.modules[k] = old_v
+
+
 class Batch1HardeningRegressionTests(unittest.TestCase):
     """اختبارات انحدار الحزمة 1 (التشبيك المتداخل، الحماية، النسخ الاحتياطي، RPG Maker، و Godot RSRC)."""
 

@@ -6,6 +6,7 @@ from typing import Callable, List, Optional, Sequence, Tuple
 from core.models import EngineInfo
 from engines.base import GameEngineAdapter
 from engines.godot.adapter import GodotAdapter
+from engines.renpy.adapter import RenPyAdapter
 from engines.rpgmaker.adapter import RPGMakerAdapter
 from engines.unity.adapter import UnityAdapter
 from engines.unreal.adapter import UnrealAdapter
@@ -17,6 +18,7 @@ _ADAPTER_FACTORIES: Tuple[Callable[[], GameEngineAdapter], ...] = (
     RPGMakerAdapter,
     GodotAdapter,
     UnrealAdapter,
+    RenPyAdapter,
 )
 
 
@@ -51,7 +53,7 @@ def detect_engine_adapter(
             return adapter, info
         if (
             recognized_unsupported is None
-            and info.engine_name not in ("", "Unknown", "Unity", "RPG Maker", "Godot", "Unreal Engine")
+            and info.engine_name not in ("", "Unknown", "Unity", "RPG Maker", "Godot", "Unreal Engine", "Ren'Py")
         ):
             recognized_unsupported = (adapter, info)
 
@@ -65,7 +67,15 @@ def detect_engine_adapter(
             game_dir=game_dir,
             unsupported_reason="تعذر التعرف على محرك اللعبة.",
         )
-    elif len(candidates) > 1 and not last_info.unsupported_reason:
-        last_info.unsupported_reason = "لم يتم التعرف على محرك مدعوم في مجلد اللعبة المحدد."
+    elif len(candidates) > 1:
+        last_info = EngineInfo(
+            engine_name="Unknown",
+            supported=False,
+            game_dir=game_dir,
+            unsupported_reason=(
+                "لم يتم التعرف على محرك مدعوم في مجلد اللعبة المحدد "
+                "(Unity / Unreal Engine / Godot / RPG Maker / Ren'Py)."
+            ),
+        )
 
     return last_adapter, last_info

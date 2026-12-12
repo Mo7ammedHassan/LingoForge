@@ -44,6 +44,7 @@ _OVERLAY_FORMATS = (
     "unity_code",
     "godot_pck",
     "godot_csharp",
+    "renpy_game",
     "unreal_pak",
     "unreal_exe_loctext",
     "unreal_uasset_ftext",
@@ -261,7 +262,7 @@ class AutoTranslatorPipeline:
 
         try:
             with GameProcessLock(game_dir):
-                return self._translate_impl(
+                report = self._translate_impl(
                     game_dir,
                     dry_run=False,
                     skip_inject=skip_inject,
@@ -580,6 +581,11 @@ class AutoTranslatorPipeline:
 
             for selected, staged_path in direct_ops:
                 atomic_copy_file(staged_path, selected.path, tmp_suffix=COMMIT_TMP_SUFFIX)
+
+            if any(sel.format_name == "renpy_game" for sel, _, _, _ in overlay_ops):
+                from formats.renpy_handler import clear_renpy_staging
+
+                clear_renpy_staging(game_dir)
 
             if any(
                 sel.format_name in (

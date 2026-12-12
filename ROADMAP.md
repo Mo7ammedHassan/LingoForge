@@ -53,10 +53,11 @@
 
 ## P3 — التوسّع لمحركات جديدة
 
-### 6. دعم محرك **Ren'Py**
-- **النطاق المقترح:**
-  - إنشاء محوّل `engines/renpy/` (`detector.py`, `scanner.py`, `adapter.py`, `injector.py`) متوافق مع `GameEngineAdapter`.
-  - دعم استخراج وترجمة ملفات `game/tl/<lang>/*.rpy` وملفات `.rpy` النصية، وقراءة أرشيفات `.rpa` دون إتلاف الأصل، وحماية وسوم Ren'Py (`{color=...}`, `{w}`, `[player_name]`)، وحقن ملف الخط العربي وتهيئة `gui.text_font` / RTL في Ren'Py 7/8.
+### 6. دعم محرك **Ren'Py** — *[مُنجز]*
+- **ما تم تنفيذه:**
+  - إنشاء محوّل `engines/renpy/` (`detector.py`, `rpa_parser.py`, `rpyc_parser.py`, `rpy_parser.py`, `scanner.py`, `injector.py`, `adapter.py`) متوافق مع `GameEngineAdapter` ومحلل [formats/renpy_handler.py](file:///c:/Users/asus/OneDrive/Desktop/tr/translator/formats/renpy_handler.py) (`renpy_game`).
+  - دعم استخراج النصوص بأمان (دون تنفيذ `pickle` خبيث) من أرشيفات `.rpa` (`RPA-2.0`/`3.0`/`3.2`)، وملفات `.rpyc`/`.rpymc` (`RENPY RPC2`)، وسكربتات `.rpy`/`.rpym`، والكشف التلقائي عن `game/tl/english/` للألعاب غير الإنجليزية، وحماية متغيرات/وسوم Ren'Py (`[var]`, `{tag}`, `%(name)s`, `[[`, `{{`).
+  - نشر الترجمة بدون تعديل `.rpa`/`.rpyc` الأصلية عبر `game/tl/arabic/` (`zz_arabic_strings.rpy` و`zz_arabic_data.json` والخطوط العربية) مع `game/zz_arabic_translator.rpy` (متوافق مع Python 2.7 في Ren'Py 7 وPython 3 في Ren'Py 8) لتفعيل `config.rtl = True` والـ HarfBuzz/FriBidi الأصلي (`requires_arabic_shaping=False`) و`Rollback` كامل.
 
 ### 7. محركات إضافية حسب الحاجة العملية
 - **GameMaker Studio (`data.win` / نصوص JSON/INI الخارجية):** استخراج النصوص وحقن الخط عند توفر ألعاب اختبار فعلية.
