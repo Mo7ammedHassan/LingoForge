@@ -43,6 +43,7 @@ _OVERLAY_FORMATS = (
     "unity_assets",
     "unity_code",
     "godot_pck",
+    "godot_csharp",
     "unreal_pak",
     "unreal_exe_loctext",
     "unreal_uasset_ftext",

@@ -2733,7 +2733,10 @@ class Godot3And4Tests(unittest.TestCase):
                 'theme/custom_font="res://arabic_l10n/NotoKufiArabic-Regular.ttf"',
                 cfg_txt,
             )
-            self.assertNotIn("[autoload]", cfg_txt)
+            self.assertIn("[autoload]", cfg_txt)
+            self.assertIn('ArabicL10n="*res://arabic_l10n/arabic_autoload.gd"', cfg_txt)
+            autoload_gd = os.path.join(tmp, "arabic_l10n", "arabic_autoload.gd")
+            self.assertTrue(os.path.isfile(autoload_gd))
 
             patch_pck = os.path.join(tmp, "arabic_l10n", "arabic_patch.pck")
             self.assertTrue(os.path.isfile(patch_pck))
@@ -2745,6 +2748,7 @@ class Godot3And4Tests(unittest.TestCase):
             _, warnings = AutoTranslatorPipeline.rollback(tmp)
             self.assertEqual(warnings, [])
             self.assertFalse(os.path.exists(override_path))
+            self.assertFalse(os.path.exists(autoload_gd))
             self.assertFalse(os.path.exists(ui_ar_po))
             self.assertFalse(os.path.exists(hints_ar_po))
             self.assertFalse(os.path.exists(story_ar_po))

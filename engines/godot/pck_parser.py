@@ -1,13 +1,15 @@
 # -*- coding: utf-8 -*-
 """محلل ثنائي بلغة Python خالصة لحزم Godot (.pck المستقلة والمدمجة في .exe) وملفات .translation و project.godot."""
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import gzip
 import hashlib
 import os
 import re
 import struct
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+from typing import Any, BinaryIO, Dict, List, Optional, Sequence, Tuple
 import zlib
 
 
@@ -192,6 +194,23 @@ class PckInfo:
     dir_offset: int = 0
     dir_encrypted: bool = False
     entries: List[PckEntry] = field(default_factory=list)
+    entries_by_res_lower: Dict[str, PckEntry] = field(default_factory=dict)
+
+
+_PCK_INDEX_CACHE_LOCK = threading.Lock()
+_PCK_INDEX_CACHE: "OrderedDict[Tuple[str, int, int], PckInfo]" = OrderedDict()
+_PCK_INDEX_CACHE_MAX = 16
+
+
+def invalidate_pck_cache(file_path: Optional[str] = None) -> None:
+    """مسح كاش فهارس حزم Godot .pck كلياً أو لحزمة محددة."""
+    with _PCK_INDEX_CACHE_LOCK:
+        if file_path is None:
+            _PCK_INDEX_CACHE.clear()
+            return
+        norm = os.path.normcase(os.path.abspath(file_path))
+        for k in [k for k in _PCK_INDEX_CACHE if k[0] == norm]:
+            _PCK_INDEX_CACHE.pop(k, None)
 
 
 def normalize_res_path(path: str) -> str:
@@ -239,16 +258,33 @@ def locate_pck_in_file(file_path: str) -> Optional[Tuple[int, int]]:
 
 
 def parse_pck_header_and_entries(file_path: str) -> Optional[PckInfo]:
-    """قراءة ترويسة وفهرس حزمة Godot .pck (v1 و v2+) بدون تعديل الملف."""
-    located = locate_pck_in_file(file_path)
+    """قراءة ترويسة وفهرس حزمة Godot .pck (v1 و v2+) مع كاش مقيّد بدون تعديل الملف."""
+    abs_path = os.path.abspath(file_path)
+    cache_key: Optional[Tuple[str, int, int]] = None
+    try:
+        st = os.stat(abs_path)
+        cache_key = (
+            os.path.normcase(abs_path),
+            int(st.st_size),
+            int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))),
+        )
+        with _PCK_INDEX_CACHE_LOCK:
+            cached = _PCK_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _PCK_INDEX_CACHE.move_to_end(cache_key)
+                return cached
+    except OSError:
+        return None
+
+    located = locate_pck_in_file(abs_path)
     if not located:
         return None
 
     pck_offset, pck_size = located
     is_embedded = pck_offset > 0
     try:
-        file_size = os.path.getsize(file_path)
-        with open(file_path, "rb") as f:
+        file_size = os.path.getsize(abs_path)
+        with open(abs_path, "rb") as f:
             f.seek(pck_offset)
             hdr = f.read(20)
             if len(hdr) < 20:
@@ -353,27 +389,62 @@ def parse_pck_header_and_entries(file_path: str) -> Optional[PckInfo]:
                             abs_off = alt_off
 
                 if abs_off + size <= file_size:
-                    info.entries.append(
-                        PckEntry(
-                            res_path=res_path,
-                            offset=abs_off,
-                            size=size,
-                            md5=md5,
-                            encrypted=bool(entry_flags & 0x01),
-                        )
+                    entry_obj = PckEntry(
+                        res_path=res_path,
+                        offset=abs_off,
+                        size=size,
+                        md5=md5,
+                        encrypted=bool(entry_flags & 0x01),
                     )
+                    info.entries.append(entry_obj)
+                    info.entries_by_res_lower[res_path.lower()] = entry_obj
+            if cache_key is not None:
+                with _PCK_INDEX_CACHE_LOCK:
+                    _PCK_INDEX_CACHE[cache_key] = info
+                    _PCK_INDEX_CACHE.move_to_end(cache_key)
+                    while len(_PCK_INDEX_CACHE) > _PCK_INDEX_CACHE_MAX:
+                        _PCK_INDEX_CACHE.popitem(last=False)
             return info
     except OSError:
         return None
 
 
-def read_pck_entry_bytes(pck_info: PckInfo, entry: PckEntry) -> bytes:
-    """استخراج بايتات ملف واحد من داخل حزمة .pck (أو .exe مدمج) دون تعديلها."""
+def read_pck_entry_bytes(
+    pck_info: PckInfo,
+    entry: PckEntry,
+    fp: Optional[BinaryIO] = None,
+) -> bytes:
+    """استخراج بايتات ملف واحد من داخل حزمة .pck (أو .exe مدمج) مع دعم مشاركة مقبض الملف."""
     if entry.encrypted or entry.size <= 0:
         return b""
+    if fp is not None:
+        fp.seek(entry.offset)
+        return fp.read(entry.size)
     with open(pck_info.container_path, "rb") as f:
         f.seek(entry.offset)
         return f.read(entry.size)
+
+
+def read_pck_entries_batch(
+    pck_info: PckInfo,
+    entries: Sequence[PckEntry],
+) -> Dict[str, bytes]:
+    """قراءة دفعة ملفات من .pck بفتح ملف واحد مرتّب بالإزاحات لتقليل استدعاءات النظام."""
+    ordered = sorted(
+        (e for e in entries if not e.encrypted and e.size > 0),
+        key=lambda e: e.offset,
+    )
+    out: Dict[str, bytes] = {}
+    if not ordered:
+        return out
+    try:
+        with open(pck_info.container_path, "rb") as f:
+            for entry in ordered:
+                f.seek(entry.offset)
+                out[entry.res_path] = f.read(entry.size)
+    except OSError:
+        pass
+    return out
 
 
 def extract_pck_entry_by_path(container_path: str, res_path: str) -> Optional[bytes]:
@@ -840,15 +911,51 @@ def _get_rsrc_string_name(idx: int, string_table: List[str], reader: _BinaryRead
     return ""
 
 
+_MAX_RSCC_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def _decompress_zlib_bounded_chunk(
+    blk: bytes,
+    wbits: int,
+    max_bytes: int,
+) -> Optional[bytes]:
+    if max_bytes <= 0:
+        return None
+    decomp = zlib.decompressobj(wbits)
+    out_chunks: List[bytes] = []
+    total = 0
+    step = 262144
+    for pos in range(0, len(blk), step):
+        piece = decomp.decompress(blk[pos : pos + step], max_bytes - total + 1)
+        total += len(piece)
+        if total > max_bytes:
+            return None
+        if piece:
+            out_chunks.append(piece)
+    tail = decomp.flush(max_bytes - total + 1)
+    total += len(tail)
+    if total > max_bytes:
+        return None
+    if tail:
+        out_chunks.append(tail)
+    return b"".join(out_chunks)
+
+
 def _decompress_rscc_if_needed(raw_bytes: bytes) -> bytes:
-    """فك ضغط موارد Godot المضغوطة ببصمة RSCC (Zlib/Gzip) وإعادة ترويسة RSRC إن غابت."""
+    """فك ضغط موارد Godot المضغوطة ببصمة RSCC (Zlib/Gzip) بحد ذاكرة آمن وإعادة ترويسة RSRC إن غابت."""
     if len(raw_bytes) < 16 or raw_bytes[:4] != RSCC_MAGIC:
         return raw_bytes
 
     _, mode, block_size, read_total = struct.unpack_from("<IIII", raw_bytes, 0)
-    if block_size <= 0 or read_total > 100_000_000 or mode not in (1, 3):
+    if (
+        block_size <= 0
+        or read_total <= 0
+        or read_total > _MAX_RSCC_DECOMPRESSED_BYTES
+        or mode not in (1, 3)
+    ):
         return raw_bytes
 
+    max_total = min(_MAX_RSCC_DECOMPRESSED_BYTES, read_total + 65536)
     candidates = [(read_total // block_size) + 1]
     alt_bc = max(1, (read_total + block_size - 1) // block_size)
     if alt_bc not in candidates:
@@ -867,20 +974,25 @@ def _decompress_rscc_if_needed(raw_bytes: bytes) -> bytes:
         for cs in csizes:
             blk = raw_bytes[pos : pos + cs]
             pos += cs
+            remaining_budget = max_total - len(out)
+            if remaining_budget <= 0:
+                ok = False
+                break
+            dec: Optional[bytes] = None
             try:
                 if mode == 1:
                     try:
-                        out.extend(zlib.decompress(blk))
+                        dec = _decompress_zlib_bounded_chunk(blk, zlib.MAX_WBITS, remaining_budget)
                     except zlib.error:
-                        out.extend(zlib.decompress(blk, -zlib.MAX_WBITS))
+                        dec = _decompress_zlib_bounded_chunk(blk, -zlib.MAX_WBITS, remaining_budget)
                 else:
-                    try:
-                        out.extend(gzip.decompress(blk))
-                    except OSError:
-                        out.extend(zlib.decompress(blk, 16 + zlib.MAX_WBITS))
+                    dec = _decompress_zlib_bounded_chunk(blk, 16 + zlib.MAX_WBITS, remaining_budget)
             except Exception:
+                dec = None
+            if dec is None:
                 ok = False
                 break
+            out.extend(dec)
         if ok and len(out) >= read_total:
             decompressed = bytes(out[:read_total])
             return decompressed if decompressed[:4] == RSRC_MAGIC else (RSRC_MAGIC + decompressed)
@@ -908,6 +1020,7 @@ def extract_translation_rsrc_details(raw_bytes: bytes) -> Optional[Dict[str, Any
     ver_format = reader.u32()
     res_type = reader.unicode_string()
     _importmd_ofs = reader.u64()
+    flags = 0
     if ver_format >= 4:
         flags = reader.u32()
         _uid = reader.u64()
@@ -932,7 +1045,9 @@ def extract_translation_rsrc_details(raw_bytes: bytes) -> Optional[Dict[str, Any
     for _ in range(ext_count):
         reader.unicode_string()  # type
         reader.unicode_string()  # path
-        if ver_format >= 4:
+        if ver_format >= 4 and (flags & 0x02):
+            if reader.remaining() < 8:
+                return None
             reader.u64()  # uid
 
     int_count = reader.u32()

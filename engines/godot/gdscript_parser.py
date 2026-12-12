@@ -1231,26 +1231,36 @@ def extract_translatable_gdc_entries(
     pck_info: PckInfo,
     entry: PckEntry,
     covered_strings: Optional[Set[str]] = None,
+    raw_bytes: Optional[bytes] = None,
+    all_res_paths: Optional[Sequence[str]] = None,
+    pre_read_map: Optional[Dict[str, bytes]] = None,
 ) -> Tuple[bool, List[Tuple[int, str, str]], bool]:
     """استخراج الثوابت النصية القابلة للترجمة من ملف .gdc مع التحليل السياقي والتفاضلي للغات الشقيقة."""
-    all_paths = [e.res_path for e in pck_info.entries]
+    all_paths = list(all_res_paths) if all_res_paths is not None else [e.res_path for e in pck_info.entries]
     is_sibling, sibling_paths = find_sibling_script_paths(all_paths, entry.res_path)
     if is_sibling:
         return True, [], False
 
-    raw = read_pck_entry_bytes(pck_info, entry)
+    raw = raw_bytes if raw_bytes is not None else (
+        pre_read_map.get(entry.res_path) if pre_read_map else None
+    )
+    if raw is None:
+        raw = read_pck_entry_bytes(pck_info, entry)
     parsed = parse_gdc_bytecode(raw)
     if parsed is None:
         return False, [], False
 
     picked_siblings = sibling_paths[:4]
-    by_path_lower = {e.res_path.lower(): e for e in pck_info.entries}
+    by_path_lower = pck_info.entries_by_res_lower or {e.res_path.lower(): e for e in pck_info.entries}
     sibling_sets: List[Set[str]] = []
     for sp in picked_siblings:
         se = by_path_lower.get(sp.lower())
         if se is None or se.encrypted:
             continue
-        s_parsed = parse_gdc_bytecode(read_pck_entry_bytes(pck_info, se))
+        sib_raw = pre_read_map.get(se.res_path) if pre_read_map else None
+        if sib_raw is None:
+            sib_raw = read_pck_entry_bytes(pck_info, se)
+        s_parsed = parse_gdc_bytecode(sib_raw)
         if s_parsed is not None:
             sibling_sets.append(
                 {c.value for c in s_parsed.constants if c.vtype == _GDC_STRING and isinstance(c.value, str)}
@@ -1303,12 +1313,16 @@ def extract_translatable_gd_entries(
     raw_text: Optional[str] = None,
     all_res_paths: Optional[Sequence[str]] = None,
     covered_strings: Optional[Set[str]] = None,
+    pre_read_map: Optional[Dict[str, bytes]] = None,
 ) -> Tuple[bool, List[Tuple[int, str, str]], bool, List[GdStringSpan]]:
     """استخراج النصوص الآمنة للترجمة من ملف .gd (سواء من حزمة .pck أو من القرص)."""
     if isinstance(entry_or_res_path, PckEntry):
         res_path = entry_or_res_path.res_path
         if raw_text is None and pck_info is not None:
-            raw_text = read_pck_entry_bytes(pck_info, entry_or_res_path).decode("utf-8-sig", errors="replace")
+            raw_b = pre_read_map.get(res_path) if pre_read_map else None
+            if raw_b is None:
+                raw_b = read_pck_entry_bytes(pck_info, entry_or_res_path)
+            raw_text = raw_b.decode("utf-8-sig", errors="replace")
     else:
         res_path = str(entry_or_res_path)
 
@@ -1325,12 +1339,15 @@ def extract_translatable_gd_entries(
     spans = extract_gd_script_strings(raw_text)
     sibling_sets: List[Set[str]] = []
     if pck_info is not None and sibling_paths:
-        by_path_lower = {e.res_path.lower(): e for e in pck_info.entries}
+        by_path_lower = pck_info.entries_by_res_lower or {e.res_path.lower(): e for e in pck_info.entries}
         for sp in sibling_paths[:4]:
             se = by_path_lower.get(sp.lower())
             if se is None or se.encrypted:
                 continue
-            stxt = read_pck_entry_bytes(pck_info, se).decode("utf-8-sig", errors="replace")
+            sib_b = pre_read_map.get(se.res_path) if pre_read_map else None
+            if sib_b is None:
+                sib_b = read_pck_entry_bytes(pck_info, se)
+            stxt = sib_b.decode("utf-8-sig", errors="replace")
             sibling_sets.append({s.value for s in extract_gd_script_strings(stxt)})
 
     used_diff = bool(sibling_sets)

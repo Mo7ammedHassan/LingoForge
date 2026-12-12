@@ -19,7 +19,16 @@ from engines.godot.pck_parser import (
     patch_godot_translation_rsrc_blob,
     read_pck_entry_bytes,
 )
-from formats.base import FormatHandler, ParsedDocument, PathTuple, detect_bytes_encoding
+from formats.base import (
+    FormatHandler,
+    ParsedDocument,
+    PathTuple,
+    decode_bytes_with_encoding_meta,
+    detect_bytes_encoding,
+    read_text_file_with_encoding_meta,
+    resolve_output_encoding,
+    write_text_atomic_and_verify,
+)
 from formats.csv_handler import CsvFormatHandler
 from formats.ini_handler import IniFormatHandler
 from formats.json_handler import JsonFormatHandler
@@ -109,10 +118,44 @@ def _find_pck_entry(pck_path: str, res_path: str):
     if pck_info is None:
         return None, None
     target = normalize_res_path(res_path)
+    target_low = target.lower()
+    if pck_info.entries_by_res_lower:
+        hit = pck_info.entries_by_res_lower.get(target_low)
+        if hit is not None:
+            return pck_info, hit
     for entry in pck_info.entries:
-        if entry.res_path == target or entry.res_path.lower() == target.lower():
+        if entry.res_path == target or entry.res_path.lower() == target_low:
             return pck_info, entry
     return pck_info, None
+
+
+def _write_godot_ar_po(
+    game_dir: str,
+    out_path: str,
+    entries: List[Tuple[PathTuple, str, str]],
+    replacements: Dict[PathTuple, str],
+) -> None:
+    """توليد ملف .ar.po نظيف ومُسجّل في BackupManager لترجمات Godot التكميلية."""
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    lines: List[str] = [
+        'msgid ""',
+        'msgstr ""',
+        '"Content-Type: text/plain; charset=UTF-8\\n"',
+        '"Language: ar\\n"',
+        "",
+    ]
+    seen_msgids = set()
+    for path_tuple, _key, orig_val in entries:
+        translated = replacements.get(path_tuple)
+        if not translated or orig_val in seen_msgids:
+            continue
+        seen_msgids.add(orig_val)
+        lines.append(f'msgid "{_escape_po(orig_val)}"')
+        lines.append(f'msgstr "{_escape_po(translated)}"')
+        lines.append("")
+
+    BackupManager.track_target_before_write(game_dir, out_path)
+    atomic_write_text(out_path, "\n".join(lines), encoding="utf-8", newline="\n")
 
 
 def _idx_replacements(replacements: Dict[PathTuple, str]) -> Dict[int, str]:
@@ -197,7 +240,12 @@ class GodotPckFormatHandler(FormatHandler):
         pck_path, res_path = _split_virtual_pck_path(file_path)
         ext = os.path.splitext(res_path.lower())[1]
 
-        if ext in (".gdc", ".gd", ".tscn", ".scn") or res_path.lower().endswith(".tscn.remap"):
+        low_res_p = res_path.lower()
+        if (
+            ext in (".gdc", ".gd", ".tscn", ".scn", ".res")
+            or low_res_p.endswith(".tscn.remap")
+            or low_res_p.endswith(".tres.remap")
+        ):
             pck_info, entry = _find_pck_entry(pck_path, res_path)
             if pck_info is None or entry is None:
                 raise FileNotFoundError(
@@ -205,7 +253,7 @@ class GodotPckFormatHandler(FormatHandler):
                 )
             raw_bytes = read_pck_entry_bytes(pck_info, entry)
 
-            if res_path.lower().endswith(".tscn.remap") or ext == ".scn":
+            if low_res_p.endswith(".tscn.remap") or ext == ".scn":
                 from engines.godot.scanner import collect_pck_covered_translation_strings
                 from engines.godot.scene_parser import (
                     extract_scn_entries,
@@ -213,7 +261,7 @@ class GodotPckFormatHandler(FormatHandler):
                 )
 
                 scn_bytes = raw_bytes
-                if res_path.lower().endswith(".tscn.remap"):
+                if low_res_p.endswith(".tscn.remap"):
                     enc = detect_bytes_encoding(raw_bytes)
                     tgt_res = resolve_remap_target_path(raw_bytes.decode(enc, errors="replace"))
                     if not tgt_res:
@@ -235,6 +283,42 @@ class GodotPckFormatHandler(FormatHandler):
                     format_name="godot_pck",
                     raw_data={
                         "inner_mode": "scn",
+                        "pck_path": pck_path,
+                        "res_path": res_path,
+                    },
+                    entries=entries,
+                )
+
+            if low_res_p.endswith(".tres.remap") or ext == ".res":
+                from engines.godot.scanner import collect_pck_covered_translation_strings
+                from engines.godot.scene_parser import (
+                    extract_binary_res_entries,
+                    resolve_remap_target_path,
+                )
+
+                res_bytes = raw_bytes
+                if low_res_p.endswith(".tres.remap"):
+                    enc = detect_bytes_encoding(raw_bytes)
+                    tgt_res = resolve_remap_target_path(raw_bytes.decode(enc, errors="replace"))
+                    if not tgt_res:
+                        raise ValueError(f"تعذر تحليل مسار المورد الثنائي من: {res_path}")
+                    _, res_entry = _find_pck_entry(pck_path, tgt_res)
+                    if res_entry is None:
+                        raise FileNotFoundError(
+                            f"تعذر العثور على المورد الثنائي '{tgt_res}' داخل الحزمة: {pck_path}"
+                        )
+                    res_bytes = read_pck_entry_bytes(pck_info, res_entry)
+
+                covered = collect_pck_covered_translation_strings(pck_info)
+                res_items = extract_binary_res_entries(res_bytes, covered_strings=covered)
+                entries = [
+                    ((idx,), f"{obj_path}.{prop_name}", val)
+                    for idx, (obj_path, prop_name, val) in enumerate(res_items)
+                ]
+                return ParsedDocument(
+                    format_name="godot_pck",
+                    raw_data={
+                        "inner_mode": "custom_res",
                         "pck_path": pck_path,
                         "res_path": res_path,
                     },
@@ -318,22 +402,51 @@ class GodotPckFormatHandler(FormatHandler):
 
         if ext in (".translation", ".tres"):
             parsed = extract_translation_resource_entries(raw_bytes)
-            if not parsed:
-                raise ValueError(f"تعذر تحليل مورد الترجمة: {res_path}")
-            locale, pairs = parsed
-            entries = [((idx,), k, v) for idx, (k, v) in enumerate(pairs)]
-            return ParsedDocument(
-                format_name="godot_pck",
-                raw_data={
-                    "inner_mode": "translation",
-                    "pck_path": pck_path,
-                    "res_path": res_path,
-                    "locale": locale,
-                    "pairs": pairs,
-                    "raw_bytes": raw_bytes,
-                },
-                entries=entries,
-            )
+            if parsed:
+                locale, pairs = parsed
+                entries = [((idx,), k, v) for idx, (k, v) in enumerate(pairs)]
+                return ParsedDocument(
+                    format_name="godot_pck",
+                    raw_data={
+                        "inner_mode": "translation",
+                        "pck_path": pck_path,
+                        "res_path": res_path,
+                        "locale": locale,
+                        "pairs": pairs,
+                        "raw_bytes": raw_bytes,
+                    },
+                    entries=entries,
+                )
+            if ext == ".tres":
+                from engines.godot.scanner import collect_pck_covered_translation_strings
+                from engines.godot.scene_parser import extract_custom_tres_entries
+
+                pck_info_cur = parse_pck_header_and_entries(pck_path)
+                covered = (
+                    collect_pck_covered_translation_strings(pck_info_cur)
+                    if pck_info_cur is not None
+                    else set()
+                )
+                text, enc, _ = decode_bytes_with_encoding_meta(raw_bytes)
+                spans = extract_custom_tres_entries(text, covered_strings=covered)
+                if spans:
+                    entries = [
+                        ((sp.index,), f"{sp.node_path}.{sp.prop_name}", sp.value)
+                        for sp in spans
+                    ]
+                    return ParsedDocument(
+                        format_name="godot_pck",
+                        raw_data={
+                            "inner_mode": "custom_tres",
+                            "pck_path": pck_path,
+                            "res_path": res_path,
+                            "text": text,
+                            "encoding": enc,
+                            "spans": spans,
+                        },
+                        entries=entries,
+                    )
+            raise ValueError(f"تعذر تحليل مورد Godot: {res_path}")
 
         if ext in (".dtl", ".dialogue", ".dch"):
             from engines.godot.scene_parser import (
@@ -368,46 +481,44 @@ class GodotPckFormatHandler(FormatHandler):
                 entries=entries,
             )
 
-        with tempfile.NamedTemporaryFile("wb", suffix=ext or ".txt", delete=False) as tf:
-            tf.write(raw_bytes)
-            tmp_src = tf.name
+        text_in, enc_in, bom_in = decode_bytes_with_encoding_meta(raw_bytes)
+        if ext in (".po", ".pot"):
+            from engines.godot.scanner import _is_non_english_translation_path
 
-        try:
-            if ext in (".po", ".pot"):
-                from engines.godot.scanner import _is_non_english_translation_path
-
-                inner_handler: FormatHandler = PoFormatHandler()
-                mode = "po"
-                prefer_msgid = ext == ".po" and _is_non_english_translation_path(res_path)
-            elif ext in (".csv", ".tsv"):
-                inner_handler = CsvFormatHandler()
-                mode = "csv"
-                prefer_msgid = False
-            elif ext == ".json":
-                inner_handler = JsonFormatHandler()
-                mode = "json"
-                prefer_msgid = False
-            elif ext in (".ini", ".txt"):
-                inner_handler = IniFormatHandler()
-                mode = "ini"
-                prefer_msgid = False
-            elif ext in (".yaml", ".yml"):
-                inner_handler = YamlFormatHandler()
-                mode = "yaml"
-                prefer_msgid = False
-            else:
-                raise ValueError(f"امتداد غير مدعوم داخل حزمة Godot: {ext}")
-
-            inner_doc = (
-                inner_handler.load(tmp_src, prefer_msgid=prefer_msgid)
-                if mode == "po"
-                else inner_handler.load(tmp_src)
+            mode = "po"
+            prefer_msgid = ext == ".po" and _is_non_english_translation_path(res_path)
+            inner_doc = PoFormatHandler().load_from_text(
+                text_in, prefer_msgid=prefer_msgid, encoding=enc_in, has_bom=bom_in
             )
-        finally:
+        elif ext in (".csv", ".tsv"):
+            mode = "csv"
+            inner_doc = CsvFormatHandler().load_from_text(
+                text_in, ext=ext, encoding=enc_in, has_bom=bom_in
+            )
+        elif ext == ".json":
+            mode = "json"
+            with tempfile.NamedTemporaryFile("wb", suffix=ext, delete=False) as tf:
+                tf.write(raw_bytes)
+                tmp_src = tf.name
             try:
-                os.remove(tmp_src)
-            except OSError:
-                pass
+                inner_doc = JsonFormatHandler().load(tmp_src)
+            finally:
+                try:
+                    os.remove(tmp_src)
+                except OSError:
+                    pass
+        elif ext in (".ini", ".txt"):
+            mode = "ini"
+            inner_doc = IniFormatHandler().load_from_text(
+                text_in, ext=ext, encoding=enc_in, has_bom=bom_in
+            )
+        elif ext in (".yaml", ".yml"):
+            mode = "yaml"
+            inner_doc = YamlFormatHandler().load_from_text(
+                text_in, encoding=enc_in, has_bom=bom_in
+            )
+        else:
+            raise ValueError(f"امتداد غير مدعوم داخل حزمة Godot: {ext}")
 
         return ParsedDocument(
             format_name="godot_pck",
@@ -563,30 +674,21 @@ class GodotPckFormatHandler(FormatHandler):
             atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
 
-        if inner_mode == "scn":
+        if inner_mode in ("scn", "custom_res"):
             out_rel = _resolve_output_relpath(res_path, target_ext=".ar.po")
             out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
-            os.makedirs(os.path.dirname(out_path), exist_ok=True)
+            _write_godot_ar_po(game_dir, out_path, doc.entries, replacements)
+            return
 
-            lines: List[str] = [
-                'msgid ""',
-                'msgstr ""',
-                '"Content-Type: text/plain; charset=UTF-8\\n"',
-                '"Language: ar\\n"',
-                "",
-            ]
-            seen_msgids = set()
-            for path_tuple, _key, orig_val in doc.entries:
-                translated = replacements.get(path_tuple)
-                if not translated or orig_val in seen_msgids:
-                    continue
-                seen_msgids.add(orig_val)
-                lines.append(f'msgid "{_escape_po(orig_val)}"')
-                lines.append(f'msgstr "{_escape_po(translated)}"')
-                lines.append("")
+        if inner_mode == "custom_tres":
+            from engines.godot.scene_parser import patch_tres_text
 
+            idx_map = _idx_replacements(replacements)
+            patched_text = patch_tres_text(raw["text"], raw["spans"], idx_map)
+            out_rel = _resolve_output_relpath(res_path)
+            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
             BackupManager.register_created_file(game_dir, out_path)
-            atomic_write_text(out_path, "\n".join(lines), encoding="utf-8", newline="\n")
+            atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
 
         if inner_mode in ("dtl", "dialogue", "dch"):
@@ -634,3 +736,151 @@ class GodotPckFormatHandler(FormatHandler):
             return
 
         raise ValueError(f"وضع حفظ غير مدعوم في GodotPckFormatHandler: {inner_mode}")
+
+
+class GodotCustomTresFormatHandler(FormatHandler):
+    """قارئ وكاتب موارد Godot المخصّصة (.tres) وموارد Translation النصية على القرص."""
+
+    format_names = ("godot_tres",)
+
+    @staticmethod
+    def _extract_tres_translation_spans(text: str):
+        from engines.godot.scene_parser import TscnStringSpan, _scan_quoted_literal, _unescape_tscn_string
+
+        m_msg = re.search(r"messages\s*=\s*\{", text)
+        if not m_msg:
+            return []
+        i = m_msg.end()
+        n = len(text)
+        expect_key = True
+        cur_key = ""
+        spans = []
+        while i < n:
+            ch = text[i]
+            if ch in (" ", "\t", "\r", "\n"):
+                i += 1
+                continue
+            if ch == "}":
+                break
+            if ch == ",":
+                expect_key = True
+                cur_key = ""
+                i += 1
+                continue
+            if ch == ":":
+                expect_key = False
+                i += 1
+                continue
+            if ch == '"':
+                q_end, raw_val = _scan_quoted_literal(text, i)
+                if expect_key:
+                    cur_key = raw_val
+                elif cur_key and raw_val.strip():
+                    spans.append(
+                        TscnStringSpan(
+                            index=len(spans),
+                            prop_name=cur_key,
+                            node_path="messages",
+                            start=i,
+                            end=q_end,
+                            value=raw_val,
+                        )
+                    )
+                i = q_end
+                continue
+            i += 1
+        return spans
+
+    def load(self, file_path: str) -> ParsedDocument:
+        from engines.godot.scene_parser import extract_custom_tres_entries
+
+        text, enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        parsed_tr = extract_translation_resource_entries(text.encode("utf-8"))
+        if parsed_tr:
+            spans = self._extract_tres_translation_spans(text)
+            if spans:
+                entries = [((sp.index,), sp.prop_name, sp.value) for sp in spans]
+                return ParsedDocument(
+                    format_name="godot_tres",
+                    raw_data={
+                        "mode": "translation",
+                        "text": text,
+                        "spans": spans,
+                        "encoding": enc,
+                        "has_bom": has_bom,
+                    },
+                    entries=entries,
+                    encoding=enc,
+                    has_bom=has_bom,
+                )
+
+        spans = extract_custom_tres_entries(text)
+        entries = [
+            ((sp.index,), f"{sp.node_path}.{sp.prop_name}", sp.value)
+            for sp in spans
+        ]
+        return ParsedDocument(
+            format_name="godot_tres",
+            raw_data={
+                "mode": "custom",
+                "text": text,
+                "spans": spans,
+                "encoding": enc,
+                "has_bom": has_bom,
+            },
+            entries=entries,
+            encoding=enc,
+            has_bom=has_bom,
+        )
+
+    def save(
+        self,
+        file_path: str,
+        doc: ParsedDocument,
+        replacements: Dict[PathTuple, str],
+    ) -> None:
+        from engines.godot.scene_parser import patch_tres_text
+
+        raw = doc.raw_data
+        out_enc = resolve_output_encoding(str(raw.get("encoding") or getattr(doc, "encoding", "utf-8")))
+        has_bom = bool(raw.get("has_bom", getattr(doc, "has_bom", False)))
+        idx_map = _idx_replacements(replacements)
+        patched = patch_tres_text(raw["text"], raw["spans"], idx_map)
+        write_text_atomic_and_verify(
+            file_path,
+            patched,
+            out_enc,
+            has_bom=has_bom,
+        )
+
+
+class GodotCSharpFormatHandler(FormatHandler):
+    """معالج overlay لاستخراج نصوص واجهة Godot C# (.dll #US) وحفظها كملف .ar.po دون تعديل الـ DLL."""
+
+    format_names = ("godot_csharp",)
+
+    def load(self, file_path: str) -> ParsedDocument:
+        from engines.godot.scanner import extract_godot_csharp_ui_strings
+
+        items = extract_godot_csharp_ui_strings(file_path)
+        entries: List[Tuple[PathTuple, str, str]] = [
+            ((idx,), key, val) for idx, (key, val) in enumerate(items)
+        ]
+        return ParsedDocument(
+            format_name="godot_csharp",
+            raw_data={"dll_path": os.path.abspath(file_path)},
+            entries=entries,
+        )
+
+    def save(
+        self,
+        file_path: str,
+        doc: ParsedDocument,
+        replacements: Dict[PathTuple, str],
+    ) -> None:
+        game_dir = resolve_godot_game_root(file_path, explicit_game_dir=doc.game_dir)
+        l10n_dir = os.path.join(game_dir, ARABIC_DIR_NAME)
+        dll_stem = os.path.splitext(os.path.basename(file_path))[0]
+        safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", dll_stem) or "game"
+        out_path = os.path.join(l10n_dir, f"{safe_stem}_csharp.ar.po")
+        _write_godot_ar_po(game_dir, out_path, doc.entries, replacements)

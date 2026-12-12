@@ -531,11 +531,7 @@ def _format_gd_string_list(items: List[str]) -> str:
 
 
 def _write_text_atomic_tracked(game_dir: str, path: str, content: str) -> None:
-    existed = os.path.exists(path)
-    if existed:
-        BackupManager.backup_file(game_dir, path)
-    else:
-        BackupManager.register_created_file(game_dir, path)
+    BackupManager.track_target_before_write(game_dir, path)
     atomic_write_text(path, content, encoding="utf-8", newline="\n")
 
 
@@ -560,11 +556,7 @@ class GodotInjector:
 
         font_filename = os.path.basename(src_font)
         dst_font = os.path.join(l10n_dir, font_filename)
-        existed = os.path.exists(dst_font)
-        if existed:
-            BackupManager.backup_file(game_dir, dst_font)
-        else:
-            BackupManager.register_created_file(game_dir, dst_font)
+        BackupManager.track_target_before_write(game_dir, dst_font)
         atomic_copy_file(src_font, dst_font)
 
         created_files: List[str] = [dst_font]
@@ -643,7 +635,10 @@ class GodotInjector:
         for _c in pck_files_chk + exe_files_chk:
             _p = parse_pck_header_and_entries(_c)
             if _p and not _p.dir_encrypted:
-                if any(e.res_path.lower().endswith((".tscn.remap", ".scn")) for e in _p.entries):
+                if any(
+                    e.res_path.lower().endswith((".tscn.remap", ".scn", ".tres.remap", ".res"))
+                    for e in _p.entries
+                ):
                     has_scn_remaps = True
                     break
 
@@ -654,6 +649,7 @@ class GodotInjector:
             or dyn_font_paths
             or has_game_autoloads
             or has_scn_remaps
+            or bool(trans_paths)
         ):
             return None
 
@@ -822,6 +818,13 @@ class GodotInjector:
                 "\t\t\t\t\t_ensure_dynamic_font_arabic(cur_f)\n"
                 "\t\t\t\telif cur_f is BitmapFont and _ar_font != null:\n"
                 "\t\t\t\t\tnode.add_font_override(slot, _ar_font)\n"
+                "\t\tif not (node is LineEdit or node is TextEdit):\n"
+                "\t\t\tif node is Label or node is Button or node is RichTextLabel:\n"
+                '\t\t\t\tvar _cur_t = node.get("text")\n'
+                '\t\t\t\tif typeof(_cur_t) == TYPE_STRING and _cur_t != "":\n'
+                "\t\t\t\t\tvar _xlated = TranslationServer.translate(_cur_t)\n"
+                '\t\t\t\t\tif _xlated != "" and _xlated != _cur_t:\n'
+                '\t\t\t\t\t\tnode.set("text", _xlated)\n'
                 "\t\t_apply_rtl_wrap_node(node)\n\n"
                 "func _has_arabic_pf(s):\n"
                 "\tif typeof(s) != TYPE_STRING or s == \"\":\n"
@@ -1234,16 +1237,19 @@ class GodotInjector:
                 "\t\t\t\t\t_ensure_font_arabic(theme_res.get_font(fn, t))\n\n"
                 "func _patch_cached_fonts() -> void:\n"
                 "\tif _ar_font is Font:\n"
-                "\t\tvar proj_theme: Theme = ThemeDB.get_project_theme()\n"
-                "\t\tif proj_theme != null:\n"
-                "\t\t\t_patch_theme_fonts(proj_theme)\n"
-                "\t\tvar def_theme: Theme = ThemeDB.get_default_theme()\n"
-                "\t\tif def_theme != null:\n"
-                "\t\t\t_patch_theme_fonts(def_theme)\n"
-                "\t\tif ThemeDB.fallback_font != null:\n"
-                "\t\t\t_ensure_font_arabic(ThemeDB.fallback_font)\n"
-                "\t\telse:\n"
-                "\t\t\tThemeDB.fallback_font = _ar_font\n"
+                '\t\tvar _tdb = Engine.get_singleton("ThemeDB") if Engine.has_singleton("ThemeDB") else null\n'
+                "\t\tif _tdb != null:\n"
+                '\t\t\tvar proj_theme = _tdb.call("get_project_theme") if _tdb.has_method("get_project_theme") else null\n'
+                "\t\t\tif proj_theme is Theme:\n"
+                "\t\t\t\t_patch_theme_fonts(proj_theme)\n"
+                '\t\t\tvar def_theme = _tdb.call("get_default_theme") if _tdb.has_method("get_default_theme") else null\n'
+                "\t\t\tif def_theme is Theme:\n"
+                "\t\t\t\t_patch_theme_fonts(def_theme)\n"
+                '\t\t\tvar fb_f = _tdb.get("fallback_font")\n'
+                "\t\t\tif fb_f is Font:\n"
+                "\t\t\t\t_ensure_font_arabic(fb_f)\n"
+                "\t\t\telse:\n"
+                '\t\t\t\t_tdb.set("fallback_font", _ar_font)\n'
                 "\t\tfor fp in _FONT_DATA_PATHS + _DYNAMIC_FONT_PATHS:\n"
                 "\t\t\tif ResourceLoader.exists(fp):\n"
                 "\t\t\t\tvar f = ResourceLoader.load(fp)\n"
@@ -1310,12 +1316,14 @@ class GodotInjector:
                 "\t\t\t\t\t\t_ensure_font_arabic(cur_f)\n"
                 "\t\t\t\t\telif node.has_theme_font_override(slot):\n"
                 "\t\t\t\t\t\tnode.add_theme_font_override(slot, _ar_font)\n"
+                "\t\tvar _is_editable: bool = (node is LineEdit or node is TextEdit)\n"
+                "\t\tvar _is_display_ctrl: bool = (node is Label or node is Button or node is RichTextLabel)\n"
                 "\t\tvar _auto_tr: bool = true\n"
                 '\t\tif node.has_method("can_auto_translate"):\n'
                 "\t\t\t_auto_tr = node.can_auto_translate()\n"
                 '\t\telif "auto_translate" in node:\n'
                 '\t\t\t_auto_tr = bool(node.get("auto_translate"))\n'
-                '\t\tif not _auto_tr and "text" in node:\n'
+                '\t\tif not _is_editable and (not _auto_tr or _is_display_ctrl) and "text" in node:\n'
                 '\t\t\tvar _cur_t = node.get("text")\n'
                 '\t\t\tif _cur_t is String and _cur_t != "":\n'
                 "\t\t\t\tvar _xlated: String = TranslationServer.translate(_cur_t)\n"
@@ -1338,10 +1346,9 @@ class GodotInjector:
         """إنشاء أو تحديث override.cfg بالصيغة الصحيحة لـ Godot 3 ([locale]) و Godot 4 ([internationalization])."""
         game_dir = os.path.abspath(engine.game_dir)
         cfg_path = os.path.join(game_dir, OVERRIDE_FILENAME)
-        existed = os.path.exists(cfg_path)
+        BackupManager.track_target_before_write(game_dir, cfg_path)
         existing_text = ""
-        if existed:
-            BackupManager.backup_file(game_dir, cfg_path)
+        if os.path.exists(cfg_path):
             with open(cfg_path, "r", encoding="utf-8-sig", errors="replace") as f:
                 existing_text = f.read()
 
@@ -1404,8 +1411,6 @@ class GodotInjector:
             )
 
         serialized = _serialize_cfg(section_order, sections)
-        if not existed:
-            BackupManager.register_created_file(game_dir, cfg_path)
         atomic_write_text(cfg_path, serialized, encoding="utf-8", newline="\n")
         return cfg_path
 
@@ -1463,17 +1468,13 @@ class GodotInjector:
             return None
 
         patch_pck_path = os.path.join(l10n_dir, PATCH_PCK_NAME)
-        existed = os.path.exists(patch_pck_path)
-        if existed:
-            BackupManager.backup_file(game_dir, patch_pck_path)
+        BackupManager.track_target_before_write(game_dir, patch_pck_path)
 
         blob = build_godot_pck_blob(
             packed_files,
             pack_format_version=base_pck.pack_format_version,
             godot_version=(base_pck.godot_major, base_pck.godot_minor, base_pck.godot_patch),
         )
-        if not existed:
-            BackupManager.register_created_file(game_dir, patch_pck_path)
         atomic_write_bytes(patch_pck_path, blob)
         return patch_pck_path
 
