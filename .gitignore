@@ -28,3 +28,5 @@ Thumbs.db
 .arabic_translator/
 translation_cache.json*
 translation_progress.json
+dev_games_history.json
+ui_theme.json

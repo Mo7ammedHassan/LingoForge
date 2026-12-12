@@ -240,7 +240,21 @@ class PoFormatHandler(FormatHandler):
 
     def load(self, file_path: str, prefer_msgid: bool = False) -> ParsedDocument:
         raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        return self.load_from_text(
+            raw_text,
+            prefer_msgid=prefer_msgid,
+            encoding=detected_enc,
+            has_bom=has_bom,
+        )
 
+    def load_from_text(
+        self,
+        raw_text: str,
+        prefer_msgid: bool = False,
+        encoding: str = "utf-8",
+        has_bom: bool = False,
+    ) -> ParsedDocument:
+        """تحليل محتوى PO/POT مباشرة من نص في الذاكرة دون كتابة ملفات مؤقتة."""
         eol = "\r\n" if "\r\n" in raw_text else "\n"
         raw_lines = split_physical_lines(raw_text)
         blocks = _parse_po_lines(raw_lines)
@@ -275,11 +289,11 @@ class PoFormatHandler(FormatHandler):
                 "lines": raw_lines,
                 "blocks": blocks,
                 "eol": eol,
-                "encoding": detected_enc,
+                "encoding": encoding,
                 "has_bom": has_bom,
             },
             entries=entries,
-            encoding=detected_enc,
+            encoding=encoding,
             has_bom=has_bom,
         )
 

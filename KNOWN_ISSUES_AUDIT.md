@@ -1,14 +1,17 @@
 # LingoForge (`translator/`) — Known Issues, Future Hazards & Technical Debt Audit
 
-> **Audit Date:** 2026-12-03 / 2026-12-04  
+> **Audit Date:** 2026-12-03 / 2026-12-12  
 > **Project Root:** `c:\Users\asus\OneDrive\Desktop\tr\translator`  
-> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**251 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, and `Batch5FormatHandlersHardeningTests`)
+> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**262 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, and `RenPySupportTests` Batch 6 Ren'Py/Cross-Engine regressions)
 
 ---
 
 ## AI Agent Usage Guide
 
 Read this section before picking up any issue from this backlog:
+
+0. **Root-Cause First (الهدف هو جذر المشكلة وليس اللعبة):**
+   - Test games exist solely to expose gaps and engine-level bugs in `translator/`. Always fix the underlying root cause in `translator/` and every similar pattern across versions/engines — never patch a single game as a workaround. Once verified and covered by regression tests, the test game itself is disposable.
 
 1. **Runtime Constraints (Zero Third-Party Python Dependencies):**
    - Core Python code in `translator/` MUST stay pure Python standard library (`ctypes`, `struct`, `zlib`, `gzip`, `lzma`, `json`, `re`, `tkinter`, `urllib`, etc.) unless an explicitly optional feature is gated. Do not introduce PyPI dependencies without explicit user approval.
@@ -37,10 +40,10 @@ Read this section before picking up any issue from this backlog:
 | Unreal Engine & Native C++ Proxy | 20 | 0 | 0 | 0 | — | 0 |
 | Unity Engine & C# Runtime Injector | 11 | 0 | 0 | 0 | 0 | 0 |
 | Godot Engine | 1 | 0 | 2 | 1 | 0 | 3 |
-| Ren'Py Engine | 0 | 0 | 2 | 2 | 1 | 5 |
+| Ren'Py Engine | 9 | 0 | 0 | 0 | 0 | 0 |
 | RPG Maker MV / MZ | 1 | 0 | 1 | 1 | 0 | 2 |
-| Cross-Engine, Security, Packaging & Repo | 0 | 0 | 1 | 4 | 1 | 6 |
-| **Total** | **54** | **0** | **6** | **8** | **2** | **16** |
+| Cross-Engine, Security, Packaging & Repo | 2 | 0 | 0 | 4 | 0 | 4 |
+| **Total** | **65** | **0** | **3** | **6** | **0** | **9** |
 
 > *Note:* `UNREAL-20`, `CORE-20`, `OPS-01`, and `OPS-02` bundle multiple cohesive Medium/Low sub-items with exact per-item file locations so nothing from the audit is lost.
 
@@ -51,12 +54,13 @@ Read this section before picking up any issue from this backlog:
 - **Post-Batch 3 Hotfix (Done `[x]` — Hollow Knight / Legacy TMP 1.0.x, M2H & Multi-Scene Scan Speed):** `CORE-21`, `UNITY-09` .. `UNITY-11` (`HollowKnightAndLegacyTmpRegressionTests`).
 - **Batch 4 (Done `[x]` — Unreal Native C++ Proxy & System32 Exports):** `UNREAL-02`, `UNREAL-03`, `UNREAL-13`, `UNREAL-18`, plus remaining C++/ASM sub-items of `UNREAL-20` (#5, C++ parts of #6 & #11) (`Batch4UnrealProxyHardeningTests` + MSVC/MASM rebuilt `version.dll` / `winhttp.dll` / `dwmapi.dll`).
 - **Batch 5 (Done `[x]` — GUI Concurrency, Worker Protocol, GoogleBatch & Format Handlers):** `CORE-04` .. `CORE-20` (`Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`).
-- **Batch 6 (Godot, Ren'Py, RPG Maker & Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-04`, `RENPY-01` .. `RENPY-05`, `RPGM-02`, `RPGM-03`, `CROSS-01` .. `CROSS-04`.
+- **Batch 6a (Done `[x]` — Ren'Py Root-Cause Hardening & Cross-Engine Backup/Registry):** `RENPY-01` .. `RENPY-09`, `CROSS-01`, `CROSS-03`, plus Ren'Py `zlib` bounds of `CROSS-02` (`RenPySupportTests`).
+- **Batch 6b (Godot, RPG Maker & Remaining Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-04`, `RPGM-02`, `RPGM-03`, `CROSS-02` (Unity/Godot), `CROSS-04`.
 - **Batch 7 (Packaging, PyInstaller Readiness & Repo Hygiene):** `OPS-01`, `OPS-02`.
 
 ---
 
-## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4 & Batch 5 — Verified)
+## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5 & Batch 6a — Verified)
 
 - [x] **CORE-01 — Nested rich-text tags sentinel leak & greedy multiline tags (`arabic/shaper.py`)** `[Critical]`
   - **Fix Applied:** Restored `tag_placeholders` in reverse order in `bidi_line_visual`; prevented same-name cross-nesting across the 5 paired-tag regexes; gated `process_text` multiline wrappers via `_is_outer_tag_wrapping_whole` and fixed attribute-less multiline tags (`<b>...\n...</b>`); tightened `_SHAPER_ANGLE_TAG_RE` and `_SHAPER_PRINTF_RE`.
@@ -274,6 +278,51 @@ Read this section before picking up any issue from this backlog:
   - **Fix Applied:** Gated full `os.walk` in `recover_if_interrupted_commit()` behind `TMP_CLEANUP_MARKER` / `"committing"` state (targeted directory cleanup otherwise); freed `prepared_files[pf_idx] = None` during Stage 2 commit; added `--clear-cache` CLI flag and GUI checkbox wired to `translate` and `translate_captured_texts`; hardened `load_captured_texts_file()` (`JSON` string decoding + `_decode_legacy_captured_line` preserving `C:\new`); unified `_OVERLAY_FORMATS` across `_resolve_clean_source()` and Stage 2.
   - **Verification:** `Batch5CoreHardeningTests.test_core07_staging_containment_and_overlay_clean_source`, `Batch5CoreHardeningTests.test_core18_transaction_journal_tmp_cleanup_and_readonly`, `Batch5CoreHardeningTests.test_core19_core20_captured_texts_cancel_windows_path_and_clear_cache`.
 
+- [x] **RENPY-01 — `bootstrap_init999` fails on previously played games & `_ar_char_call` mutates `self_char.name` during `ui.interact()` (`engines/renpy/injector.py`)** `[High]`
+  - **Fix Applied:** Activated `"arabic"` on first translated launch (`not persistent._lingoforge_ar_inited`) even when `prefs.language` was previously saved as `"english"` / `""` / `"en"`, while preserving subsequent manual language switches and calling `apply_arabic()` immediately when active; removed `self_char.name` mutation from `_ar_char_call` and hooked `do_add`, `do_display`, `do_done`, and `add_history` on `ADVCharacter` / `NVLCharacter` to translate `who` and `what` in-flight without corrupting mid-dialogue saves.
+  - **Verification:** `RenPySupportTests.test_renpy_runtime_real_exports_aliasing_and_glossary_confirmations`, `RenPySupportTests.test_renpy_699_config_exception_and_no_define_storemodule_regression`.
+
+- [x] **RENPY-02 — `.rpy` parser misses multiline `define`/`default`/`screen` statements & double-escapes `\%`/`\[`/`\{` (`engines/renpy/rpy_parser.py`)** `[High]`
+  - **Fix Applied:** Added `re.DOTALL` to `_INIT_PYTHON_ONELINER_RE`, `_DEFINE_DEFAULT_RE`, and `_SCREEN_TEXT_STMT_RE` for multiline `define gui.about = _p("""...""")` and multiline `textbutton`; aligned `unescape_renpy_string` with Ren'Py `lexer.py`/`parser.py` (`\%` -> `%%`, `\[` -> `[[`, `\{` -> `{{`) so `.rpy` and `.rpyc` match without `\\` double-escaping.
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine`.
+
+- [x] **RENPY-03 — `RenPyFormatHandler.load()` re-parses the entire game per candidate group `O(G × N)` (`engines/renpy/scanner.py`)** `[Medium]`
+  - **Fix Applied:** Added thread-safe bounded LRU cache (`_COLLECTION_CACHE`, max 8) in `collect_renpy_sources()` keyed by `(normcase(root_dir), file_fingerprint)` using `(rel_path, size, mtime_ns)` plus `invalidate_renpy_collection_cache()`.
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine`.
+
+- [x] **RENPY-04 — `FontGroup` wrapping passes `FontGroup` object to `fg.add()` & `RPA-3.2`/`4.0` ignores multi-part XOR keys (`engines/renpy/injector.py`, `rpa_parser.py`)** `[Medium]`
+  - **Fix Applied:** Updated `_make_font_spec` and `_extract_font_names_from_spec` to unwrap existing `FontGroup.map` / `FontGroup.fonts` into contiguous string-font spans and fallbacks (never passing a `FontGroup` instance into `fg.add()`); updated `parse_rpa_index` for `RPA-3.2` and `RPA-4.0` to XOR all hex key tokens in `parts[2:]`.
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine`.
+
+- [x] **RENPY-05 — Multi-`Say` `Translate` blocks lose `identifier` after the first line & nested `Say` inherits outer ID or is skipped (`engines/renpy/injector.py`)** `[Low]`
+  - **Fix Applied:** Replaced global `_in_say` boolean with per-node `_active_say_nodes` tracking; preserved `_last_tl_ids` across sibling `Say` nodes until `EndTranslate.execute()` (with `prev_id`/`prev_alt` save/restore when `EndTranslate` is absent) and isolated nested `Say` lookups via `allow_ctx_tl=not is_nested`.
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine`.
+
+- [x] **RENPY-06 — Ren'Py 6.99 `define config.*` replaces `store.config` with empty `StoreModule` & `_Config.__getattr__` raises `Exception` on unknown vars (`engines/renpy/injector.py`)** `[High]`
+  - **Fix Applied:** Replaced `define config.default_language = "arabic"` (which triggered `Define.early_execute() -> create_store("store.config")` before `init -1700` in Ren'Py 6.99.5, crashing `00library.rpy` with `AttributeError: 'StoreModule' object has no attribute 'overlay_functions'`) with `init python:` wrapped in `try/except`; added `_safe_getattr` / `_cfg_get` guards across all `config` / `style` / `FontGroup` accesses because Ren'Py's `_Config.__getattr__` raises `Exception` (not `AttributeError`) for version-specific config vars (`replace_text`, `font_name_map`, `change_language_callbacks`, `font_replacement_map`, `rtl`).
+  - **Verification:** `RenPySupportTests.test_renpy_699_config_exception_and_no_define_storemodule_regression` + live verification launching `Cute Demon Crashers!` (`Ren'Py 6.99.5.602`) with zero tracebacks.
+
+- [x] **RENPY-07 — `show screen` / `call screen` (`UserStatement`), `Text`/`ui.text`, and Ren'Py 6.99 UI text missed at extraction & runtime (`engines/renpy/rpyc_parser.py`, `rpy_parser.py`, `injector.py`)** `[High]`
+  - **Fix Applied:** Added `extract_screen_invocation_texts()` for `show screen` / `call screen` (`UserStatement` AST nodes in `.rpyc` and statements in `.rpy`, extracting human text/names/keyword args while filtering snake_case label targets) and `Text` / `ui.text` / `ui.textbutton` extraction in `extract_python_code_texts()`; hooked `renpy.text.text.Text.set_text` in `injector.py` so screen/UI strings are translated at runtime across all versions (including Ren'Py 6.99.x lacking `config.replace_text`, without touching `Jump` targets).
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine` + verified `phone_message` extraction on `Cute Demon Crashers!`.
+
+- [x] **RENPY-08 — Non-English Latin-script base games (Spanish/French/Portuguese/German) fail `use_tl_en` detection & lose `character_name` (`engines/renpy/scanner.py`)** `[High]`
+  - **Fix Applied:** Added `_latin_lang_profile()` and `_is_non_english_latin_base()` comparing English stopword rate vs non-English diacritics/stopwords so Latin-script non-English games with `game/tl/english/` select `tl_english` cleanly (instead of feeding Spanish/French into `sl=en` translation), while preserving uncovered base `character_name` / `config_text` entries.
+  - **Verification:** `RenPySupportTests.test_renpy_non_english_latin_tl_en_and_language_selector_overlay` + verified `Reckless_Love-0.3.0-win` switches to `used_tl_english=True` (`Comenzar` -> `Start`, `Lucy` preserved).
+
+- [x] **RENPY-09 — Built-in `Language(...)` splashscreen/menu selectors lock out Arabic, `suppress_overlay=True` + `@renpy.pure` hide overlay buttons, Ren'Py 8 dropped `change_language_callbacks`, & static `_lingoforge_ar_inited` blocks re-translation (`engines/renpy/injector.py`)** `[High]`
+  - **Root Causes Uncovered:** (1) Ren'Py sets `store.suppress_overlay = True` during `splashscreen` (`00start.rpy`) and `_enter_menu()` (`00gamemenu.rpy` for `main_menu`/`preferences`), skipping `config.overlay_functions` completely; (2) `Language` is decorated with `@renpy.pure`, so `SLBlock.prepare()` evaluates `Language(...)` during `prepare_screens()` while `current_screen()` is `None`; (3) `ui.textbutton(...)` returns the inner `Text` (`w._main`) rather than the `Button` (`det.child`); (4) Ren'Py 8 removed `config.change_language_callbacks` in favor of `renpy.translation.change_language`.
+  - **Fix Applied:** Replaced static boolean `_lingoforge_ar_inited` gating with unique per-build `_build_id` (`persistent._lingoforge_ar_build`) so each fresh build activates Arabic once even if an earlier run switched to `"english"`. Added static `SL2` AST scanning (`screens_by_name` + transitive `SLUse` propagation) plus runtime displayable-tree inspection (`6.99`/SL1 fallback) + `ScreenDisplayable.update()` hook inserting an actual `Button` (captured via `ui.detached().child` with `style="default"`, `text_font`, `text_shaper="harfbuzz"`) directly onto `screen_disp.child` (ignoring `suppress_overlay=True` and `modal=True`). Wrapped `renpy.translation.change_language` and `renpy.exports.change_language` alongside `config.change_language_callbacks` so switching `arabic <-> other` restores original/CJK/Russian fonts cleanly and re-applies Arabic RTL/HarfBuzz without clobbering target language font maps.
+  - **Verification:** `RenPySupportTests.test_renpy_non_english_latin_tl_en_and_language_selector_overlay` + end-to-end verification inside the real Ren'Py 8.5.2 engine (`idiomas`, `preferences`, `main_menu`, and `english`/`chinese`/`arabic` switching).
+
+- [x] **CROSS-01 — Re-running `inject()` / `update_font()` in Godot, Ren'Py, and RPG Maker backed up tool-created files as `.bak` (`core/backup.py`, `engines/{godot,renpy,rpgmaker}/injector.py`)** `[High]`
+  - **Fix Applied:** Added `BackupManager.track_target_before_write()` checking `manifest["created_files"]` before backing up, migrated `Ren'Py`, `Godot`, and `RPG Maker` injectors onto it, and added `renpy_staging` cleanup to `BackupManager.rollback()`.
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine` (re-inject + `update_arabic_font` + `rollback` with zero `.bak` files on tool-created files).
+
+- [x] **CROSS-03 — Misleading "Ren'Py not found" error for any unrecognized/unsupported game (`engines/registry.py`)** `[Low]`
+  - **Fix Applied:** Updated `detect_engine_adapter()` to return a generic `Unknown` multi-engine unsupported message instead of propagating the last adapter's fallback reason when no engine matched.
+  - **Verification:** `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine` + CLI unsupported-directory test.
+
 ---
 
 ## 2. Open Issues by Subsystem
@@ -327,38 +376,7 @@ Read this section before picking up any issue from this backlog:
 
 ### E. Ren'Py Engine
 
-- [ ] **RENPY-01 — `bootstrap_init999` fails on previously played games & `_ar_char_call` mutates `self_char.name` during `ui.interact()` (`engines/renpy/injector.py`)** `[High]`
-  - **Locations:** `engines/renpy/injector.py:884-897, 1004-1025`
-  - **Root Cause:**
-    1. Only sets `prefs.language = "arabic"` when `getattr(prefs, "language", None) is None`; previously launched games often have `"english"` or `""` saved.
-    2. `_ar_char_call` mutates `self_char.name = mapped_name` before `_orig_char_call`, which blocks inside `renpy.ui.interact()`. Saving during dialogue serializes Arabic onto `Character` objects and `_history_list` permanently.
-  - **Failure Scenario:** Games previously launched remain stuck in English; save files stay corrupted with Arabic speaker names even after restoring English.
-  - **Fix Guidance & Guardrails:** Activate `"arabic"` on first translated launch (persisting a sentinel in `persistent._lingoforge_ar_initialized` so user's later manual choice back to English is still respected!), and pass display name / restore `self_char.name` safely (or pass translated `who` / hook `Character.do_display` rather than leaving `self_char.name` mutated across `ui.interact()`).
-  - **Verification:** Mock Ren'Py test with pre-set `prefs.language = "english"` activates Arabic once and lets user switch later; saving mid-dialogue does not serialize mutated `self_char.name`.
-
-- [ ] **RENPY-02 — `.rpy` parser misses multiline `define`/`default` (`gui.about`) & double-escapes `\%` (`engines/renpy/rpy_parser.py`)** `[High]`
-  - **Locations:** `engines/renpy/rpy_parser.py:93-99, 155-173`
-  - **Root Cause:** `_DEFINE_DEFAULT_RE`, `_SCREEN_TEXT_STMT_RE`, and `_INIT_PYTHON_ONELINER_RE` omit `re.DOTALL`, failing on multiline `define gui.about = _p("""\n...\n""")` or multiline `Character(...)`/`textbutton`; `unescape_renpy_string` keeps `\%` as `"\\%"` and `escape_renpy_string` doubles `\` to `\\\\%`.
-  - **Failure Scenario:** `gui.about` and multiline screens stay untranslated; `\%` keys fail exact matching and print literal backslashes.
-  - **Fix Guidance & Guardrails:** Add `re.DOTALL` cleanly (while keeping anchored boundaries safe) and normalize `\%` inside `unescape_renpy_string` / `escape_renpy_string` (preserving Ren'Py `\%` semantics without doubling backslashes).
-  - **Verification:** Test multiline `define gui.about = _p("""...""")`, multiline `textbutton`, and `"100\% complete"` round-trip.
-
-- [ ] **RENPY-03 — `RenPyFormatHandler.load()` re-parses the entire game per candidate group `O(G × N)` (`formats/renpy_handler.py`, `engines/renpy/scanner.py`)** `[Medium]`
-  - **Locations:** `formats/renpy_handler.py:76-84`, `engines/renpy/scanner.py:300-493`
-  - **Root Cause:** `scan()` calls `collect_renpy_sources(game_dir)` once, then `RenPyFormatHandler.load()` calls `collect_renpy_sources(game_dir)` from scratch for every selected candidate group.
-  - **Failure Scenario:** Visual novels with large `.rpa`s and hundreds of `.rpyc`s decompress/unpickle every file `G + 1` times.
-  - **Fix Guidance & Guardrails:** Cache `collect_renpy_sources` results (keyed by `(abs_game_dir, mtime_sig)` with bounded LRU/cleanup or pass pre-parsed sources via `engine` / `CandidateFile`) across `scan` -> `load`.
-
-- [ ] **RENPY-04 — `FontGroup` wrapping fails on existing `FontGroup` objects & `RPA-3.2` multi-part XOR key parsing (`engines/renpy/injector.py`, `rpa_parser.py`)** `[Medium]`
-  - **Locations:** `engines/renpy/injector.py:395-418`, `engines/renpy/rpa_parser.py:132-135`
-  - **Root Cause:** Wrapping an existing `FontGroup` passes the `FontGroup` object into `fg.add(orig_font, 0x0000, 0xFFFF)` instead of font filename strings (crashing `renpy.text.font.get_font()`); `RPA-3.2` header `key = int(parts[-1], 16)` ignores intermediate key parts instead of XORing them.
-  - **Failure Scenario:** Crash on non-Arabic glyphs if game already uses `FontGroup`; `RPA-3.2` index decoding fails.
-  - **Fix Guidance & Guardrails:** Unwrap `orig_font.map` spans cleanly when `isinstance(orig_font, FontGroup)` (preserving non-Arabic sub-ranges with string font names), and XOR all hex key parts in `RPA-3.2` (`for p in parts[2:]: key ^= int(p, 16)` per Ren'Py `RPA-3.2` spec).
-
-- [ ] **RENPY-05 — Multi-`Say` `Translate` blocks lose `identifier` after the first line & nested `renpy.say` is skipped (`engines/renpy/injector.py`)** `[Low]`
-  - **Locations:** `engines/renpy/injector.py:846-868` (`_wrap_say_exec`)
-  - **Root Cause:** `finally:` clears `rt._last_tl_ids[0] = None` after the first `Say`, breaking multi-line `Translate` / `extend` blocks; `rt._in_say` guard skips nested callbacks triggering `Say`.
-  - **Fix Guidance & Guardrails:** Scope `_last_tl_ids` restoration via a stack/depth tied to the `Translate` node (`orig_tl_execute`) rather than clearing inside `_wrap_say_exec`, and save/restore `_in_say` or track node identity rather than global boolean.
+*All 9 audited & discovered Ren'Py Engine issues (`RENPY-01` .. `RENPY-09`) have been resolved and verified in Section 1 (`RenPySupportTests`).*
 
 ---
 
@@ -387,32 +405,15 @@ Read this section before picking up any issue from this backlog:
 
 ### G. Cross-Engine, Security, Packaging & Repo Hygiene
 
-- [ ] **CROSS-01 — Re-running `inject()` / `update_font()` in Godot, Ren'Py, and RPG Maker backs up tool-created files as `.bak` (`engines/{godot,renpy,rpgmaker}/injector.py`)** `[High]`
-  - **Locations:**
-    - `engines/godot/injector.py:534-538, 563-568, 1341-1345, 1466-1476`
-    - `engines/renpy/injector.py:1083-1086, 1141-1146`
-    - `engines/rpgmaker/injector.py:76-80, 134-139`
-    - Reference pattern: `engines/unity/injector.py` (`_track_target_file` checks `created_files`!)
-  - **Root Cause:** Unlike Unity, Godot/Ren'Py/RPG Maker injectors call `BackupManager.backup_file()` whenever `os.path.exists(path)` is True without checking whether `path` is already registered in `manifest["created_files"]`.
-  - **Failure Scenario:** On second run or `update_font()`, tool-created files (`override.cfg`, `arabic_patch.pck`, `arabic_autoload.gd`, `zz_arabic_translator.rpy`, `zz_arabic_strings.rpy`, font copies, MZ `fonts/gamefont.css`) get backed up as `.bak` and tracked in `files_map` — then `rollback()` leaves orphan `.bak`s or misclassifies created files.
-  - **Fix Guidance & Guardrails:** Add a shared `BackupManager.track_target_before_write(game_dir, target_path)` helper (matching `UnityInjector._track_target_file`) checking `created_files` first, and migrate Unity, Godot, Ren'Py, RPG Maker, and Unreal injectors onto it.
-  - **Verification:** Re-run `translate()` then `update_font()` then `rollback()` across Godot, Ren'Py, and RPG Maker verifying zero `.bak` files remain for tool-created files.
-
-- [ ] **CROSS-02 — Unbounded decompression (zip-bomb / OOM) across Unity, Godot, and Ren'Py parsers (`engines/`)** `[Medium]`
+- [ ] **CROSS-02 — Unbounded decompression (zip-bomb / OOM) across Unity and Godot parsers (`engines/`)** `[Medium]`
+  - **Status:** Ren'Py (`engines/renpy/rpa_parser.py`, `rpyc_parser.py`) fixed and verified via `RenPySupportTests.test_renpy_batch6_parsers_fontgroup_multisay_cache_and_cross_engine`; Unity and Godot paths remain open.
   - **Locations:**
     - `engines/unity/assets_extractor.py:233, 239, 277, 1370, 1463`
-    - `engines/renpy/rpa_parser.py:151`
-    - `engines/renpy/rpyc_parser.py:815`
     - `engines/godot/pck_parser.py:840-847`
   - **Root Cause:** `zlib.decompress` / `gzip.decompress` / `lzma.decompress` execute without streaming size limits (`MAX_SCRIPT_LEN` in Unity is checked *after* full decompression).
   - **Failure Scenario:** Corrupt/malformed archives exhaust RAM and crash the process.
   - **Fix Guidance & Guardrails:** Use `zlib.decompressobj().decompress(data, max_length=...)` / incremental `lzma.LZMADecompressor().decompress(chunk, max_length=...)` / chunked `gzip.GzipFile` reads with strict `max_bytes` caps.
   - **Verification:** Unit test oversized compressed bomb (> limit) raises clean bounded exception / skips safely without allocating > cap.
-
-- [ ] **CROSS-03 — Misleading "Ren'Py not found" error for any unrecognized/unsupported game (`engines/registry.py`)** `[Low]`
-  - **Locations:** `engines/registry.py:48-73` (`detect_engine_adapter`)
-  - **Root Cause:** `RenPyAdapter` sits last in `_ADAPTER_FACTORIES` and always populates a non-empty `unsupported_reason`, so any unknown game (e.g. RPG Maker VX Ace, native C++ game) returns the Ren'Py-specific error message instead of a generic "unsupported engine" message.
-  - **Fix Guidance & Guardrails:** Only propagate a specific adapter's `unsupported_reason` when that adapter partially detected its own engine markers (e.g. `.exe` + engine DLL/dir), otherwise emit a generic multi-engine unsupported message.
 
 - [ ] **CROSS-04 — Raw TTF `hhea`/`OS/2` inflated vertical metrics clip legacy Unity `UGUI` (`UI.Text`) & widen line heights in non-TMP engines (`core/fonts.py`, `injectors/unity_runtime/ArabicRuntimeInjector.cs`, `engines/{godot,renpy,rpgmaker}/`)** `[Medium]`
   - **Locations:**

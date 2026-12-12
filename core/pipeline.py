@@ -19,6 +19,7 @@ from core.backup import (
     compute_sha256,
     is_file_likely_arabic,
 )
+from core.history import DevGamesHistory
 from core.models import CandidateFile, EngineInfo, PipelineReport, TranslationStats
 from engines.base import GameEngineAdapter
 from engines.registry import detect_engine_adapter, get_default_adapter
@@ -268,6 +269,8 @@ class AutoTranslatorPipeline:
                     status_cb=status_cb,
                     clear_cache=clear_cache,
                 )
+                DevGamesHistory.record_translate_report(report, dry_run=False)
+                return report
         except RuntimeError as exc:
             report = PipelineReport(engine=EngineInfo(game_dir=os.path.abspath(game_dir), supported=False))
             report.errors.append(str(exc))
@@ -936,7 +939,9 @@ class AutoTranslatorPipeline:
 
     @staticmethod
     def rollback(game_dir: str, clear_cache: bool = False) -> Tuple[List[str], List[str]]:
-        return BackupManager.rollback(game_dir, clear_cache=clear_cache)
+        restored, warnings = BackupManager.rollback(game_dir, clear_cache=clear_cache)
+        DevGamesHistory.mark_rolled_back(game_dir)
+        return restored, warnings
 
     @staticmethod
     def recover(game_dir: str) -> Tuple[bool, List[str], List[str]]:

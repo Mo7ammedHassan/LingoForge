@@ -125,9 +125,23 @@ class IniFormatHandler(FormatHandler):
 
     def load(self, file_path: str) -> ParsedDocument:
         ext = os.path.splitext(file_path)[1].lower()
-        fmt = self.forced_format or ("txt" if ext == ".txt" else "ini")
-
         raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        return self.load_from_text(
+            raw_text,
+            ext=ext,
+            encoding=detected_enc,
+            has_bom=has_bom,
+        )
+
+    def load_from_text(
+        self,
+        raw_text: str,
+        ext: str = ".ini",
+        encoding: str = "utf-8",
+        has_bom: bool = False,
+    ) -> ParsedDocument:
+        """تحليل محتوى INI/TXT مباشرة من نص في الذاكرة دون ملفات مؤقتة."""
+        fmt = self.forced_format or ("txt" if ext.lower() == ".txt" else "ini")
 
         lines = split_physical_lines(raw_text)
         entries: List[Tuple[PathTuple, str, str]] = []
@@ -204,9 +218,9 @@ class IniFormatHandler(FormatHandler):
 
         return ParsedDocument(
             format_name=fmt,
-            raw_data={"lines": lines, "meta": meta, "encoding": detected_enc, "has_bom": has_bom},
+            raw_data={"lines": lines, "meta": meta, "encoding": encoding, "has_bom": has_bom},
             entries=entries,
-            encoding=detected_enc,
+            encoding=encoding,
             has_bom=has_bom,
         )
 

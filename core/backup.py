@@ -571,6 +571,19 @@ class BackupManager:
             cls.save_manifest(abs_game, manifest)
 
     @classmethod
+    def track_target_before_write(cls, game_dir: str, target_path: str) -> None:
+        """نسخ الملف احتياطياً إذا كان أصلياً، أو تسجيله كملف مضاف دون إنشاء .bak لملف أضافته الأداة."""
+        abs_game = os.path.abspath(game_dir)
+        abs_target = os.path.abspath(target_path)
+        rel_path, _ = cls.make_manifest_key(abs_game, abs_target)
+        manifest = cls.load_manifest(abs_game)
+        created_lower = {p.lower() for p in manifest.get("created_files", [])}
+        if os.path.exists(abs_target) and rel_path.lower() not in created_lower:
+            cls.backup_file(abs_game, abs_target)
+        else:
+            cls.register_created_file(abs_game, abs_target)
+
+    @classmethod
     def get_backup_summary(cls, game_dir: str) -> Dict[str, object]:
         """فحص وجود نسخة احتياطية فعّالة محفوظة لمجلد اللعبة حتى بعد إعادة تشغيل البرنامج."""
         abs_game = os.path.abspath(game_dir)
@@ -699,9 +712,10 @@ class BackupManager:
         had_cache = bool(clear_cache and cls.has_translation_cache(abs_game))
 
         if not files_map and not created_list:
-            staging_dir = os.path.join(cls.get_state_dir(abs_game), "unreal_staging")
-            if os.path.isdir(staging_dir):
-                shutil.rmtree(staging_dir, ignore_errors=True)
+            for st_name in ("unreal_staging", "renpy_staging"):
+                staging_dir = os.path.join(cls.get_state_dir(abs_game), st_name)
+                if os.path.isdir(staging_dir):
+                    shutil.rmtree(staging_dir, ignore_errors=True)
             if clear_cache:
                 TransactionJournal.clear_session(abs_game, clear_cache=True)
                 if had_cache and not cls.has_translation_cache(abs_game):
@@ -751,7 +765,7 @@ class BackupManager:
                     warnings.append(f"تعذر حذف الملف المضاف '{rel_path}': {exc}")
                     remaining_created.append(rel_path)
 
-        for log_name in ("arabic_font_log.txt", "arabic_translator_log.txt", "arabic_captured_texts.txt"):
+        for log_name in ("arabic_font_log.txt", "arabic_translator_log.txt", "arabic_captured_texts.txt", "arabic_renpy_log.txt"):
             log_path = os.path.join(abs_game, log_name)
             if os.path.isfile(log_path):
                 try:
@@ -775,9 +789,10 @@ class BackupManager:
             else:
                 warnings.append("تعذر حذف بعض ملفات كاش الترجمة (translation_cache.json).")
 
-        staging_dir = os.path.join(cls.get_state_dir(abs_game), "unreal_staging")
-        if os.path.isdir(staging_dir):
-            shutil.rmtree(staging_dir, ignore_errors=True)
+        for st_name in ("unreal_staging", "renpy_staging"):
+            staging_dir = os.path.join(cls.get_state_dir(abs_game), st_name)
+            if os.path.isdir(staging_dir):
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
         cls._cleanup_empty_state_dir(abs_game)
         return restored, warnings

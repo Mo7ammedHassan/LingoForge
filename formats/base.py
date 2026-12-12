@@ -67,15 +67,20 @@ def detect_bytes_encoding(raw: bytes, is_truncated: bool = False) -> str:
     return detect_bytes_encoding_and_bom(raw, is_truncated=is_truncated)[0]
 
 
-def read_text_file_with_encoding_meta(file_path: str) -> Tuple[str, str, bool]:
-    """قراءة ملف نصي مع الكشف الدقيق عن الترميز ووجود BOM وإرجاع (النص، الترميز، has_bom)."""
-    with open(file_path, "rb") as f:
-        raw = f.read()
+def decode_bytes_with_encoding_meta(raw: bytes) -> Tuple[str, str, bool]:
+    """فك ترميز بايتات ملف نصي مع الكشف الدقيق عن الترميز ووجود BOM وإرجاع (النص، الترميز، has_bom)."""
     enc, has_bom = detect_bytes_encoding_and_bom(raw)
     text = raw.decode(enc, errors="replace")
     if has_bom and text.startswith("\ufeff"):
         text = text[1:]
     return text, enc, has_bom
+
+
+def read_text_file_with_encoding_meta(file_path: str) -> Tuple[str, str, bool]:
+    """قراءة ملف نصي مع الكشف الدقيق عن الترميز ووجود BOM وإرجاع (النص، الترميز، has_bom)."""
+    with open(file_path, "rb") as f:
+        raw = f.read()
+    return decode_bytes_with_encoding_meta(raw)
 
 
 def read_text_file_with_encoding(file_path: str) -> Tuple[str, str]:

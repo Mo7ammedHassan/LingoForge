@@ -280,9 +280,24 @@ class CsvFormatHandler(FormatHandler):
 
     def load(self, file_path: str) -> ParsedDocument:
         ext = os.path.splitext(file_path)[1].lower()
-        fmt = "tsv" if ext == ".tsv" else "csv"
-
         raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        return self.load_from_text(
+            raw_text,
+            ext=ext,
+            encoding=detected_enc,
+            has_bom=has_bom,
+        )
+
+    def load_from_text(
+        self,
+        raw_text: str,
+        ext: str = ".csv",
+        encoding: str = "utf-8",
+        has_bom: bool = False,
+    ) -> ParsedDocument:
+        """تحليل محتوى CSV/TSV مباشرة من نص في الذاكرة دون ملفات مؤقتة."""
+        ext = ext.lower()
+        fmt = "tsv" if ext == ".tsv" else "csv"
 
         lineterminator = "\r\n" if "\r\n" in raw_text else "\n"
         delimiter = _detect_delimiter(raw_text, ext)
@@ -300,11 +315,11 @@ class CsvFormatHandler(FormatHandler):
                     "arabic_col_idx": None,
                     "target_cols": [],
                     "has_arabic_col": False,
-                    "encoding": detected_enc,
+                    "encoding": encoding,
                     "has_bom": has_bom,
                 },
                 entries=entries,
-                encoding=detected_enc,
+                encoding=encoding,
                 has_bom=has_bom,
             )
 
@@ -351,11 +366,11 @@ class CsvFormatHandler(FormatHandler):
                 "arabic_col_idx": arabic_col_idx,
                 "target_cols": target_cols,
                 "has_arabic_col": raw_ar_col is not None and raw_ar_col not in target_cols,
-                "encoding": detected_enc,
+                "encoding": encoding,
                 "has_bom": has_bom,
             },
             entries=entries,
-            encoding=detected_enc,
+            encoding=encoding,
             has_bom=has_bom,
         )
 

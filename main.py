@@ -14,6 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.backup import TransactionJournal
+from core.history import DevGamesHistory
 from core.pipeline import AutoTranslatorPipeline
 
 
@@ -174,6 +175,13 @@ def main(argv=None) -> int:
     p_cap.add_argument("--skip-inject", action="store_true", help="تحديث ArabicOverride.json فقط دون إعادة الحقن")
     p_cap.add_argument("--no-shape", action="store_true", help="عدم تشبيك الحروف وعكس الاتجاه")
 
+    p_hist = sub.add_parser(
+        "history",
+        help="عرض سجل الألعاب المعرّبة وعددها لكل محرك",
+    )
+    p_hist.add_argument("--engine", default=None, help="تصفية حسب اسم المحرك (مثل Unity أو Ren'Py)")
+    p_hist.add_argument("--json", action="store_true", dest="as_json", help="طباعة السجل بصيغة JSON")
+
     for sp in (p_tr, p_cap, p_tw):
         sp.add_argument(
             "--glossary",
@@ -196,6 +204,30 @@ def main(argv=None) -> int:
         from ui.gui import launch_gui
 
         return launch_gui(getattr(args, "game_dir", "") or "")
+
+    if args.command == "history":
+        summary = DevGamesHistory.load_summary(engine_filter=getattr(args, "engine", None))
+        if getattr(args, "as_json", False):
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
+        print(f"=== سجل الألعاب المعرّبة ({summary['total_games']}) ===")
+        counts = summary.get("by_engine_counts") or {}
+        if counts:
+            print("حسب المحرك:")
+            for eng_name, cnt in counts.items():
+                print(f"  • {eng_name}: {cnt}")
+        games = summary.get("games") or []
+        if not games:
+            print("لا توجد ألعاب مسجلة حتى الآن.")
+        else:
+            print("\nالقائمة:")
+            for idx, g in enumerate(games, start=1):
+                print(
+                    f"  [{idx}] {g.get('game_name')} | {g.get('engine')} ({g.get('architecture')}) "
+                    f"| الحالة: {g.get('last_status')} | المترجمة: {g.get('translated_lines', 0)} "
+                    f"| {g.get('game_dir')}"
+                )
+        return 0
 
     engine_options = {
         "rpgmaker_text_fix": not getattr(args, "no_rpgmaker_text_fix", False),

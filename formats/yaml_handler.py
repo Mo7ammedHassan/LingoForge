@@ -303,6 +303,19 @@ class YamlFormatHandler(FormatHandler):
 
     def load(self, file_path: str) -> ParsedDocument:
         raw_text, detected_enc, has_bom = read_text_file_with_encoding_meta(file_path)
+        return self.load_from_text(
+            raw_text,
+            encoding=detected_enc,
+            has_bom=has_bom,
+        )
+
+    def load_from_text(
+        self,
+        raw_text: str,
+        encoding: str = "utf-8",
+        has_bom: bool = False,
+    ) -> ParsedDocument:
+        """تحليل محتوى YAML مباشرة من نص في الذاكرة دون ملفات مؤقتة."""
         lines = split_physical_lines(raw_text)
 
         entries: List[Tuple[PathTuple, str, str]] = []
@@ -566,12 +579,12 @@ class YamlFormatHandler(FormatHandler):
             raw_data={
                 "lines": lines,
                 "meta": meta,
-                "encoding": detected_enc,
+                "encoding": encoding,
                 "has_bom": has_bom,
                 "unparsed_lines": unparsed_lines,
             },
             entries=entries,
-            encoding=detected_enc,
+            encoding=encoding,
             has_bom=has_bom,
         )
 
