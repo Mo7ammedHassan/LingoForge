@@ -13,6 +13,7 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 from core.backup import BackupManager, atomic_copy_file, atomic_write_text
+from core.fonts import get_translator_root
 from core.models import EngineInfo
 from formats.json_handler import clean_jsonc
 
@@ -28,10 +29,8 @@ _PLUGINS_DECL_RE = re.compile(r"\$plugins\s*=\s*", re.MULTILINE)
 
 
 def get_plugin_source_path() -> str:
-    """مسار ملف الإضافة المرجعي داخل مجلد الأداة."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    root = os.path.dirname(os.path.dirname(here))
-    return os.path.join(root, "injectors", "rpgmaker_runtime", PLUGIN_FILENAME)
+    """مسار ملف الإضافة المرجعي داخل مجلد الأداة أو حزمة PyInstaller."""
+    return os.path.join(get_translator_root(), "injectors", "rpgmaker_runtime", PLUGIN_FILENAME)
 
 
 def resolve_js_dir(engine: EngineInfo) -> str:

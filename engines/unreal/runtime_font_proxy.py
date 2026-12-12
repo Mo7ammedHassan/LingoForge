@@ -8,6 +8,7 @@ import struct
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from core.backup import BackupManager, atomic_copy_file, atomic_write_text
+from core.fonts import get_assets_fonts_dir, get_translator_root
 
 
 PROXY_CANDIDATES: Tuple[str, ...] = ("version.dll", "winhttp.dll", "dwmapi.dll")
@@ -89,13 +90,11 @@ class UnrealExeFontHookInfo:
 
 
 def _runtime_x64_dir() -> str:
-    translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(translator_root, "injectors", "unreal_runtime", "x64")
+    return os.path.join(get_translator_root(), "injectors", "unreal_runtime", "x64")
 
 
 def _assets_fonts_dir() -> str:
-    translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(translator_root, "assets", "fonts")
+    return get_assets_fonts_dir()
 
 
 def _is_tracked_created(game_dir: str, target_path: str) -> bool:

@@ -13,6 +13,7 @@ import threading
 from typing import BinaryIO, Dict, Iterator, List, Optional, Tuple
 import zlib
 
+from core.fonts import get_translator_root
 from engines.unreal.aes_finder import (
     PAK_MAGIC,
     PAK_MAGIC_BYTES,
@@ -655,7 +656,7 @@ def _find_oodle_dll(pak_path: str) -> Optional[str]:
             except OSError:
                 pass
 
-    translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    translator_root = get_translator_root()
     _add_probe(os.path.join(translator_root, "assets", "oodle"))
     _add_probe(os.path.join(translator_root, "tools"))
 
@@ -774,7 +775,7 @@ def _try_zstd_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -
             if not parent or parent == cur:
                 break
             cur = parent
-    translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    translator_root = get_translator_root()
     probe_dirs.extend([
         os.path.join(translator_root, "assets", "zstd"),
         os.path.join(translator_root, "tools"),

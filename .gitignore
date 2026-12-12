@@ -21,6 +21,13 @@ dist/
 .DS_Store
 Thumbs.db
 
+# Build & linker artifacts
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+
 # Local secrets, backups, logs & runtime caches
 .env
 *.log

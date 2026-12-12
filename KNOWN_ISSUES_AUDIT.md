@@ -2,7 +2,7 @@
 
 > **Audit Date:** 2026-12-03 / 2026-12-13  
 > **Project Root:** `c:\Users\asus\OneDrive\Desktop\tr\translator`  
-> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**278 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, and `Batch6bGodotRpgmCrossHardeningTests`)
+> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**283 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`, and `Batch7OpsPackagingHardeningTests`)
 
 ---
 
@@ -42,8 +42,8 @@ Read this section before picking up any issue from this backlog:
 | Godot Engine | 5 | 0 | 0 | 0 | 0 | 0 |
 | Ren'Py Engine | 9 | 0 | 0 | 0 | 0 | 0 |
 | RPG Maker MV / MZ | 3 | 0 | 0 | 0 | 0 | 0 |
-| Cross-Engine, Security, Packaging & Repo | 4 | 0 | 0 | 2 | 0 | 2 |
-| **Total** | **73** | **0** | **0** | **2** | **0** | **2** |
+| Cross-Engine, Security, Packaging & Repo | 6 | 0 | 0 | 0 | 0 | 0 |
+| **Total** | **75** | **0** | **0** | **0** | **0** | **0** |
 
 > *Note:* `UNREAL-20`, `CORE-20`, `OPS-01`, and `OPS-02` bundle multiple cohesive Medium/Low sub-items with exact per-item file locations so nothing from the audit is lost.
 
@@ -56,11 +56,11 @@ Read this section before picking up any issue from this backlog:
 - **Batch 5 (Done `[x]` — GUI Concurrency, Worker Protocol, GoogleBatch & Format Handlers):** `CORE-04` .. `CORE-20` (`Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`).
 - **Batch 6a (Done `[x]` — Ren'Py Root-Cause Hardening & Cross-Engine Backup/Registry):** `RENPY-01` .. `RENPY-09`, `CROSS-01`, `CROSS-03`, plus Ren'Py `zlib` bounds of `CROSS-02` (`RenPySupportTests`).
 - **Batch 6b (Done `[x]` — Godot, RPG Maker & Remaining Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-04`, `RPGM-02`, `RPGM-03`, `CROSS-02` (Unity/Godot), `CROSS-04` (`Batch6bGodotRpgmCrossHardeningTests`).
-- **Batch 7 (Packaging, PyInstaller Readiness & Repo Hygiene):** `OPS-01`, `OPS-02`.
+- **Batch 7 (Done `[x]` — Packaging, PyInstaller Readiness & Repo Hygiene):** `OPS-01`, `OPS-02` (`Batch7OpsPackagingHardeningTests`).
 
 ---
 
-## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5, Batch 6a & Batch 6b — Verified)
+## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5, Batch 6a, Batch 6b & Batch 7 — Verified)
 
 - [x] **CORE-01 — Nested rich-text tags sentinel leak & greedy multiline tags (`arabic/shaper.py`)** `[Critical]`
   - **Fix Applied:** Restored `tag_placeholders` in reverse order in `bidi_line_visual`; prevented same-name cross-nesting across the 5 paired-tag regexes; gated `process_text` multiline wrappers via `_is_outer_tag_wrapping_whole` and fixed attribute-less multiline tags (`<b>...\n...</b>`); tightened `_SHAPER_ANGLE_TAG_RE` and `_SHAPER_PRINTF_RE`.
@@ -356,6 +356,14 @@ Read this section before picking up any issue from this backlog:
   - **Fix Applied:** Added pure-Python `normalize_ttf_vertical_metrics_bytes` and `deploy_normalized_arabic_font` in `core/fonts.py` clamping `hhea` and `OS/2` vertical metrics (`<= 1.30× em`) with exact SFNT per-table and `head.checkSumAdjustment` (`0xB1B0AFBA`) recalculation on deployed copies across Unity, Godot, Ren'Py, and RPG Maker without altering `assets/fonts/`; added `EnsureUguiArabicVerticalOverflow` in `ArabicRuntimeInjector.cs` switching tight fixed-height `Truncate` `UI.Text` controls to `VerticalWrapMode.Overflow`.
   - **Verification:** `Batch6bGodotRpgmCrossHardeningTests.test_cross04_ttf_hhea_os2_normalization_checksums_and_ugui_overflow` + real `csc.exe` IL2CPP compilation.
 
+- [x] **OPS-01 — Frozen/PyInstaller packaging, font lookup gaps, `Translator.bat` Microsoft Store stub, & console encoding (`core/fonts.py`, `translators/glossary.py`, `core/history.py`, `ui/theme.py`, `main.py`, `core/pipeline.py`, `Translator.bat`)** `[Medium]`
+  - **Fix Applied:** Added `sys._MEIPASS` resolution in `get_translator_root()` and `%APPDATA%\LingoForge` (with `sys.executable` dir fallback) in `get_user_data_dir()`, wired into `glossary.py` (`get_default_glossary_path`, `get_global_user_glossary_path`), `core/history.py`, `ui/theme.py`, `engines/unity/injector.py`, `engines/rpgmaker/plugin_patch.py`, `engines/unreal/runtime_font_proxy.py`, `engines/unreal/pak_parser.py`, and `engines/godot/gdscript_parser.py`; validated font magic headers (`TTF`/`OTF`/`TTC`/`WOFF`/`WOFF2`) in `_is_usable_font_file`, added `.otf` weight companion lookup (`resolve_arabic_font_weights`), and added `validate_custom_font_arg` + `strict` mode failing cleanly on missing/corrupt `--font` in `main.py` and `pipeline.update_font()` (with warning in `translate()`); updated `Translator.bat` to skip `\Microsoft\WindowsApps\` stubs and attach CLI runs synchronously returning `%errorlevel%`; reconfigured `stdout`/`stderr`/`stdin` to UTF-8 safely via `_configure_console_utf8()`.
+  - **Verification:** `Batch7OpsPackagingHardeningTests.test_ops01_frozen_meipass_and_appdata_user_data_paths`, `test_ops01_font_magic_validation_otf_weights_and_cli_font_error`, `test_ops01_translator_bat_windowsapps_filter_and_cli_passthrough`, & `test_ops01_main_console_utf8_reconfigure_all_streams`.
+
+- [x] **OPS-02 — Repository hygiene, git checkpointing, & monolith maintainability (`translator/`)** `[Medium]`
+  - **Fix Applied:** Checkpointed logical milestones in git (`52ba91c`, `a577278`, `8e01248`, plus Batch 7), confirmed `translator/` clean of stray `.log`/`.obj`/`.exp`/`.lib` artifacts, added `*.obj`/`*.exp`/`*.lib`/`*.pdb`/`*.ilk` to `.gitignore`, created `pyproject.toml` (`requires-python >= 3.10`, zero runtime deps, `[tool.setuptools]` flat-layout config, `ruff`/`mypy`), and began test modularization by extracting shared PE fixture helpers into `tests/test_helpers.py` alongside focused `test_batch3..7_*.py` suites (existing `test_translator_pipeline.py` and `ArabicRuntimeInjector.cs` remain intact for stability). *(External host note: `C:\.git` lies outside the `translator/` workspace and was intentionally left untouched for manual user review.)*
+  - **Verification:** `Batch7OpsPackagingHardeningTests.test_ops02_pyproject_toml_gitignore_and_test_helpers`.
+
 ---
 
 ## 2. Open Issues by Subsystem
@@ -398,24 +406,4 @@ Read this section before picking up any issue from this backlog:
 
 ### G. Cross-Engine, Security, Packaging & Repo Hygiene
 
-> `CROSS-01` .. `CROSS-04` have been resolved and verified in Section 1. Remaining open items (`OPS-01`, `OPS-02`) are targeted for Batch 7.
-
-- [ ] **OPS-01 — Frozen/PyInstaller packaging, font lookup gaps, `Translator.bat` Microsoft Store stub, & console encoding (`core/fonts.py`, `translators/glossary.py`, `Translator.bat`, `main.py`)** `[Medium]`
-  - **Locations:**
-    - `core/fonts.py:71-76, 124-133, 210-217` (`get_translator_root`, `resolve_arabic_font_path`, `resolve_arabic_font_weights`, `_is_usable_font_file`)
-    - `translators/glossary.py:15-21` (`GLOBAL_USER_GLOSSARY_PATH`)
-    - `Translator.bat:7-29`
-    - `main.py:10-11`
-  - **Details & Fixes Needed:**
-    1. Support `sys._MEIPASS` for bundled read-only assets (`assets/fonts`, `default_gaming_glossary.json`, `injectors/`), and store mutable user files (`user_glossary.json`, user cache) in `%APPDATA%\LingoForge` (or next to `sys.executable`) when frozen (`getattr(sys, "frozen", False)`).
-    2. Warn/error when an explicit `--font` path doesn't exist instead of silently falling back to Noto Kufi; support `.otf` weight companions in `resolve_arabic_font_weights`; verify TTF/OTF/WOFF2 magic headers in `_is_usable_font_file`.
-    3. `Translator.bat` line 17 (`where pythonw`) hits Windows 10/11's Microsoft Store stub (`%LOCALAPPDATA%\Microsoft\WindowsApps\pythonw.exe`) instead of falling through to `pyw -3`; also launch attached `python` when CLI flags are passed so CLI output/exit codes aren't swallowed.
-    4. Reconfigure `sys.stderr` (and `sys.stdin` when safe) to UTF-8 in `main.py` alongside `sys.stdout`.
-
-- [ ] **OPS-02 — Repository hygiene, git checkpointing, & monolith maintainability (`translator/`)** `[Medium]`
-  - **Observed Items:**
-    1. **Large uncommitted WIP:** `translator/` currently has ~20 modified files (+8,651 insertions) + 11 untracked files/dirs (Ren'Py, IoStore, C++ proxy, etc.) not yet committed — high risk of accidental loss; commit in logical milestones.
-    2. **Accidental root `C:\.git`:** Running `git status` outside `translator/` reveals an initialized empty/staged git repo at `C:\` (`../../../../../android projects/...`); clean up or avoid polluting `C:\`.
-    3. **Build/runtime artifacts left in tree:** `translator/arabic_ue_font.log`, `tr/arabic_ue_font.log`, and MSVC `.exp`/`.lib` linker files inside `injectors/unreal_runtime/x64/` (consider `.gitignore` / build dir separation).
-    4. **Missing dependency/tooling manifest:** Add `pyproject.toml` (Python `>=3.10`, test runner config, ruff/mypy settings) for reproducible dev setup.
-    5. **Monolith file growth:** `tests/test_translator_pipeline.py` (~813 KB, 17,280+ lines) and `injectors/unity_runtime/ArabicRuntimeInjector.cs` (~359 KB, 8,300+ lines) should eventually be split into focused per-subsystem modules (for Python tests, `unittest discover` already supports multiple `test_*.py` files in `tests/`!).
+*All audited Cross-Engine, Packaging & Hygiene issues (`CROSS-01` .. `CROSS-04`, `OPS-01`, `OPS-02`) have been resolved and verified in Section 1 (`RenPySupportTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`).*

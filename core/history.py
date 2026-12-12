@@ -9,7 +9,7 @@ import threading
 from typing import Any, Dict, List, Optional
 
 from core.backup import atomic_write_text
-from core.fonts import get_translator_root
+from core.fonts import get_user_data_dir
 from core.models import PipelineReport
 
 
@@ -18,8 +18,8 @@ _HISTORY_LOCK = threading.Lock()
 
 
 def get_dev_games_history_path() -> str:
-    """إرجاع المسار الافتراضي لملف سجل الألعاب المحلي بجانب ملفات الأداة."""
-    return os.path.join(get_translator_root(), DEV_GAMES_HISTORY_FILENAME)
+    """إرجاع المسار الافتراضي لملف سجل الألعاب المحلي (يدعم التجميد في `%APPDATA%\\LingoForge`)."""
+    return os.path.join(get_user_data_dir(), DEV_GAMES_HISTORY_FILENAME)
 
 
 def _is_temp_path(path: str) -> bool:

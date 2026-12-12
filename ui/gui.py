@@ -15,7 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 _ORIG_ASKYESNO = messagebox.askyesno
 
 from core.backup import BackupManager, TransactionJournal
-from core.fonts import list_available_arabic_fonts
+from core.fonts import list_available_arabic_fonts, validate_custom_font_arg
 from core.models import PipelineReport
 from core.pipeline import AutoTranslatorPipeline
 from translators.glossary import ensure_game_glossary_template
@@ -1382,6 +1382,10 @@ class TranslatorGUI:
             filetypes=[("Font Files", "*.ttf *.otf"), ("All Files", "*.*")],
         )
         if chosen:
+            ok_font, err_font = validate_custom_font_arg(chosen)
+            if not ok_font:
+                messagebox.showerror("خط عربي غير صالح", err_font or "ملف الخط المحدد غير صالح.")
+                return None
             self.custom_font_path_var.set(chosen)
             self.font_choice_var.set(self._CUSTOM_FONT_LABEL)
             self.font_desc_var.set(os.path.basename(chosen))

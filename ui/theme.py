@@ -11,7 +11,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.fonts import BUNDLED_FONT_FAMILIES, get_assets_fonts_dir, get_translator_root
+from core.fonts import BUNDLED_FONT_FAMILIES, get_assets_fonts_dir, get_user_data_dir
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _LOADED_FONT_PATHS: set = set()
@@ -293,8 +293,8 @@ def _contrast_text_for(bg_hex: str) -> str:
 
 
 def get_theme_config_path() -> str:
-    """مسار ملف إعدادات الألوان المخصصة بجانب ملفات الأداة."""
-    return os.path.join(get_translator_root(), "ui_theme.json")
+    """مسار ملف إعدادات الألوان المخصصة القابل للكتابة (`%APPDATA%\\LingoForge` عند التجميد)."""
+    return os.path.join(get_user_data_dir(), "ui_theme.json")
 
 
 def load_theme_config(

@@ -11,6 +11,7 @@ from core.backup import BackupManager, atomic_copy_file, atomic_write_text
 from core.fonts import (
     deploy_normalized_arabic_font,
     get_default_arabic_font_filename,
+    get_translator_root,
     resolve_arabic_font_path,
 )
 from core.models import EngineInfo, InjectionResult
@@ -205,7 +206,7 @@ class UnityInjector:
     """بناء ونشر حاقن الخط العربي ليتوافق مع إصدار Unity ومكتبات اللعبة المستهدفة."""
 
     def __init__(self, template_cs_path: Optional[str] = None) -> None:
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        base_dir = get_translator_root()
         self.base_dir = base_dir
         self.template_cs_path = template_cs_path or os.path.join(
             base_dir, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs"

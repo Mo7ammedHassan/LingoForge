@@ -4,6 +4,7 @@
 from dataclasses import dataclass
 import os
 import struct
+import sys
 from typing import Dict, List, Optional, Tuple
 
 from core.backup import atomic_copy_file, atomic_write_bytes
@@ -71,7 +72,26 @@ _FAMILIES_BY_ID: Dict[str, ArabicFontFamilySpec] = {
 }
 
 
+_VALID_FONT_MAGICS = (b"\x00\x01\x00\x00", b"true", b"OTTO", b"ttcf", b"wOFF", b"wOF2")
+
+
 def get_translator_root() -> str:
+    """إرجاع جذر الموارد المدمجة (يدعم PyInstaller `_MEIPASS` والتشغيل من المصدر)."""
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return os.path.abspath(str(meipass))
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def get_user_data_dir() -> str:
+    """إرجاع مجلد بيانات المستخدم القابلة للكتابة (`%APPDATA%\\LingoForge` عند التجميد)."""
+    if getattr(sys, "frozen", False):
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return os.path.join(os.path.abspath(appdata), "LingoForge")
+        return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
@@ -98,7 +118,39 @@ def _find_bundled_spec(token: str) -> Optional[ArabicFontFamilySpec]:
 
 
 def _is_usable_font_file(path: Optional[str]) -> bool:
-    return bool(path and os.path.isfile(path) and os.path.getsize(path) > 1024)
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        if os.path.getsize(path) <= 1024:
+            return False
+        with open(path, "rb") as f:
+            hdr = f.read(4)
+        return hdr in _VALID_FONT_MAGICS
+    except OSError:
+        return False
+
+
+def validate_custom_font_arg(custom_font_path: Optional[str]) -> Tuple[bool, Optional[str]]:
+    """التحقق من صلاحية معامل الخط المخصص (`--font`) دون صمت عند الفقد أو التلف."""
+    if not custom_font_path or not str(custom_font_path).strip():
+        return True, None
+    cleaned = str(custom_font_path).strip()
+    spec = _find_bundled_spec(cleaned)
+    if spec is not None:
+        cand = os.path.join(get_assets_fonts_dir(), spec.regular_filename)
+        if _is_usable_font_file(cand):
+            return True, None
+        return False, f"ملف الخط المدمج غير متوفر أو غير صالح: '{cleaned}'"
+
+    abs_custom = os.path.abspath(cleaned)
+    if not os.path.isfile(abs_custom):
+        return False, f"ملف الخط المحدد غير موجود: '{cleaned}'"
+    if not _is_usable_font_file(abs_custom):
+        return (
+            False,
+            f"ملف الخط المحدد غير صالح أو تالف (ليس TTF/OTF/WOFF/WOFF2 سليماً): '{cleaned}'",
+        )
+    return True, None
 
 
 def list_available_arabic_fonts() -> List[Dict[str, str]]:
@@ -120,19 +172,26 @@ def list_available_arabic_fonts() -> List[Dict[str, str]]:
     return available
 
 
-def resolve_arabic_font_path(custom_font_path: Optional[str] = None) -> Optional[str]:
+def resolve_arabic_font_path(
+    custom_font_path: Optional[str] = None,
+    *,
+    strict: bool = False,
+) -> Optional[str]:
     """تحديد مسار الخط العربي (معرّف مدمج أو مسار ملف مخصص، والافتراضي Noto Kufi Arabic)."""
     fonts_dir = get_assets_fonts_dir()
+    cleaned_custom = custom_font_path.strip() if isinstance(custom_font_path, str) else ""
 
-    if custom_font_path:
-        spec = _find_bundled_spec(custom_font_path)
+    if cleaned_custom:
+        spec = _find_bundled_spec(cleaned_custom)
         if spec is not None:
             cand = os.path.join(fonts_dir, spec.regular_filename)
             if _is_usable_font_file(cand):
                 return cand
-        abs_custom = os.path.abspath(custom_font_path)
+        abs_custom = os.path.abspath(cleaned_custom)
         if _is_usable_font_file(abs_custom):
             return abs_custom
+        if strict:
+            return None
 
     parent_root = os.path.dirname(get_translator_root())
     candidates: List[str] = []
@@ -178,11 +237,12 @@ def resolve_arabic_font_weights(
     if custom_font_path:
         spec = _find_bundled_spec(custom_font_path)
         if spec is None:
-            resolved_custom = resolve_arabic_font_path(custom_font_path)
-            if resolved_custom:
-                src_dir = os.path.dirname(resolved_custom)
-                src_base = os.path.basename(resolved_custom)
-                spec = _find_bundled_spec(src_base)
+            resolved_custom = resolve_arabic_font_path(custom_font_path, strict=True)
+            if not resolved_custom:
+                return weights
+            src_dir = os.path.dirname(resolved_custom)
+            src_base = os.path.basename(resolved_custom)
+            spec = _find_bundled_spec(src_base)
     else:
         resolved_default = resolve_arabic_font_path()
         if resolved_default:
@@ -209,14 +269,18 @@ def resolve_arabic_font_weights(
                     break
         return weights
 
-    # إذا كان الخط المخصص ملفاً خارجياً باسم <Family>-Regular.ttf وبجانبه Bold/Light نربطهما تلقائياً
-    low_base = src_base.lower()
-    if low_base.endswith("-regular.ttf") and src_dir:
-        prefix = src_base[: -len("-Regular.ttf")]
-        for key, suffix in (("bold", "-Bold.ttf"), ("light", "-Light.ttf")):
-            cand = os.path.join(src_dir, prefix + suffix)
-            if _is_usable_font_file(cand):
-                weights[key] = cand
+    # إذا كان الخط المخصص ملفاً خارجياً باسم <Family>-Regular.ttf/.otf أو <Family>.ttf/.otf وبجانبه Bold/Light
+    stem, primary_ext = os.path.splitext(src_base)
+    if src_dir and primary_ext.lower() in (".ttf", ".otf"):
+        prefix = stem[:-8] if stem.lower().endswith("-regular") else stem
+        alt_ext = ".otf" if primary_ext.lower() == ".ttf" else ".ttf"
+        if prefix:
+            for key, stem_suffix in (("bold", "-Bold"), ("light", "-Light")):
+                for ext in (primary_ext, alt_ext):
+                    cand = os.path.join(src_dir, prefix + stem_suffix + ext)
+                    if _is_usable_font_file(cand):
+                        weights[key] = cand
+                        break
 
     return weights
 

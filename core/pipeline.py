@@ -19,6 +19,7 @@ from core.backup import (
     compute_sha256,
     is_file_likely_arabic,
 )
+from core.fonts import validate_custom_font_arg
 from core.history import DevGamesHistory
 from core.models import CandidateFile, EngineInfo, PipelineReport, TranslationStats
 from engines.base import GameEngineAdapter
@@ -304,6 +305,12 @@ class AutoTranslatorPipeline:
         report = self.scan(game_dir, status_cb=status_cb)
         if pre_warnings:
             report.warnings = pre_warnings + report.warnings
+        if self.font_path:
+            ok_font, font_err = validate_custom_font_arg(self.font_path)
+            if not ok_font and font_err:
+                report.warnings.append(
+                    f"تحذير: {font_err}؛ سيتم استخدام الخط العربي الافتراضي."
+                )
         if not report.engine.supported:
             return report
 
@@ -935,6 +942,12 @@ class AutoTranslatorPipeline:
             report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
             return report
         chosen_font = font_path if font_path is not None else self.font_path
+        if chosen_font:
+            ok_font, font_err = validate_custom_font_arg(chosen_font)
+            if not ok_font:
+                report.errors.append(font_err or f"ملف الخط المحدد غير صالح: '{chosen_font}'")
+                report.success = False
+                return report
         injection = adapter.update_font(engine, custom_font_path=chosen_font)
         report.injection = injection
         if getattr(injection, "warnings", None):

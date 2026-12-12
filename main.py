@@ -7,13 +7,24 @@ import os
 import sys
 import threading
 
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+def _configure_console_utf8() -> None:
+    """ضبط تدفقات الطرفية (stdout/stderr/stdin) على UTF-8 بأمان دون كسر التدفقات المقيّدة."""
+    for stream_name in ("stdout", "stderr", "stdin"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
+_configure_console_utf8()
 
 # ضمان إتاحة الاستيراد النسبي عند التشغيل المباشر للملف
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.backup import TransactionJournal
+from core.fonts import validate_custom_font_arg
 from core.history import DevGamesHistory
 from core.pipeline import AutoTranslatorPipeline
 
@@ -74,6 +85,7 @@ def _print_scan_report(report) -> None:
 
 
 def main(argv=None) -> int:
+    _configure_console_utf8()
     parser = argparse.ArgumentParser(
         description="أداة التعريب التلقائية للألعاب (اكتشاف، نسخ احتياطي، ترجمة مجمعة، تشبيك، وحقن)."
     )
@@ -204,6 +216,16 @@ def main(argv=None) -> int:
         from ui.gui import launch_gui
 
         return launch_gui(getattr(args, "game_dir", "") or "")
+
+    font_arg = getattr(args, "font", None)
+    if args.command in ("translate", "translate-worker", "update-font") and font_arg:
+        ok_font, err_font = validate_custom_font_arg(font_arg)
+        if not ok_font:
+            if args.command == "translate-worker":
+                print(json.dumps({"type": "error", "message": err_font}, ensure_ascii=False))
+                return 1
+            print(f"[خطأ] {err_font}", file=sys.stderr)
+            return 1
 
     if args.command == "history":
         summary = DevGamesHistory.load_summary(engine_filter=getattr(args, "engine", None))

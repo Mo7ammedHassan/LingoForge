@@ -8,6 +8,7 @@ import struct
 import threading
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from core.fonts import get_translator_root
 from engines.godot.pck_parser import PckEntry, PckInfo, read_pck_entry_bytes
 from engines.godot.scanner import STRIP_TOKENS_RE, is_translatable_value
 
@@ -353,7 +354,7 @@ def _get_gdc_zstd_funcs():
         import ctypes
 
         probe_paths: List[str] = []
-        translator_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        translator_root = get_translator_root()
         for pd in (
             os.path.join(translator_root, "assets", "zstd"),
             os.path.join(translator_root, "tools"),

@@ -5,20 +5,32 @@ from dataclasses import dataclass
 import json
 import os
 import re
+import sys
 from typing import Dict, List, Optional, Tuple
 
 from arabic.protector import MaskedLine
 from core.backup import BackupManager, atomic_write_text
+from core.fonts import get_translator_root, get_user_data_dir
 from formats.json_handler import clean_jsonc
 
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DEFAULT_GLOSSARY_PATH = os.path.join(
-    PROJECT_ROOT, "assets", "glossary", "default_gaming_glossary.json"
-)
-GLOBAL_USER_GLOSSARY_PATH = os.path.join(
-    PROJECT_ROOT, "assets", "glossary", "user_glossary.json"
-)
+def get_default_glossary_path() -> str:
+    """إرجاع مسار قاموس الألعاب الافتراضي المدمج (يدعم PyInstaller `_MEIPASS`)."""
+    return os.path.join(
+        get_translator_root(), "assets", "glossary", "default_gaming_glossary.json"
+    )
+
+
+def get_global_user_glossary_path() -> str:
+    """إرجاع مسار قاموس المستخدم العام القابل للكتابة (`%APPDATA%\\LingoForge` عند التجميد)."""
+    if getattr(sys, "frozen", False):
+        return os.path.join(get_user_data_dir(), "user_glossary.json")
+    return os.path.join(get_translator_root(), "assets", "glossary", "user_glossary.json")
+
+
+PROJECT_ROOT = get_translator_root()
+DEFAULT_GLOSSARY_PATH = get_default_glossary_path()
+GLOBAL_USER_GLOSSARY_PATH = get_global_user_glossary_path()
 GAME_GLOSSARY_FILENAME = "glossary.json"
 
 EXACT_UI_DECOR_CHARS = " \t.,:;!?…[]()«»\"'•·▪▫▸◂►◄▶◀★☆→←↑↓><—–-~*+|"
@@ -514,8 +526,8 @@ class GamingGlossary:
     ) -> "GamingGlossary":
         """تحميل ودمج القواميس وفق التسلسل: قاموس اللعبة > المخصص > العام > الافتراضي."""
         glossary = cls()
-        def_path = default_glossary_path or DEFAULT_GLOSSARY_PATH
-        glb_path = global_glossary_path or GLOBAL_USER_GLOSSARY_PATH
+        def_path = default_glossary_path or get_default_glossary_path()
+        glb_path = global_glossary_path or get_global_user_glossary_path()
 
         layers: List[Tuple[str, Optional[str], bool]] = [
             ("الافتراضي المدمج", def_path if use_default else None, False),
