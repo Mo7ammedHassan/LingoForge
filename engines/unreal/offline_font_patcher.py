@@ -149,6 +149,7 @@ def _parse_prop_tag(
     limit: int,
     names: Sequence[str],
     file_version_ue5: int = 0,
+    file_version_ue4: int = 0,
 ) -> Optional[dict]:
     return parse_uasset_property_tag(
         buf,
@@ -156,6 +157,7 @@ def _parse_prop_tag(
         limit,
         names,
         file_version_ue5=file_version_ue5,
+        file_version_ue4=file_version_ue4,
     )
 
 
@@ -226,12 +228,20 @@ def _parse_extra_texture2d_export_offsets(
     names: Sequence[str],
     file_version_ue5: int,
     mip_has_size_z: bool = True,
+    file_version_ue4: int = 0,
 ) -> Optional[dict]:
     """تحليل خفيف لصفحة Texture2D إضافية (Export 2+) لاستخراج إزاحات SkipOffset وMips."""
     exp_len = len(exp_bytes)
     p = 0
     while True:
-        tag = _parse_prop_tag(exp_bytes, p, exp_len, names, file_version_ue5=file_version_ue5)
+        tag = _parse_prop_tag(
+            exp_bytes,
+            p,
+            exp_len,
+            names,
+            file_version_ue5=file_version_ue5,
+            file_version_ue4=file_version_ue4,
+        )
         if tag is None:
             return None
         p = tag["next_pos"]
@@ -386,7 +396,14 @@ def parse_offline_ufont_pair(
     exp0_none_off = -1
 
     while True:
-        tag = _parse_prop_tag(payload_all, pos, payload_len, names, file_version_ue5=file_ver_ue5)
+        tag = _parse_prop_tag(
+            payload_all,
+            pos,
+            payload_len,
+            names,
+            file_version_ue5=file_ver_ue5,
+            file_version_ue4=file_ver_ue4,
+        )
         if tag is None:
             return None
         if tag["name"] == "None":
@@ -411,7 +428,14 @@ def parse_offline_ufont_pair(
                 chars_data_start = vs + 4
                 chars_data_end = ve
             else:
-                inner_tag = _parse_prop_tag(payload_all, vs + 4, ve, names, file_version_ue5=file_ver_ue5)
+                inner_tag = _parse_prop_tag(
+                    payload_all,
+                    vs + 4,
+                    ve,
+                    names,
+                    file_version_ue5=file_ver_ue5,
+                    file_version_ue4=file_ver_ue4,
+                )
                 if inner_tag is None or inner_tag["type"] != "StructProperty":
                     return None
                 chars_inner_size_off = inner_tag["size_off"]
@@ -433,7 +457,14 @@ def parse_offline_ufont_pair(
         elif pname == "ImportOptions" and ptype == "StructProperty":
             sub_pos = vs
             while sub_pos < ve:
-                stag = _parse_prop_tag(payload_all, sub_pos, ve, names, file_version_ue5=file_ver_ue5)
+                stag = _parse_prop_tag(
+                    payload_all,
+                    sub_pos,
+                    ve,
+                    names,
+                    file_version_ue5=file_ver_ue5,
+                    file_version_ue4=file_ver_ue4,
+                )
                 if stag is None:
                     return None
                 if stag["name"] == "None":
@@ -522,6 +553,7 @@ def parse_offline_ufont_pair(
                 names,
                 file_ver_ue5,
                 mip_has_size_z=((file_ver_ue4 == 0) or (file_ver_ue4 >= 516)),
+                file_version_ue4=file_ver_ue4,
             )
             if extra_meta is None:
                 return None
@@ -541,7 +573,14 @@ def parse_offline_ufont_pair(
     imported_size_off: Optional[int] = None
     is_df_comp = False
     while True:
-        tag1 = _parse_prop_tag(exp1, p1, exp1_len, names, file_version_ue5=file_ver_ue5)
+        tag1 = _parse_prop_tag(
+            exp1,
+            p1,
+            exp1_len,
+            names,
+            file_version_ue5=file_ver_ue5,
+            file_version_ue4=file_ver_ue4,
+        )
         if tag1 is None:
             return None
         if tag1["name"] == "None":

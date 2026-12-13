@@ -10,7 +10,7 @@ import re
 import struct
 import tempfile
 import threading
-from typing import BinaryIO, Dict, Iterator, List, Optional, Tuple
+from typing import BinaryIO, Dict, Iterator, List, Optional, Sequence, Tuple
 import zlib
 
 from core.fonts import get_translator_root
@@ -135,12 +135,15 @@ def _resolve_compression_name(
     if method_idx == 0:
         return "None"
     if version < 8:
+        if method_idx & 0x4000:
+            return "Oodle"
+        base_flag = method_idx & 0x0F
         legacy_map = {
             1: "Zlib",
             2: "Gzip",
             4: "Oodle",
         }
-        return legacy_map.get(method_idx, f"Method_{method_idx}")
+        return legacy_map.get(base_flag, f"Method_{method_idx}")
     slot = method_idx - 1
     if 0 <= slot < len(compression_methods) and compression_methods[slot]:
         return compression_methods[slot]
@@ -194,8 +197,8 @@ def _locate_pak_footer(file_size: int, tail: bytes) -> Optional[Tuple[int, int]]
     return locate_pak_footer(file_size, tail)
 
 
-def read_pak_footer_version(pak_path: str) -> Optional[int]:
-    """قراءة رقم إصدار حزمة .pak من الترويسة الخلفية فقط دون تحليل الفهرس."""
+def read_pak_footer_layout(pak_path: str) -> Optional[Tuple[int, int]]:
+    """قراءة (رقم_إصدار_pak, عدد_خانات_طرق_الضغط) من الترويسة الخلفية لدعم v8A (4 خانات) وv8B (5 خانات)."""
     if not os.path.isfile(pak_path):
         return None
     try:
@@ -207,9 +210,20 @@ def read_pak_footer_version(pak_path: str) -> Optional[int]:
             f.seek(file_size - tail_len)
             tail = f.read(tail_len)
         located = locate_pak_footer(file_size, tail)
-        return located[1] if located is not None else None
+        if located is None:
+            return None
+        magic_pos, version = located
+        magic_from_end = len(tail) - magic_pos
+        comp_slots = 4 if (version == 8 and magic_from_end == 172) else 5
+        return version, comp_slots
     except OSError:
         return None
+
+
+def read_pak_footer_version(pak_path: str) -> Optional[int]:
+    """قراءة رقم إصدار حزمة .pak من الترويسة الخلفية فقط دون تحليل الفهرس."""
+    layout = read_pak_footer_layout(pak_path)
+    return layout[0] if layout is not None else None
 
 
 def parse_pak_header_and_entries(
@@ -553,6 +567,10 @@ _OODLE_PATH_CACHE_MAX = 64
 _OOZ_MODULE_UNSET = object()
 _OOZ_MODULE: object = _OOZ_MODULE_UNSET
 _OODLE_VER_RE = re.compile(r"oo2core_(\d+)", re.IGNORECASE)
+_TRUSTED_OFFICIAL_OODLE_SHA256 = frozenset({
+    # Official RAD Game Tools Oodle 2.4 (oo2core_4_win64.dll, 883,712 bytes, UE4.10-4.13)
+    "a4d369eb21d486b381b93617f5a5499b7db878e52e50b06eae63ee5893facb7a",
+})
 _ZSTD_DLL_CACHE_LOCK = threading.Lock()
 _ZSTD_DLL_CACHE: Dict[str, Optional[object]] = {}
 _ZSTD_MODULE_UNSET = object()
@@ -595,8 +613,28 @@ def is_oodle_available(container_path: str = "") -> bool:
     return _get_ooz_module() is not None
 
 
+def _is_verified_official_oodle_dll(dll_path: str) -> bool:
+    """التحقق من بصمة SHA-256 لمكتبة oo2core_*.dll الرسمية الموثوقة قبل تحميلها من مجلد لعبة."""
+    try:
+        if not os.path.isfile(dll_path):
+            return False
+        size = os.path.getsize(dll_path)
+        if not (100_000 <= size <= 32_000_000):
+            return False
+        h = hashlib.sha256()
+        with open(dll_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest().lower() in _TRUSTED_OFFICIAL_OODLE_SHA256
+    except OSError:
+        return False
+
+
 def _find_oodle_dll(pak_path: str, allow_game_dir: Optional[bool] = None) -> Optional[str]:
-    """البحث عن مكتبة oo2core_*_win64.dll في مجلدات الأداة الموثوقة (ومجلد اللعبة فقط عند الموافقة الصريحة)."""
+    """البحث عن مكتبة oo2core_*_win64.dll في مجلدات الأداة الموثوقة أو النسخ الرسمية المعتمدة ببصمة SHA-256."""
     if allow_game_dir is None:
         allow_game = os.environ.get("LINGOFORGE_ALLOW_GAME_OODLE_DLL", "").strip().lower() in (
             "1",
@@ -649,19 +687,20 @@ def _find_oodle_dll(pak_path: str, allow_game_dir: Optional[bool] = None) -> Opt
     arch_tok = "win64" if is_64 else "win32"
     arch_dir = "Win64" if is_64 else "Win32"
 
-    probe_dirs: List[str] = []
     seen_dirs: set = set()
+    trusted_probe_dirs: List[str] = []
+    game_probe_dirs: List[str] = []
 
-    def _add_probe(p: str) -> None:
+    def _add_probe(p: str, target: List[str]) -> None:
         norm = os.path.normcase(os.path.abspath(p))
         if norm not in seen_dirs and os.path.isdir(p):
             seen_dirs.add(norm)
-            probe_dirs.append(p)
+            target.append(p)
 
-    _add_probe(oodle_dir)
-    _add_probe(tools_dir)
+    _add_probe(oodle_dir, trusted_probe_dirs)
+    _add_probe(tools_dir, trusted_probe_dirs)
 
-    if allow_game and pak_path:
+    if pak_path:
         cur = os.path.dirname(os.path.abspath(pak_path))
         roots: List[str] = []
         for _ in range(5):
@@ -678,7 +717,7 @@ def _find_oodle_dll(pak_path: str, allow_game_dir: Optional[bool] = None) -> Opt
                 os.path.join("Engine", "Binaries", "ThirdParty", "Oodle", arch_dir),
                 os.path.join("Engine", "Binaries", arch_dir),
             ):
-                _add_probe(os.path.join(root, rel_dir) if rel_dir else root)
+                _add_probe(os.path.join(root, rel_dir) if rel_dir else root, game_probe_dirs)
             norm_root = os.path.normcase(os.path.abspath(root))
             is_drive_root = os.path.dirname(norm_root) == norm_root
             looks_like_game_root = os.path.isdir(os.path.join(root, "Engine")) or idx <= 3
@@ -689,7 +728,7 @@ def _find_oodle_dll(pak_path: str, allow_game_dir: Optional[bool] = None) -> Opt
                             continue
                         sub_path = os.path.join(root, sub)
                         if os.path.isdir(sub_path):
-                            _add_probe(os.path.join(sub_path, "Binaries", arch_dir))
+                            _add_probe(os.path.join(sub_path, "Binaries", arch_dir), game_probe_dirs)
                 except OSError:
                     pass
 
@@ -697,20 +736,29 @@ def _find_oodle_dll(pak_path: str, allow_game_dir: Optional[bool] = None) -> Opt
         m = _OODLE_VER_RE.search(fname)
         return (int(m.group(1)) if m else 0, fname.lower())
 
-    for probe in probe_dirs:
-        try:
-            matches = [
-                fname
-                for fname in os.listdir(probe)
-                if fname.lower().startswith("oo2core_")
-                and fname.lower().endswith(".dll")
-                and arch_tok in fname.lower()
-            ]
-            if matches:
+    def _iter_dir_candidates(dirs: Sequence[str]) -> Iterator[str]:
+        for probe in dirs:
+            try:
+                matches = [
+                    fname
+                    for fname in os.listdir(probe)
+                    if fname.lower().startswith("oo2core_")
+                    and fname.lower().endswith(".dll")
+                    and arch_tok in fname.lower()
+                ]
                 matches.sort(key=_oodle_ver_key, reverse=True)
-                return _store_oodle_cache(os.path.join(probe, matches[0]))
-        except OSError:
-            continue
+                for fname in matches:
+                    yield os.path.join(probe, fname)
+            except OSError:
+                continue
+
+    for cand in _iter_dir_candidates(trusted_probe_dirs):
+        return _store_oodle_cache(cand)
+
+    for cand in _iter_dir_candidates(game_probe_dirs):
+        if allow_game or _is_verified_official_oodle_dll(cand):
+            return _store_oodle_cache(cand)
+
     return _store_oodle_cache(None)
 
 
@@ -952,23 +1000,31 @@ def _parse_local_pak_entry_header(
 
 
 def _read_pak_entry_from_handle(
-    pak: PakInfo, entry: PakEntry, f: BinaryIO
+    pak: PakInfo,
+    entry: PakEntry,
+    f: BinaryIO,
+    max_bytes: Optional[int] = None,
 ) -> Optional[bytes]:
     parsed_hdr = _parse_local_pak_entry_header(pak, entry, f)
     if parsed_hdr is None:
         return None
     local_meta, local_header_len, method, is_encrypted = parsed_hdr
 
+    target_size = (
+        min(entry.uncompressed_size, int(max_bytes))
+        if (max_bytes is not None and max_bytes > 0)
+        else entry.uncompressed_size
+    )
     low_method = method.strip().lower()
     if low_method in ("", "none"):
         f.seek(entry.offset + local_header_len)
-        read_len = _align16(entry.uncompressed_size) if is_encrypted else entry.uncompressed_size
+        read_len = _align16(target_size) if is_encrypted else target_size
         raw = f.read(read_len)
         if is_encrypted:
             if len(raw) < read_len:
                 return None
             raw = aes256_ecb_decrypt(raw, pak.aes_key)  # type: ignore[arg-type]
-        return raw[: entry.uncompressed_size]
+        return raw[:target_size]
 
     blocks = local_meta["compression_blocks"] or entry.compression_blocks
     if not blocks:
@@ -980,15 +1036,17 @@ def _read_pak_entry_from_handle(
             if len(compressed_blob) < read_len:
                 return None
             compressed_blob = aes256_ecb_decrypt(compressed_blob, pak.aes_key)[:raw_len]  # type: ignore[arg-type]
-        return _decompress_chunk(
+        res = _decompress_chunk(
             compressed_blob, method, entry.uncompressed_size, pak.container_path
         )
+        return res[:target_size] if res is not None else None
 
     out_chunks: List[bytes] = []
     remaining = entry.uncompressed_size
+    collected = 0
     block_cap = local_meta["compression_block_size"] or entry.compression_block_size or remaining
     for b_start, b_end in blocks:
-        if remaining <= 0:
+        if remaining <= 0 or collected >= target_size:
             break
         abs_start = (entry.offset + b_start) if pak.version >= 5 else b_start
         abs_end = (entry.offset + b_end) if pak.version >= 5 else b_end
@@ -1005,8 +1063,9 @@ def _read_pak_entry_from_handle(
         if dec is None:
             return None
         out_chunks.append(dec)
+        collected += len(dec)
         remaining = max(0, remaining - len(dec))
-    return b"".join(out_chunks)[: entry.uncompressed_size]
+    return b"".join(out_chunks)[:target_size]
 
 
 def _iter_pak_entry_chunks_from_handle(
@@ -1135,18 +1194,21 @@ def iter_pak_entry_chunks(
 
 
 def read_pak_entry_bytes(
-    pak: PakInfo, entry: PakEntry, file_obj: Optional[BinaryIO] = None
+    pak: PakInfo,
+    entry: PakEntry,
+    file_obj: Optional[BinaryIO] = None,
+    max_bytes: Optional[int] = None,
 ) -> Optional[bytes]:
-    """استخراج بايتات ملف واحد من داخل حزمة .pak مع دعم فك التشفير الديناميكي."""
+    """استخراج بايتات ملف واحد (أو بدايته عبر max_bytes) من داخل حزمة .pak مع دعم فك التشفير الديناميكي."""
     if pak.encrypted_index and not pak.index_decrypted:
         return None
     if entry.encrypted and not pak.aes_key:
         return None
     try:
         if file_obj is not None:
-            return _read_pak_entry_from_handle(pak, entry, file_obj)
+            return _read_pak_entry_from_handle(pak, entry, file_obj, max_bytes=max_bytes)
         with open(pak.container_path, "rb") as f:
-            return _read_pak_entry_from_handle(pak, entry, f)
+            return _read_pak_entry_from_handle(pak, entry, f, max_bytes=max_bytes)
     except OSError:
         return None
 
@@ -1189,6 +1251,7 @@ def build_unreal_pak_blob(
     files: Dict[str, bytes],
     mount_point: str = "../../../",
     version: int = 8,
+    compression_slots: int = 5,
 ) -> bytes:
     """بناء حزمة Unreal .pak غير مضغوطة (لـ ~mods/*_P.pak) متوافقة مع UE4 و UE5."""
     pak_ver = version if version in (3, 4, 5, 7, 8, 9) else 8
@@ -1236,7 +1299,8 @@ def build_unreal_pak_blob(
     if pak_ver == 9:
         footer_chunks.append(b"\x00")  # bFrozenIndex = 0 (UE 4.25 Pak v9)
     if pak_ver >= 8:
-        footer_chunks.append(b"\x00" * (5 * 32))  # 5 compression method slots
+        slots = 4 if (pak_ver == 8 and compression_slots == 4) else 5
+        footer_chunks.append(b"\x00" * (slots * 32))  # compression method slots
 
     chunks.extend(footer_chunks)
     return b"".join(chunks)

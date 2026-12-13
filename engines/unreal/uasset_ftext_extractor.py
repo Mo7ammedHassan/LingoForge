@@ -14,7 +14,15 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tupl
 
 from engines.unreal.aes_finder import get_registered_game_aes_key
 from engines.unreal.detector import find_unreal_layout
-from engines.unreal.font_patcher import parse_uasset_summary_and_names
+from engines.unreal.font_patcher import (
+    parse_uasset_property_tag,
+    parse_uasset_summary_and_names,
+    peek_uasset_total_header_size,
+)
+from engines.unreal.uasset_datatable import (
+    _classify_language_field,
+    clean_ue_struct_field_name,
+)
 from engines.unreal.iostore_parser import (
     IoStoreContainer,
     _open_ucas_handles,
@@ -104,6 +112,13 @@ _PURE_MEDIA_UASSET_CLASSES = frozenset({
     "CurveLinearColor",
     "MediaSource",
     "FileMediaSource",
+    "AkAudioEvent",
+    "AkAudioBank",
+    "BodySetup",
+    "NavCollision",
+    "MorphTarget",
+    "VectorFieldStatic",
+    "SubsurfaceProfile",
 })
 _AUDIO_MEDIA_UASSET_CLASSES = frozenset({"SoundWave", "SoundCue"})
 _TEXT_OR_SUBTITLE_MARKERS = (
@@ -112,6 +127,32 @@ _TEXT_OR_SUBTITLE_MARKERS = (
     b"TextProperty",
     b"StringTable",
     b"Localized",
+)
+_UASSET_FTEXT_HEADER_INDICATORS = (
+    b"TextProperty",
+    b"StringTable",
+    b"Subtitles",
+    b"Subtitle",
+    b"Dialogue",
+    b"Dialog",
+    b"Function",
+    b"LevelScriptBlueprint",
+    b"WidgetBlueprintGeneratedClass",
+    b"UserWidget",
+    b"TextBlock",
+    b"RichTextBlock",
+    b"TextRenderComponent",
+)
+_LARGE_UMAP_TEXT_INDICATORS = (
+    b"TextProperty",
+    b"StringTable",
+    b"Subtitles",
+    b"Subtitle",
+    b"TextRenderComponent",
+    b"WidgetBlueprintGeneratedClass",
+    b"UserWidget",
+    b"TextBlock",
+    b"RichTextBlock",
 )
 
 _UASSET_FTEXT_CACHE_LOCK = threading.Lock()
@@ -302,6 +343,131 @@ def _is_valid_custom_ftext_key(key: str, ns: str) -> bool:
     if any(sep in key for sep in ("_", ".", "-", ":")):
         return True
     return bool(ns.strip())
+
+
+def _extract_multilang_datatable_ftexts(
+    uasset_bytes: Optional[bytes],
+    uexp_bytes: Optional[bytes],
+    asset_path: str,
+) -> Optional[List[UassetFTextEntry]]:
+    """استخراج نصوص FText للعمود الإنجليزي فقط من جداول UDataTable متعددة اللغات."""
+    if not uasset_bytes:
+        return None
+    summary = parse_uasset_summary_and_names(uasset_bytes)
+    if summary is None:
+        return None
+    names = [n["name"] for n in summary.get("names", [])]
+    if not names:
+        return None
+
+    has_en = False
+    has_sibling = False
+    for raw_name in names:
+        cls = _classify_language_field(clean_ue_struct_field_name(raw_name))
+        if cls == "en":
+            has_en = True
+        elif cls == "sibling":
+            has_sibling = True
+        if has_en and has_sibling:
+            break
+    if not (has_en and has_sibling):
+        return None
+
+    if uexp_bytes is not None:
+        buf = uexp_bytes[:-4] if len(uexp_bytes) >= 4 and uexp_bytes.endswith(UASSET_MAGIC_BYTES) else uexp_bytes
+        pos = 0
+        limit = len(buf)
+    else:
+        buf = uasset_bytes
+        pos = int(summary.get("total_header_size") or 0)
+        limit = len(buf)
+
+    if pos < 0 or pos >= limit:
+        return None
+
+    file_ver_ue4 = int(summary.get("file_version_ue4") or 0)
+    file_ver_ue5 = int(summary.get("file_version_ue5") or 0)
+    while True:
+        tag = parse_uasset_property_tag(
+            buf,
+            pos,
+            limit,
+            names,
+            file_version_ue5=file_ver_ue5,
+            file_version_ue4=file_ver_ue4,
+        )
+        if tag is None:
+            return None
+        pos = tag["next_pos"]
+        if tag["name"] == "None":
+            break
+
+    if pos + 4 > limit:
+        return None
+    has_guid = struct.unpack_from("<i", buf, pos)[0]
+    if has_guid not in (0, 1):
+        return None
+    pos += 4 + (16 if has_guid == 1 else 0)
+    if pos + 4 > limit:
+        return None
+    row_count = struct.unpack_from("<i", buf, pos)[0]
+    pos += 4
+    if not (0 <= row_count <= 500_000):
+        return None
+
+    entries: List[UassetFTextEntry] = []
+    seen_local: Set[Tuple[str, str]] = set()
+    for _ in range(row_count):
+        if pos + 8 > limit:
+            return None
+        ni, _nn = struct.unpack_from("<ii", buf, pos)
+        if not (0 <= ni < len(names)):
+            return None
+        pos += 8
+        while True:
+            tag = parse_uasset_property_tag(
+                buf,
+                pos,
+                limit,
+                names,
+                file_version_ue5=file_ver_ue5,
+                file_version_ue4=file_ver_ue4,
+            )
+            if tag is None:
+                return None
+            pos = tag["next_pos"]
+            if tag["name"] == "None":
+                break
+            lang_cls = _classify_language_field(clean_ue_struct_field_name(tag["name"]))
+            if lang_cls == "sibling":
+                continue
+            val_slice = buf[tag["val_start"] : tag["val_end"]]
+            for item in extract_ftexts_from_uasset_blob(val_slice, asset_path=asset_path):
+                pair = (item.namespace, item.key)
+                if pair not in seen_local:
+                    seen_local.add(pair)
+                    entries.append(item)
+
+    return entries
+
+
+def _extract_uasset_ftexts_dispatch(
+    blob: bytes,
+    ua_bytes: Optional[bytes],
+    primary_cls: Optional[str],
+    is_uexp: bool,
+    asset_path: str,
+) -> List[UassetFTextEntry]:
+    """اختيار استخراج DataTable متعدد اللغات عند انطباقه، وإلا المسح العام لنصوص FText."""
+    if primary_cls == "DataTable" and ua_bytes is not None:
+        filtered = _extract_multilang_datatable_ftexts(
+            ua_bytes,
+            blob if is_uexp else None,
+            asset_path=asset_path,
+        )
+        if filtered is not None:
+            return filtered
+    return extract_ftexts_from_uasset_blob(blob, asset_path=asset_path)
 
 
 def extract_ftexts_from_uasset_blob(
@@ -830,6 +996,7 @@ def extract_unreal_uasset_ftexts(
     overridden_stems_seen: Set[str] = set()
 
     # 1. مسح الأصول المطبوخة داخل حزم .pak بمقبض ملف مفتوح واحد لكل حزمة (الأحدث أولاً)
+    pak_oodle_fail_count = 0
     for pinfo in resolved_paks:
         by_low: Dict[str, PakEntry] = {}
         for ent in pinfo.entries:
@@ -863,6 +1030,7 @@ def extract_unreal_uasset_ftexts(
 
                 packed_low_seen.add(norm_low)
                 pak_stems.add(stem_low)
+                is_oodle_entry = (entry.compression_method or "").strip().lower() == "oodle"
                 ua_entry = (
                     by_low.get(norm_low[:-5] + ".uasset") or by_low.get(norm_low[:-5] + ".umap")
                     if is_uexp
@@ -876,8 +1044,42 @@ def extract_unreal_uasset_ftexts(
                     and ((not ua_entry.encrypted) or (pinfo.aes_key is not None))
                 ):
                     ua_bytes = read_pak_entry_bytes(pinfo, ua_entry, file_obj=pak_fp)
+                    if ua_bytes is None and (ua_entry.compression_method or "").strip().lower() == "oodle":
+                        pak_oodle_fail_count += 1
                     primary_cls = _get_uasset_primary_class(ua_bytes)
                     if _should_skip_media_uasset(primary_cls, ua_bytes):
+                        continue
+
+                prefetched_head: Optional[bytes] = None
+                if (not is_uexp) and entry.uncompressed_size > 65536:
+                    prefetched_head = read_pak_entry_bytes(
+                        pinfo, entry, file_obj=pak_fp, max_bytes=65536
+                    )
+                    if prefetched_head is None:
+                        if is_oodle_entry:
+                            pak_oodle_fail_count += 1
+                        continue
+                    ths = peek_uasset_total_header_size(prefetched_head)
+                    if ths is not None and len(prefetched_head) < ths <= min(entry.uncompressed_size, 4 * 1024 * 1024):
+                        prefetched_head = read_pak_entry_bytes(
+                            pinfo, entry, file_obj=pak_fp, max_bytes=ths
+                        )
+                        if prefetched_head is None:
+                            if is_oodle_entry:
+                                pak_oodle_fail_count += 1
+                            continue
+                    if ths is not None and 64 <= ths <= len(prefetched_head):
+                        hdr_slice = prefetched_head[:ths]
+                        if not any(tok in hdr_slice for tok in _UASSET_FTEXT_HEADER_INDICATORS):
+                            continue
+                        if (
+                            norm_low.endswith(".umap")
+                            and entry.uncompressed_size > 2 * 1024 * 1024
+                            and not any(tok in hdr_slice for tok in _LARGE_UMAP_TEXT_INDICATORS)
+                        ):
+                            continue
+                    primary_cls = _get_uasset_primary_class(prefetched_head)
+                    if _should_skip_media_uasset(primary_cls, prefetched_head):
                         continue
 
                 if entry.uncompressed_size > _STREAM_UASSET_THRESHOLD_BYTES:
@@ -891,8 +1093,13 @@ def extract_unreal_uasset_ftexts(
                     _scan_streamed_chunks(chunks, entry.path, primary_cls, result, seen_pairs)
                     continue
 
-                blob = read_pak_entry_bytes(pinfo, entry, file_obj=pak_fp)
+                if prefetched_head is not None and len(prefetched_head) >= entry.uncompressed_size:
+                    blob = prefetched_head
+                else:
+                    blob = read_pak_entry_bytes(pinfo, entry, file_obj=pak_fp)
                 if not blob:
+                    if blob is None and is_oodle_entry:
+                        pak_oodle_fail_count += 1
                     continue
 
                 if not is_uexp:
@@ -910,7 +1117,9 @@ def extract_unreal_uasset_ftexts(
                         result.skipped_enums += 1
                         continue
 
-                    extracted = extract_ftexts_from_uasset_blob(blob, asset_path=entry.path)
+                    extracted = _extract_uasset_ftexts_dispatch(
+                        blob, ua_bytes, primary_cls, is_uexp, entry.path
+                    )
                     is_tr_asset = _is_pure_text_render_header(ua_bytes)
                     for item in extracted:
                         item.is_text_render = is_tr_asset
@@ -941,6 +1150,13 @@ def extract_unreal_uasset_ftexts(
                     result.matched_assets += 1
 
         overridden_stems_seen.update(pak_stems)
+
+    if pak_oodle_fail_count > 0:
+        result.warnings.append(
+            f"تحذير Oodle: تعذر فك ضغط {pak_oodle_fail_count} أصول مضغوطة بـ Oodle داخل .pak "
+            "لعدم توفر مفكك Oodle متوافق (ثبّت حزمة pyooz أو ضع oo2core_*_win64.dll في assets/oodle/ "
+            "أو فعّل LINGOFORGE_ALLOW_GAME_OODLE_DLL=1)."
+        )
 
     # 1b. مسح الأصول المطبوخة داخل حاويات IoStore (.utoc/.ucas)
     oodle_fail_count = 0
@@ -1026,7 +1242,14 @@ def extract_unreal_uasset_ftexts(
 
                 if _GUID_KEY_RE.search(blob) or _KISMET_TEXTCONST_RE.search(blob) or _CUSTOM_FTEXT_BASE_HDR_RE.search(blob):
                     is_tr_asset = _is_pure_text_render_header(blob)
-                    for item in extract_ftexts_from_uasset_blob(blob, asset_path=entry.path):
+                    extracted = _extract_uasset_ftexts_dispatch(
+                        blob,
+                        blob if is_legacy_uasset else None,
+                        primary_cls,
+                        False,
+                        entry.path,
+                    )
+                    for item in extracted:
                         item.is_text_render = is_tr_asset
                         if _add_unique_entry(result.entries, seen_pairs, item, entry_by_pair=entry_by_pair):
                             matched_here = True
@@ -1129,7 +1352,10 @@ def extract_unreal_uasset_ftexts(
                     continue
 
                 is_tr_asset = _is_pure_text_render_header(ua_bytes)
-                for item in extract_ftexts_from_uasset_blob(blob, asset_path=rel_disp):
+                extracted = _extract_uasset_ftexts_dispatch(
+                    blob, ua_bytes, primary_cls, is_uexp, rel_disp
+                )
+                for item in extracted:
                     item.is_text_render = is_tr_asset
                     if _add_unique_entry(result.entries, seen_pairs, item, entry_by_pair=entry_by_pair):
                         matched_here = True

@@ -17,6 +17,7 @@ from engines.unreal.detector import find_unreal_layout
 from engines.unreal.font_patcher import (
     parse_uasset_property_tag,
     parse_uasset_summary_and_names,
+    peek_uasset_total_header_size,
 )
 from engines.unreal.iostore_parser import (
     IoStoreContainer,
@@ -29,6 +30,7 @@ from engines.unreal.pak_parser import (
     UASSET_MAGIC_BYTES,
     PakEntry,
     PakInfo,
+    is_oodle_available,
     pak_patch_priority,
     parse_pak_header_and_entries,
     read_pak_entry_bytes,
@@ -125,9 +127,23 @@ _ATOMIC_RAW_STRUCTS = frozenset({
 })
 
 _IGNORED_MEDIA_DIRS = (
-    "/textures/", "/meshes/", "/materials/", "/audio/", "/sounds/",
+    "/textures/", "/meshes/", "/materials/",
     "/animations/", "/particles/", "/niagara/", "/movies/", "/shaders/", "/maps/",
 )
+_PEEK_HEADER_BYTES = 65536
+_CALLER_SKIP_MEDIA_CLASSES = frozenset({
+    "Texture2D", "TextureCube", "Texture2DArray", "VolumeTexture",
+    "TextureRenderTarget2D", "LightMapTexture2D", "ShadowMapTexture2D",
+    "StaticMesh", "SkeletalMesh", "Skeleton", "PhysicsAsset",
+    "AnimSequence", "AnimMontage", "AnimComposite", "BlendSpace", "BlendSpace1D",
+    "Material", "MaterialInstanceConstant", "MaterialFunction", "PhysicalMaterial",
+    "ParticleSystem", "NiagaraSystem", "NiagaraEmitter",
+    "SoundWave", "SoundCue", "AkAudioEvent", "AkAudioBank",
+    "FontFace", "FontBulkData", "CurveFloat", "CurveVector", "CurveLinearColor",
+    "BodySetup", "NavCollision", "MorphTarget", "VectorFieldStatic", "SubsurfaceProfile",
+    "AnimBlueprintGeneratedClass", "BoxComponent", "AtmosphericFog",
+    "BillboardComponent", "AbstractNavData", "BlockingVolume",
+})
 
 _DATATABLE_CACHE_LOCK = threading.Lock()
 _DATATABLE_CACHE: "OrderedDict[Tuple, DataTableScanResult]" = OrderedDict()
@@ -209,8 +225,9 @@ def _normalize_field_tokens(clean_name: str) -> Tuple[str, List[str]]:
 
 def _classify_language_field(clean_name: str) -> Optional[str]:
     """تصنيف اسم الحقل إذا كان يمثل عمود لغة ('en' للإنجليزية أو 'sibling' لغيرها)."""
-    folded = _fold_accents(clean_name).strip().lower()
-    norm_under = re.sub(r"[\s\-.]+", "_", folded).strip("_")
+    folded = _fold_accents(clean_name).strip()
+    split_camel = _CAMEL_SPLIT_RE.sub("_", folded)
+    norm_under = re.sub(r"[\s_\-.]+", "_", split_camel.lower()).strip("_")
     if not norm_under:
         return None
 
@@ -300,6 +317,7 @@ def _parse_property_list(
     out_fields: List[DataTableStringField],
     depth: int = 0,
     file_version_ue5: int = 0,
+    file_version_ue4: int = 0,
 ) -> Optional[int]:
     """تحليل قائمة FPropertyTag متسلسلة حتى 'None' (UE4–UE5.6+) واستخراج StrProperty."""
     if depth > _MAX_DATATABLE_DEPTH:
@@ -312,6 +330,7 @@ def _parse_property_list(
             end_limit,
             names,
             file_version_ue5=file_version_ue5,
+            file_version_ue4=file_version_ue4,
         )
         if tag is None:
             return None
@@ -368,6 +387,7 @@ def _parse_property_list(
                 out_fields=sub_fields,
                 depth=depth + 1,
                 file_version_ue5=file_version_ue5,
+                file_version_ue4=file_version_ue4,
             )
             if sub_end == val_end:
                 out_fields.extend(sub_fields)
@@ -423,6 +443,7 @@ def _parse_property_list(
                                     out_fields=arr_fields,
                                     depth=depth + 1,
                                     file_version_ue5=file_version_ue5,
+                                    file_version_ue4=file_version_ue4,
                                 )
                                 if sub_end is None:
                                     elems_ok = False
@@ -432,6 +453,9 @@ def _parse_property_list(
                                 out_fields.extend(arr_fields)
                     else:
                         # UE4..5.3: Count(4) + inner FPropertyTag
+                        ue4_ver = int(file_version_ue4 or 0)
+                        has_struct_guid = (ue4_ver == 0) or (ue4_ver >= 441)
+                        has_prop_guid = (ue4_ver == 0) or (ue4_ver >= 503)
                         arr_pos = val_start + 4
                         fn_inner = _read_fname(buf, arr_pos, val_end, names)
                         if fn_inner is not None:
@@ -445,10 +469,16 @@ def _parse_property_list(
                                     arr_pos += 8
                                     sn_inner = _read_fname(buf, arr_pos, val_end, names)
                                     if sn_inner is not None and sn_inner[0] not in _ATOMIC_RAW_STRUCTS:
-                                        arr_pos = sn_inner[2] + 16
-                                        if arr_pos < val_end:
-                                            inner_has_guid = buf[arr_pos]
-                                            arr_pos += 1 + (16 if inner_has_guid else 0)
+                                        arr_pos = sn_inner[2] + (16 if has_struct_guid else 0)
+                                        if arr_pos <= val_end:
+                                            if has_prop_guid:
+                                                if arr_pos < val_end:
+                                                    inner_has_guid = buf[arr_pos]
+                                                    arr_pos += 1 + (16 if inner_has_guid else 0)
+                                                else:
+                                                    inner_has_guid = -1
+                                            else:
+                                                inner_has_guid = 0
                                             if (
                                                 inner_has_guid in (0, 1)
                                                 and inner_prop_size >= 0
@@ -473,6 +503,7 @@ def _parse_property_list(
                                                         out_fields=arr_fields,
                                                         depth=depth + 1,
                                                         file_version_ue5=file_version_ue5,
+                                                        file_version_ue4=file_version_ue4,
                                                     )
                                                     if sub_end is None:
                                                         elems_ok = False
@@ -577,6 +608,7 @@ def parse_datatable_uasset_pair(
     if parsed["export_count"] != 1:
         return None
 
+    file_ver_ue4 = int(parsed.get("file_version_ue4", 0) or 0)
     file_ver_ue5 = int(parsed.get("file_version_ue5", 0) or 0)
     exports = parsed["exports"]
     imports = parsed["imports"]
@@ -645,6 +677,7 @@ def parse_datatable_uasset_pair(
         out_fields=header_fields,
         depth=0,
         file_version_ue5=file_ver_ue5,
+        file_version_ue4=file_ver_ue4,
     )
     if pos is None or pos + 8 > exp_len:
         return None
@@ -683,6 +716,7 @@ def parse_datatable_uasset_pair(
             out_fields=raw_fields,
             depth=0,
             file_version_ue5=file_ver_ue5,
+            file_version_ue4=file_ver_ue4,
         )
         if next_pos is None:
             return None
@@ -858,6 +892,37 @@ def _is_ignored_caller_path(norm_lower_path: str) -> bool:
     return False
 
 
+def _header_definitely_lacks_tokens(
+    head: bytes,
+    full_size: int,
+    tokens: Sequence[bytes],
+) -> bool:
+    """التحقق السريع من خلو ترويسة الأصل المطبوخ (الـ NameMap) من الرموز المطلوبة قبل فك ضغطه كاملاً."""
+    if len(head) >= full_size:
+        return not all(tok in head for tok in tokens)
+    ths = peek_uasset_total_header_size(head)
+    if ths is not None and 64 <= ths <= len(head):
+        hdr_slice = head[:ths]
+        return not all(tok in hdr_slice for tok in tokens)
+    return False
+
+
+def _header_primary_class(parsed_hdr: Optional[dict]) -> Optional[str]:
+    if not parsed_hdr:
+        return None
+    exports = parsed_hdr.get("exports") or []
+    imports = parsed_hdr.get("imports") or []
+    if not exports or not imports:
+        return None
+    cls_idx = exports[0].get("class_index", 0)
+    if cls_idx >= 0:
+        return None
+    imp_idx = -cls_idx - 1
+    if not (0 <= imp_idx < len(imports)):
+        return None
+    return imports[imp_idx].get("object_name")
+
+
 def _classify_datatable_text_render_rows(
     resolved_paks: Sequence[PakInfo],
     loose_by_low: Dict[str, str],
@@ -982,7 +1047,41 @@ def _classify_datatable_text_render_rows(
                     pak_handles[pinfo.container_path] = fp
                 except OSError:
                     continue
-            blob = read_pak_entry_bytes(pinfo, entry, file_obj=fp)
+            if entry.uncompressed_size > _PEEK_HEADER_BYTES:
+                head = read_pak_entry_bytes(pinfo, entry, file_obj=fp, max_bytes=_PEEK_HEADER_BYTES)
+                if not head:
+                    continue
+                ths = peek_uasset_total_header_size(head)
+                if ths is not None and len(head) < ths <= min(entry.uncompressed_size, 2 * 1024 * 1024):
+                    head = read_pak_entry_bytes(pinfo, entry, file_obj=fp, max_bytes=ths)
+                    if not head:
+                        continue
+                if ths is not None and 64 <= ths <= len(head):
+                    hdr_slice = head[:ths]
+                    parsed_h = parse_uasset_summary_and_names(head)
+                    if parsed_h is not None:
+                        has_refs = (
+                            b"TextRenderComponent" in hdr_slice
+                            or any(m in hdr_slice for m in umg_markers)
+                            or any(dt_b in hdr_slice for _, dt_b in dt_stems_info)
+                        )
+                        if (not has_refs) and _header_primary_class(parsed_h) in _CALLER_SKIP_MEDIA_CLASSES:
+                            continue
+                        blob = hdr_slice
+                    else:
+                        blob = (
+                            head
+                            if len(head) >= entry.uncompressed_size
+                            else read_pak_entry_bytes(pinfo, entry, file_obj=fp)
+                        )
+                else:
+                    blob = (
+                        head
+                        if len(head) >= entry.uncompressed_size
+                        else read_pak_entry_bytes(pinfo, entry, file_obj=fp)
+                    )
+            else:
+                blob = read_pak_entry_bytes(pinfo, entry, file_obj=fp)
             if not blob:
                 continue
             stem = os.path.splitext(os.path.basename(entry.path))[0]
@@ -1160,7 +1259,10 @@ def extract_unreal_datatable_strings(
             pak_sigs.append((ppath, 0, 0))
 
     aes_sig = hashlib.sha256(effective_aes_key).hexdigest() if effective_aes_key else ""
-    cache_key = (abs_dir, tuple(pak_sigs), tuple(loose_sigs), aes_sig)
+    oodle_sig = is_oodle_available(
+        pak_paths_for_sig[0] if pak_paths_for_sig else (utoc_paths_for_sig[0] if utoc_paths_for_sig else abs_dir)
+    )
+    cache_key = (abs_dir, tuple(pak_sigs), tuple(loose_sigs), aes_sig, oodle_sig)
     with _DATATABLE_CACHE_LOCK:
         cached = _DATATABLE_CACHE.get(cache_key)
         if cached is not None:
@@ -1206,6 +1308,7 @@ def extract_unreal_datatable_strings(
             latest_packed_by_low[norm_low] = (pinfo, entry, uexp_entry)
 
     pak_handles: Dict[str, object] = {}
+    pak_oodle_fail_count = 0
     try:
         for norm_low in sorted(latest_packed_by_low):
             pinfo, ua_entry, uexp_entry = latest_packed_by_low[norm_low]
@@ -1224,8 +1327,39 @@ def extract_unreal_datatable_strings(
                 except OSError:
                     continue
 
-            ua_bytes = read_pak_entry_bytes(pinfo, ua_entry, file_obj=fp)
+            is_oodle_entry = (ua_entry.compression_method or "").strip().lower() == "oodle"
+            if uexp_entry is None and ua_entry.uncompressed_size > _PEEK_HEADER_BYTES:
+                head = read_pak_entry_bytes(
+                    pinfo, ua_entry, file_obj=fp, max_bytes=_PEEK_HEADER_BYTES
+                )
+                if head is None:
+                    if is_oodle_entry:
+                        pak_oodle_fail_count += 1
+                    continue
+                ths = peek_uasset_total_header_size(head)
+                if ths is not None and len(head) < ths <= min(ua_entry.uncompressed_size, 2 * 1024 * 1024):
+                    head = read_pak_entry_bytes(
+                        pinfo, ua_entry, file_obj=fp, max_bytes=ths
+                    )
+                    if head is None:
+                        if is_oodle_entry:
+                            pak_oodle_fail_count += 1
+                        continue
+                if _header_definitely_lacks_tokens(
+                    head, ua_entry.uncompressed_size, (b"DataTable", b"StrProperty")
+                ):
+                    continue
+                ua_bytes = (
+                    head
+                    if len(head) >= ua_entry.uncompressed_size
+                    else read_pak_entry_bytes(pinfo, ua_entry, file_obj=fp)
+                )
+            else:
+                ua_bytes = read_pak_entry_bytes(pinfo, ua_entry, file_obj=fp)
+
             if not ua_bytes:
+                if ua_bytes is None and is_oodle_entry:
+                    pak_oodle_fail_count += 1
                 continue
             if b"DataTable" not in ua_bytes or b"StrProperty" not in ua_bytes:
                 continue
@@ -1234,6 +1368,8 @@ def extract_unreal_datatable_strings(
             if uexp_entry is not None:
                 uexp_bytes = read_pak_entry_bytes(pinfo, uexp_entry, file_obj=fp)
                 if uexp_bytes is None:
+                    if (uexp_entry.compression_method or "").strip().lower() == "oodle":
+                        pak_oodle_fail_count += 1
                     continue
 
             result.scanned_assets += 1
@@ -1261,6 +1397,13 @@ def extract_unreal_datatable_strings(
                 fp.close()
             except OSError:
                 pass
+
+    if pak_oodle_fail_count > 0:
+        result.warnings.append(
+            f"تحذير Oodle: تعذر فك ضغط {pak_oodle_fail_count} أصل مضغوط بـ Oodle داخل .pak "
+            "لعدم توفر مفكك Oodle متوافق (ثبّت pyooz أو ضع oo2core_*_win64.dll في assets/oodle/ "
+            "أو فعّل LINGOFORGE_ALLOW_GAME_OODLE_DLL=1)."
+        )
 
     # مسح حاويات IoStore (.utoc/.ucas) لأصول UDataTable القياسية
     resolved_iostore: List[IoStoreContainer] = []

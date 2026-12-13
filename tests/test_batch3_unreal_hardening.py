@@ -1566,6 +1566,273 @@ class Batch3UnrealHardeningTests(unittest.TestCase):
             self.assertIn("EchoMount/Content/Localization/Game/ar/Game.locres", paths)
             self.assertFalse(any("EchoMount/EchoMount" in p for p in paths))
 
+    def test_unreal3_detection_reports_unsupported_and_ignores_redist(self) -> None:
+        from engines.registry import detect_engine_adapter
+        from engines.unreal.detector import UnrealDetector
+
+        pe32_buf = bytearray(256)
+        pe32_buf[0:2] = b"MZ"
+        struct.pack_into("<I", pe32_buf, 0x3C, 0x80)
+        pe32_buf[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<H", pe32_buf, 0x84, 0x014C)
+        pe32 = bytes(pe32_buf)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            redist_dir = os.path.join(tmp, "Binaries", "Redist")
+            win32_dir = os.path.join(tmp, "Binaries", "Win32")
+            eng_cfg = os.path.join(tmp, "Engine", "Config")
+            cooked_dir = os.path.join(tmp, "P13", "CookedPC")
+            loc_dir = os.path.join(tmp, "P13", "Localization", "INT")
+            for d in (redist_dir, win32_dir, eng_cfg, cooked_dir, loc_dir):
+                os.makedirs(d, exist_ok=True)
+
+            main_exe = os.path.join(win32_dir, "SampleUE3.exe")
+            launcher_exe = os.path.join(win32_dir, "SampleUE3Launcher.exe")
+            with open(main_exe, "wb") as f:
+                f.write(pe32)
+            with open(launcher_exe, "wb") as f:
+                f.write(pe32 + b"\x00" * 4096)
+            with open(os.path.join(redist_dir, "UE3Redist.exe"), "wb") as f:
+                f.write(pe32)
+            with open(os.path.join(eng_cfg, "BaseEngine.ini"), "w", encoding="utf-8") as f:
+                f.write("[URL]\n")
+            with open(os.path.join(cooked_dir, "P13_LOC_INT.upk"), "wb") as f:
+                f.write(b"\xC1\x83\x2A\x9E")
+            with open(os.path.join(loc_dir, "P13.int"), "w", encoding="utf-8") as f:
+                f.write("[Menu]\nm_Play=Play\n")
+
+            _adapter, info = detect_engine_adapter(tmp)
+            self.assertFalse(info.supported)
+            self.assertEqual(info.engine_name, "Unreal Engine 3")
+            self.assertEqual(info.architecture, "x86")
+            self.assertIn("UE3", info.scripting_backend)
+            self.assertEqual(os.path.abspath(info.exe_path or ""), os.path.abspath(main_exe))
+            self.assertIn("Unreal Engine 3", info.unsupported_reason or "")
+            self.assertIn("Unreal Engine 4", info.unsupported_reason or "")
+
+        with tempfile.TemporaryDirectory() as empty_dir:
+            self.assertEqual(UnrealDetector().detect(empty_dir).engine_name, "Unreal Engine")
+            _a, unk = detect_engine_adapter(empty_dir)
+            self.assertEqual(unk.engine_name, "Unknown")
+
+    def test_plugin_locres_does_not_suppress_ftext_extraction_and_subproject_prefix(self) -> None:
+        from core.pipeline import AutoTranslatorPipeline
+        from engines.unreal.adapter import UnrealAdapter
+        from formats.locres_handler import build_locmeta_bytes, build_locres_bytes, parse_locmeta_bytes
+        from translators.google_batch import GoogleBatchTranslator
+
+        _clear_all_unreal_caches()
+
+        def _build_pe_with_version(major: int, minor: int) -> bytes:
+            rsrc = b"\x00" * 16 + struct.pack("<IIII", 0xFEEF04BD, 0x00010000, (major << 16) | minor, 0) + b"\x00" * 32
+            buf = bytearray(0x400 + len(rsrc))
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 0x3C, 0x80)
+            buf[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<H", buf, 0x84, 0x8664)
+            struct.pack_into("<H", buf, 0x86, 1)
+            struct.pack_into("<H", buf, 0x94, 0xF0)
+            sec_off = 0x80 + 24 + 0xF0
+            buf[sec_off : sec_off + 8] = b".rsrc\x00\x00\x00"
+            struct.pack_into("<IIII", buf, sec_off + 8, len(rsrc), 0x1000, len(rsrc), 0x400)
+            buf[0x400 : 0x400 + len(rsrc)] = rsrc
+            return bytes(buf)
+
+        def _build_ue4_menu_uasset(text_val: str, guid_hex: str) -> bytes:
+            # Minimal non-split uasset with TextProperty + FText Base (Flags=8, HistoryType=0, empty ns, 32-hex key)
+            ftext_blob = (
+                struct.pack("<IB", 8, 0)
+                + write_fstring("")
+                + write_fstring(guid_hex)
+                + write_fstring(text_val)
+            )
+            return UASSET_MAGIC_BYTES + b"\x00" * 16 + b"TextProperty\x00" + ftext_blob
+
+        with tempfile.TemporaryDirectory() as tmp_root, tempfile.TemporaryDirectory() as tmp_local:
+            os.makedirs(os.path.join(tmp_root, "Engine", "Binaries"), exist_ok=True)
+            proj_dir = os.path.join(tmp_root, "MyGame")
+            bin_dir = os.path.join(proj_dir, "Binaries", "Win64")
+            paks_dir = os.path.join(proj_dir, "Content", "Paks")
+            os.makedirs(bin_dir, exist_ok=True)
+            os.makedirs(paks_dir, exist_ok=True)
+
+            exe_path = os.path.join(bin_dir, "MyGame-Win64-Shipping.exe")
+            with open(exe_path, "wb") as f:
+                f.write(_build_pe_with_version(4, 17))
+
+            plugin_locres = build_locres_bytes([("Online", "Xbox", "Xbox Live")], version=1)
+            plugin_locmeta = build_locmeta_bytes("en", "en/OnlineSubsystemLive.locres", [], version=0)
+            menu_uasset = _build_ue4_menu_uasset("Start Adventure", "11112222333344445555666677778888")
+
+            pak_path = os.path.join(paks_dir, "MyGame-WindowsNoEditor.pak")
+            with open(pak_path, "wb") as f:
+                f.write(
+                    build_unreal_pak_blob(
+                        {
+                            "MyGame/Plugins/OnlineSubsystemLive/Content/Localization/OnlineSubsystemLive/en/OnlineSubsystemLive.locres": plugin_locres,
+                            "MyGame/Plugins/OnlineSubsystemLive/Content/Localization/OnlineSubsystemLive/OnlineSubsystemLive.locmeta": plugin_locmeta,
+                            "MyGame/Content/UMG/MainMenu.uasset": menu_uasset,
+                        },
+                        mount_point="../../../",
+                        version=4,
+                    )
+                )
+
+            adapter = UnrealAdapter()
+            eng = adapter.detect(proj_dir)
+            cands, _ = adapter.scan_language_files(eng)
+            fmt_names = {c.format_name for c in cands}
+            self.assertIn("unreal_uasset_ftext", fmt_names)
+            selected = adapter.select_language_files(eng, cands)
+            self.assertTrue(any(c.format_name == "unreal_uasset_ftext" for c in selected))
+
+            def fake_ep(batch_text, ep, sl, tl):
+                return batch_text.replace("Start Adventure", "ابدأ المغامرة")
+
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp_local}):
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+                )
+                rep = pipe.translate(proj_dir)
+                self.assertTrue(rep.success, rep.errors)
+
+            mod_pak = os.path.join(paks_dir, "~mods", "z_ArabicL10n_P.pak")
+            self.assertTrue(os.path.isfile(mod_pak))
+            ext_en = extract_pak_entry_by_path(mod_pak, "MyGame/Content/Localization/Game/en/Game.locres")
+            ext_meta = extract_pak_entry_by_path(mod_pak, "MyGame/Content/Localization/Game/Game.locmeta")
+            self.assertIsNotNone(ext_en)
+            self.assertIsNotNone(ext_meta)
+            self.assertEqual(parse_locmeta_bytes(ext_meta[2]).version, 0)
+
+            ov_meta_path = os.path.join(proj_dir, "Content", "Localization", "ArabicOverride", "ArabicOverride.locmeta")
+            self.assertTrue(os.path.isfile(ov_meta_path))
+            with open(ov_meta_path, "rb") as f:
+                self.assertEqual(parse_locmeta_bytes(f.read()).version, 0)
+
+            # UE 4.25 / Pak v8 still builds .locmeta v1
+            with tempfile.TemporaryDirectory() as tmp_ue425:
+                paks_425 = os.path.join(tmp_ue425, "Content", "Paks")
+                bin_425 = os.path.join(tmp_ue425, "Binaries", "Win64")
+                os.makedirs(paks_425, exist_ok=True)
+                os.makedirs(bin_425, exist_ok=True)
+                with open(os.path.join(bin_425, "ModernGame-Win64-Shipping.exe"), "wb") as f:
+                    f.write(_build_pe_with_version(4, 25))
+                with open(os.path.join(paks_425, "ModernGame-WindowsNoEditor.pak"), "wb") as f:
+                    f.write(
+                        build_unreal_pak_blob(
+                            {"Content/Localization/Game/en/Game.locres": build_locres_bytes([("UI", "K", "Play")], version=2)},
+                            version=8,
+                        )
+                    )
+                from engines.unreal.detector import find_unreal_layout
+                from engines.unreal.injector import _detect_locmeta_version
+                self.assertEqual(_detect_locmeta_version(find_unreal_layout(tmp_ue425), pak_version=8), 1)
+
+    def test_multilang_datatable_ftext_extracts_english_only(self) -> None:
+        from engines.unreal.uasset_ftext_extractor import _extract_multilang_datatable_ftexts
+
+        names = [
+            "None",
+            "/Game/Localization/DB_Localization",
+            "/Script/CoreUObject",
+            "/Script/Engine",
+            "Class",
+            "DataTable",
+            "Package",
+            "RowStruct",
+            "ObjectProperty",
+            "TextProperty",
+            "UserDefinedStruct",
+            "LocStruct",
+            "DB_Localization",
+            "EN_2_F73F16554A8C358984F6E0B4D726062F",
+            "French_52_0015191C4DB751B6BA94EAA61EF3D51C",
+            "ChineseSimplified_67_366660E541E894E121AC278CA0CE4681",
+            "PortugueseBrazil_43_A463841E49C2F603C4537094B55F74D0",
+            "Arabic_70_9D6CADD24C1A1C0E47CFEB9793D9C9D1",
+            "descr_continue",
+        ]
+        nidx = {n: i for i, n in enumerate(names)}
+
+        def fn(name: str, num: int = 0) -> bytes:
+            return struct.pack("<ii", nidx[name], num)
+
+        def ftext_prop(col_name: str, guid_hex: str, text_val: str) -> bytes:
+            val = struct.pack("<IB", 0, 0) + write_fstring("") + write_fstring(guid_hex) + write_fstring(text_val)
+            return fn(col_name) + fn("TextProperty") + struct.pack("<ii", len(val), 0) + b"\x00" + val
+
+        name_map = b"".join(write_fstring(n) + struct.pack("<HH", *ue_fname_hashes(n)) for n in names)
+        imports = [
+            (nidx["/Script/CoreUObject"], nidx["Package"], 0, nidx["/Script/CoreUObject"]),
+            (nidx["/Script/CoreUObject"], nidx["Class"], -1, nidx["DataTable"]),
+        ]
+        imp_bytes = b"".join(struct.pack("<iiiiiii", cp, 0, cn, 0, o, obj, 0) for cp, cn, o, obj in imports)
+        exp_payload = b"".join([
+            fn("RowStruct") + fn("ObjectProperty") + struct.pack("<ii", 4, 0) + b"\x00" + struct.pack("<i", -2),
+            fn("None"),
+            struct.pack("<i", 0),
+            struct.pack("<i", 1),
+            fn("descr_continue"),
+            ftext_prop("EN_2_F73F16554A8C358984F6E0B4D726062F", "979172E3462BE029C4EE4E83249CF09A", "CONTINUE"),
+            ftext_prop("French_52_0015191C4DB751B6BA94EAA61EF3D51C", "1AF8D103482DA51DD612BFBA325662B9", "CONTINUER"),
+            ftext_prop("ChineseSimplified_67_366660E541E894E121AC278CA0CE4681", "11111111111111111111111111111111", "继续"),
+            ftext_prop("PortugueseBrazil_43_A463841E49C2F603C4537094B55F74D0", "22222222222222222222222222222222", "CONTINUAR"),
+            ftext_prop("Arabic_70_9D6CADD24C1A1C0E47CFEB9793D9C9D1", "33333333333333333333333333333333", "استمرار"),
+            fn("None"),
+        ])
+
+        folder_fstr = write_fstring("None")
+        eng_str = write_fstring("")
+        pre = bytearray()
+        pre += struct.pack("<Iiiii", UASSET_MAGIC, -7, 0, 513, 0)
+        pre += struct.pack("<i", 0)
+        total_hdr_off = len(pre)
+        pre += struct.pack("<i", 0)
+        pre += folder_fstr
+        pre += struct.pack("<I", 0x80000000)
+        name_cnt_off = len(pre)
+        pre += struct.pack("<ii", len(names), 0)
+        pre += struct.pack("<ii", 0, 0)
+        exp_cnt_off = len(pre)
+        pre += struct.pack("<iiii", 1, 0, len(imports), 0)
+        depends_off = len(pre)
+        pre += struct.pack("<iiii", 0, 0, 0, 0)
+        pre += struct.pack("<i", 0)
+        pre += struct.pack("<16s", b"\x00" * 16)
+        pre += struct.pack("<ii", 1, 1)
+        pre += struct.pack("<HHHI", 4, 17, 2, 0) + eng_str
+        pre += struct.pack("<HHHI", 4, 17, 2, 0) + eng_str
+        pre += struct.pack("<ii", 0, 0)
+        pre += struct.pack("<ii", 0, 0)
+        asset_reg_off = len(pre)
+        pre += struct.pack("<i", 0)
+        bulk_off_pos = len(pre)
+        pre += struct.pack("<q", 0)
+        pre += struct.pack("<iiii", 0, 0, 0, 0)
+        pre += struct.pack("<i", len(names))
+        pre += struct.pack("<q", -1)
+        pre += struct.pack("<i", -1)
+
+        name_off = len(pre)
+        imp_off = name_off + len(name_map)
+        exp_off = imp_off + len(imp_bytes)
+        exp_entry = bytearray(72)
+        struct.pack_into("<iiiiiiiqq", exp_entry, 0, -2, 0, 0, 0, nidx["DB_Localization"], 0, 11, len(exp_payload), exp_off + 72)
+        total_hdr_sz = exp_off + len(exp_entry)
+
+        struct.pack_into("<i", pre, total_hdr_off, total_hdr_sz)
+        struct.pack_into("<ii", pre, name_cnt_off, len(names), name_off)
+        struct.pack_into("<iiii", pre, exp_cnt_off, 1, exp_off, len(imports), imp_off)
+        struct.pack_into("<i", pre, depends_off, total_hdr_sz)
+        struct.pack_into("<i", pre, asset_reg_off, total_hdr_sz)
+        struct.pack_into("<q", pre, bulk_off_pos, total_hdr_sz + len(exp_payload))
+
+        uasset = bytes(pre) + name_map + imp_bytes + bytes(exp_entry) + exp_payload
+        entries = _extract_multilang_datatable_ftexts(uasset, None, "Content/Localization/DB_Localization.uasset")
+        self.assertIsNotNone(entries)
+        self.assertEqual([e.source for e in entries], ["CONTINUE"])
+        self.assertEqual([e.key for e in entries], ["979172E3462BE029C4EE4E83249CF09A"])
+
 
 if __name__ == "__main__":
     unittest.main()

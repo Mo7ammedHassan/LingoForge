@@ -13,11 +13,73 @@ from formats.base import FormatHandler, ParsedDocument, PathTuple
 
 LOCRES_MAGIC = b"\x0e\x14\x74\x75\x67\x4a\x03\xfc\x4a\x15\x90\x9d\xc3\x37\x7f\x1b"
 LOCMETA_MAGIC = b"\x4f\xee\x4c\xa1\x68\x48\x55\x83\x6c\x4c\x46\xbd\x70\xda\x50\x7c"
+_DOT_LOCRES_U16 = ".locres".encode("utf-16-le")
+_DOT_LOCMETA_U16 = ".locmeta".encode("utf-16-le")
+_EXE_CAPABILITY_CACHE: Dict[Tuple[str, int, int], Tuple[Optional[int], Optional[bool]]] = {}
 
 VERSION_LEGACY = 0
 VERSION_COMPACT = 1
 VERSION_OPTIMIZED = 2
 VERSION_OPTIMIZED_CITYHASH64 = 3
+
+
+def detect_exe_locres_capabilities(
+    exe_path: Optional[str],
+) -> Tuple[Optional[int], Optional[bool]]:
+    """فحص ملف التشغيل التنفيذي لمعرفة دعم .locres Compact v1+ و.locmeta (UE 4.14+ مقابل 4.0–4.13)."""
+    if not exe_path or not os.path.isfile(exe_path):
+        return None, None
+    try:
+        abs_exe = os.path.abspath(exe_path)
+        st = os.stat(abs_exe)
+        cache_key = (os.path.normcase(abs_exe), int(st.st_size), int(st.st_mtime_ns))
+        cached = _EXE_CAPABILITY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        chunk_sz = 4 * 1024 * 1024
+        overlap = 64
+        has_dot_locres = False
+        has_locres_magic = False
+        has_dot_locmeta = False
+        has_locmeta_magic = False
+        tail = b""
+
+        with open(abs_exe, "rb") as f:
+            while True:
+                raw = f.read(chunk_sz)
+                if not raw:
+                    break
+                buf = tail + raw
+                if not has_dot_locres and _DOT_LOCRES_U16 in buf:
+                    has_dot_locres = True
+                if not has_locres_magic and LOCRES_MAGIC in buf:
+                    has_locres_magic = True
+                if not has_dot_locmeta and _DOT_LOCMETA_U16 in buf:
+                    has_dot_locmeta = True
+                if not has_locmeta_magic and LOCMETA_MAGIC in buf:
+                    has_locmeta_magic = True
+                if has_dot_locres and has_locres_magic and has_dot_locmeta and has_locmeta_magic:
+                    break
+                tail = raw[-overlap:] if len(raw) >= overlap else raw
+
+        if has_dot_locres and not has_locres_magic:
+            max_locres_ver: Optional[int] = VERSION_LEGACY
+        else:
+            max_locres_ver = None
+
+        if has_locmeta_magic or has_dot_locmeta:
+            supports_locmeta: Optional[bool] = True
+        elif has_dot_locres and not has_locres_magic:
+            supports_locmeta = False
+        else:
+            supports_locmeta = None
+
+        result = (max_locres_ver, supports_locmeta)
+        _EXE_CAPABILITY_CACHE[cache_key] = result
+        return result
+    except OSError:
+        return None, None
 
 
 @dataclass
@@ -608,6 +670,38 @@ def build_locres_bytes(
             )
         )
     return serialize_locres_bytes(LocresData(version=version, namespaces=ns_list))
+
+
+def convert_locres_bytes_version(data: bytes, target_version: int) -> bytes:
+    """تحويل بايتات ملف .locres من إصدار إلى آخر (مثل التحويل إلى Legacy v0 لـ UE 4.0–4.13) مع التحقق."""
+    lr = parse_locres_bytes(data)
+    if lr.version == target_version:
+        return data
+    out_namespaces: List[LocresNamespace] = []
+    for ns in lr.namespaces:
+        out_entries = [
+            LocresKeyEntry(
+                key=ent.key,
+                text=ent.text,
+                source_hash=ent.source_hash,
+                key_hash=unreal_text_key_hash(ent.key, target_version),
+                string_index=0 if target_version == VERSION_LEGACY else ent.string_index,
+            )
+            for ent in ns.entries
+        ]
+        out_namespaces.append(
+            LocresNamespace(
+                name=ns.name,
+                name_hash=unreal_text_key_hash(ns.name, target_version),
+                entries=out_entries,
+                empty_as_null=ns.empty_as_null,
+            )
+        )
+    converted = serialize_locres_bytes(
+        LocresData(version=target_version, namespaces=out_namespaces)
+    )
+    parse_locres_bytes(converted)
+    return converted
 
 
 def locres_to_entries(locres: LocresData) -> List[Tuple[PathTuple, str, str]]:

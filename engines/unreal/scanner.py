@@ -176,14 +176,31 @@ def is_translatable_value(key: str, value: str) -> bool:
     return True
 
 
+def _is_plugin_localization_path(rel_path: str) -> bool:
+    """تحديد ما إذا كان المسار يقع داخل مجلد إضافات (Plugins) وليس النصوص الأساسية للمشروع."""
+    internal = "/" + rel_path.split("::")[-1].replace("\\", "/").lstrip("/").lower()
+    return "/plugins/" in internal
+
+
 def _is_engine_internal_path(rel_path: str) -> bool:
     """تحديد ما إذا كان المسار تابعاً لمحرك Unreal نفسه أو إضافاته وليس لنصوص المشروع."""
     internal = rel_path.split("::")[-1].replace("\\", "/").lstrip("/").lower()
+    norm = "/" + internal
     return (
         internal.startswith(("engine/content/", "engine/config/", "engine/plugins/"))
         or "/engine/content/localization/" in internal
         or "/engine/config/" in internal
         or "/engine/plugins/" in internal
+        or any(
+            tok in norm
+            for tok in (
+                "/plugins/onlinesubsystem",
+                "/plugins/online/",
+                "/plugins/onlineframework/",
+                "/plugins/runtime/httpchunkinstaller/",
+                "/plugins/eos",
+            )
+        )
     )
 
 
@@ -833,6 +850,7 @@ class UnrealLanguageScanner:
         # 4. إذا لم يُعثر على .locres إنجليزي/رئيسي خاص باللعبة (بدرجة ثقة >= 45)، نستخرج نصوص FText وLOCTEXT
         has_project_locres_cand = any(
             (not _is_engine_internal_path(c.relative_path))
+            and (not _is_plugin_localization_path(c.relative_path))
             and ".locres" in c.relative_path.lower()
             and c.translatable_entries > 0
             and c.score >= 45

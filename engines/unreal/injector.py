@@ -12,7 +12,12 @@ from core.backup import BackupManager, atomic_copy_file, atomic_write_bytes, ato
 from core.models import EngineInfo, InjectionResult
 from engines.unity.injector import resolve_arabic_font_path
 from engines.unreal.aes_finder import get_registered_game_aes_key
-from engines.unreal.detector import UnrealLayout, find_unreal_layout
+from engines.unreal.detector import (
+    UnrealLayout,
+    find_unreal_layout,
+    read_pe_version_major_minor,
+    resolve_pak_project_prefix,
+)
 from engines.unreal.font_patcher import (
     ARABIC_FONTS_PACKAGE_PREFIX,
     SfntFontMetrics,
@@ -29,6 +34,7 @@ from engines.unreal.pak_parser import (
     pak_patch_priority,
     parse_pak_header_and_entries,
     read_pak_entry_bytes,
+    read_pak_footer_layout,
     read_pak_footer_version,
 )
 from engines.unreal.runtime_font_proxy import (
@@ -36,7 +42,13 @@ from engines.unreal.runtime_font_proxy import (
     deploy_unreal_runtime_font_proxy,
     resolve_arabic_font_weights,
 )
-from formats.locres_handler import build_locmeta_bytes
+from formats.locres_handler import (
+    VERSION_LEGACY,
+    build_locmeta_bytes,
+    convert_locres_bytes_version,
+    detect_exe_locres_capabilities,
+    parse_locmeta_bytes,
+)
 from formats.unreal_pak_handler import load_staging_manifest
 
 
@@ -422,7 +434,92 @@ def _upsert_ini_file(
     atomic_write_text(ini_path, "\n".join(out_lines).rstrip() + "\n", encoding="utf-8", newline="\n")
 
 
-def _augment_pak_locres_metadata(pak_payload: Dict[str, bytes]) -> None:
+def _detect_locmeta_version(
+    layout: UnrealLayout,
+    pak_version: int = 8,
+    aes_key: Optional[bytes] = None,
+) -> int:
+    """تحديد إصدار .locmeta المتوافق مع محرك اللعبة (0 لإصدارات UE < 4.21، و1 للإصدارات الأحدث)."""
+    pe_ver = read_pe_version_major_minor(layout.exe_path)
+    if pe_ver is not None:
+        if pe_ver[0] == 4 and pe_ver[1] < 21:
+            return 0
+        if pe_ver[0] >= 5 or (pe_ver[0] == 4 and pe_ver[1] >= 21):
+            return 1
+
+    parsed_disk_versions: List[int] = []
+    for lm_path in layout.locmeta_files:
+        try:
+            with open(lm_path, "rb") as f:
+                lm = parse_locmeta_bytes(f.read())
+            parsed_disk_versions.append(int(lm.version))
+        except Exception:
+            continue
+    if parsed_disk_versions:
+        return 1 if any(v >= 1 for v in parsed_disk_versions) else 0
+
+    if layout.pak_files and pak_version <= 4:
+        parsed_pak_versions: List[int] = []
+        for pak_p in sorted(layout.pak_files, key=pak_patch_priority)[:2]:
+            try:
+                pinfo = parse_pak_header_and_entries(
+                    pak_p,
+                    aes_key=aes_key,
+                    auto_resolve_key=True,
+                    exe_path=layout.exe_path,
+                )
+            except Exception:
+                pinfo = None
+            if pinfo is None or (pinfo.encrypted_index and not pinfo.index_decrypted):
+                continue
+            for ent in pinfo.entries:
+                if not ent.path.lower().endswith(".locmeta"):
+                    continue
+                if ent.encrypted and not pinfo.aes_key:
+                    continue
+                raw_lm = read_pak_entry_bytes(pinfo, ent)
+                if not raw_lm:
+                    continue
+                try:
+                    lm = parse_locmeta_bytes(raw_lm)
+                    parsed_pak_versions.append(int(lm.version))
+                except Exception:
+                    continue
+            if parsed_pak_versions:
+                break
+        if parsed_pak_versions:
+            return 1 if any(v >= 1 for v in parsed_pak_versions) else 0
+        if layout.ue_major == 4 or pak_version <= 4:
+            return 0
+
+    if pak_version <= 4:
+        return 0
+    return 1
+
+
+def _enforce_max_locres_version(
+    entries: Dict[str, bytes],
+    max_locres_ver: Optional[int],
+) -> None:
+    """تحويل أي ملف .locres داخل القاموس إلى Legacy v0 عندما لا يدعم ثنائي اللعبة صيغة Compact v1+."""
+    if max_locres_ver != VERSION_LEGACY:
+        return
+    for key, blob in list(entries.items()):
+        if not key.lower().endswith(".locres") or not blob:
+            continue
+        try:
+            converted = convert_locres_bytes_version(blob, VERSION_LEGACY)
+            if converted != blob:
+                entries[key] = converted
+        except Exception:
+            continue
+
+
+def _augment_pak_locres_metadata(
+    pak_payload: Dict[str, bytes],
+    locmeta_version: int = 1,
+    emit_locmeta: bool = True,
+) -> None:
     """إضافة ملف .locmeta ونسخة ثقافة ar/*.locres مطابقة داخل حزمة التعديل عند وجود .locres."""
     existing_low = {k.replace("\\", "/").lower() for k in pak_payload}
     for internal_path, locres_blob in list(pak_payload.items()):
@@ -443,12 +540,12 @@ def _augment_pak_locres_metadata(pak_payload: Dict[str, bytes]) -> None:
                 pak_payload[ar_locres_rel] = locres_blob
                 existing_low.add(ar_locres_rel.lower())
 
-        if locmeta_rel.lower() not in existing_low:
+        if emit_locmeta and locmeta_rel.lower() not in existing_low:
             pak_payload[locmeta_rel] = build_locmeta_bytes(
                 native_culture=culture,
                 native_locres=f"{culture}/{locres_filename}",
                 compiled_cultures=cultures,
-                version=1,
+                version=locmeta_version,
             )
             existing_low.add(locmeta_rel.lower())
 
@@ -478,7 +575,7 @@ class UnrealInjector:
         self,
         game_dir: str,
         content_dir: str,
-    ) -> Tuple[Dict[str, bytes], str, int]:
+    ) -> Tuple[Dict[str, bytes], str, Optional[int]]:
         manifest = load_staging_manifest(game_dir)
         entries_meta = manifest.get("entries", {})
         if not entries_meta:
@@ -489,27 +586,36 @@ class UnrealInjector:
 
         packed: Dict[str, bytes] = {}
         mount_point = "../../../"
-        pak_version = 8
+        pak_version: Optional[int] = None
 
         for internal_path, meta in entries_meta.items():
             staged_path = meta.get("staged_path")
             if staged_path and os.path.isfile(staged_path):
                 with open(staged_path, "rb") as f:
                     packed[internal_path] = f.read()
-                if isinstance(meta.get("pak_version"), int):
-                    ver = int(meta["pak_version"])
-                    pak_version = normalize_mod_pak_version(ver)
+                if isinstance(meta.get("pak_version"), int) and int(meta["pak_version"]) > 0:
+                    norm_ver = normalize_mod_pak_version(int(meta["pak_version"]))
+                    pak_version = norm_ver if pak_version is None else min(pak_version, norm_ver)
 
         # المسارات المخزنة مُطبّعة مسبقاً نسبة إلى الجذر ../../../ لمنع تكرار اسم المشروع
         return packed, mount_point, pak_version
 
+    def _detect_base_pak_layout(
+        self,
+        game_dir: str,
+        layout: Optional[UnrealLayout] = None,
+    ) -> Tuple[Optional[int], int]:
+        eff_layout = layout or find_unreal_layout(game_dir)
+        for p in sorted(eff_layout.pak_files, key=pak_patch_priority, reverse=True)[:3]:
+            fl = read_pak_footer_layout(p)
+            if fl is not None:
+                pver, comp_slots = fl
+                return normalize_mod_pak_version(pver), comp_slots
+        return None, 5
+
     def _detect_base_pak_version(self, game_dir: str) -> int:
-        layout = find_unreal_layout(game_dir)
-        for p in sorted(layout.pak_files, key=pak_patch_priority, reverse=True)[:3]:
-            pver = read_pak_footer_version(p)
-            if pver is not None:
-                return normalize_mod_pak_version(pver)
-        return 8
+        ver, _slots = self._detect_base_pak_layout(game_dir)
+        return ver if ver is not None else 8
 
     def _deploy_font_and_ini(
         self,
@@ -601,6 +707,7 @@ class UnrealInjector:
         packed_files: Dict[str, bytes],
         mount_point: str,
         pak_version: int,
+        compression_slots: int = 5,
     ) -> str:
         mods_dir = os.path.join(paks_dir, MODS_SUBDIR)
         os.makedirs(mods_dir, exist_ok=True)
@@ -613,6 +720,7 @@ class UnrealInjector:
             packed_files,
             mount_point=mount_point,
             version=pak_version,
+            compression_slots=compression_slots,
         )
         if not existed:
             BackupManager.register_created_file(game_dir, mod_pak_path)
@@ -627,6 +735,8 @@ class UnrealInjector:
         content_dir: str,
         staged_files: Dict[str, bytes],
         layout: UnrealLayout,
+        locmeta_version: int = 1,
+        emit_locmeta: bool = True,
     ) -> Tuple[List[str], List[str]]:
         """نشر ملفات الترجمة المفكوكة ArabicOverride وتوجيه Saved/Config/.../Game.ini لتجاوز الحزم الموقّعة."""
         locres_items = [
@@ -660,15 +770,16 @@ class UnrealInjector:
             if culture.lower() != "ar" and not culture.lower().startswith("ar-"):
                 cultures.append("ar")
 
-            locmeta_path = os.path.join(override_dir, f"{override_target}.locmeta")
-            locmeta_bytes = build_locmeta_bytes(
-                native_culture=culture,
-                native_locres=f"{culture}/{override_target}.locres",
-                compiled_cultures=cultures,
-                version=1,
-            )
-            _write_tracked_bytes(game_dir, locmeta_path, locmeta_bytes)
-            created_files.append(locmeta_path)
+            if emit_locmeta:
+                locmeta_path = os.path.join(override_dir, f"{override_target}.locmeta")
+                locmeta_bytes = build_locmeta_bytes(
+                    native_culture=culture,
+                    native_locres=f"{culture}/{override_target}.locres",
+                    compiled_cultures=cultures,
+                    version=locmeta_version,
+                )
+                _write_tracked_bytes(game_dir, locmeta_path, locmeta_bytes)
+                created_files.append(locmeta_path)
 
             for c_code in cultures:
                 locres_out = os.path.join(override_dir, c_code, f"{override_target}.locres")
@@ -734,11 +845,7 @@ class UnrealInjector:
                 except OSError:
                     pass
 
-        proj_prefix = (
-            f"{proj_name}/"
-            if os.path.isdir(os.path.join(game_dir, proj_name, "Content"))
-            else ""
-        )
+        proj_prefix = resolve_pak_project_prefix(game_dir, proj_name, layout=layout)
         rel_root = "../../../" if proj_prefix else "../../"
         font_assets_dir = os.path.join(content_dir, "Localization", "ArabicFonts")
         created_files: List[str] = []
@@ -894,10 +1001,20 @@ class UnrealInjector:
         """نشر حزمة ~mods/*.pak والتجاوز المباشر ArabicOverride والخط العربي وتهيئة ملفات INI."""
         game_dir, proj_name, content_dir, paks_dir, config_dir = self._resolve_dirs(engine)
         proj_dir = os.path.dirname(content_dir)
-        staged_files, mount_point, pak_version = self._collect_staged_pak_entries(
+        staged_files, mount_point, staged_pak_ver = self._collect_staged_pak_entries(
             game_dir, content_dir
         )
         layout = find_unreal_layout(game_dir)
+        exe_max_locres_ver, exe_supports_locmeta = detect_exe_locres_capabilities(layout.exe_path)
+        emit_locmeta = exe_supports_locmeta is not False
+        _enforce_max_locres_version(staged_files, exe_max_locres_ver)
+        base_pak_ver, base_comp_slots = self._detect_base_pak_layout(game_dir, layout=layout)
+        if base_pak_ver is not None:
+            pak_version = base_pak_ver
+        elif staged_pak_ver is not None:
+            pak_version = staged_pak_ver
+        else:
+            pak_version = 8
         effective_aes_key = aes_key or get_registered_game_aes_key(game_dir)
 
         if skip_runtime_font:
@@ -907,13 +1024,30 @@ class UnrealInjector:
                     method="skipped",
                     message="تم تعديل ملف .locres الخارجي وتخطي حقن الخط العربي بناءً على طلب المستخدم.",
                 )
+            locmeta_ver = _detect_locmeta_version(
+                layout, pak_version=pak_version, aes_key=effective_aes_key
+            )
             pak_payload_only = dict(staged_files)
-            _augment_pak_locres_metadata(pak_payload_only)
+            _augment_pak_locres_metadata(
+                pak_payload_only, locmeta_version=locmeta_ver, emit_locmeta=emit_locmeta
+            )
             mod_pak = self._write_mod_pak(
-                game_dir, paks_dir, pak_payload_only, mount_point, pak_version
+                game_dir,
+                paks_dir,
+                pak_payload_only,
+                mount_point,
+                pak_version,
+                compression_slots=base_comp_slots,
             )
             loose_files, game_ini_paths = self._deploy_loose_localization_override(
-                game_dir, proj_dir, proj_name, content_dir, staged_files, layout
+                game_dir,
+                proj_dir,
+                proj_name,
+                content_dir,
+                staged_files,
+                layout,
+                locmeta_version=locmeta_ver,
+                emit_locmeta=emit_locmeta,
             )
             return InjectionResult(
                 success=True,
@@ -941,8 +1075,18 @@ class UnrealInjector:
             )
 
         output_files = list(font_outputs)
+        locmeta_ver = _detect_locmeta_version(
+            layout, pak_version=pak_version, aes_key=effective_aes_key
+        )
         loose_files, game_ini_paths = self._deploy_loose_localization_override(
-            game_dir, proj_dir, proj_name, content_dir, staged_files, layout
+            game_dir,
+            proj_dir,
+            proj_name,
+            content_dir,
+            staged_files,
+            layout,
+            locmeta_version=locmeta_ver,
+            emit_locmeta=emit_locmeta,
         )
         output_files.extend(loose_files)
         output_files.extend(game_ini_paths)
@@ -967,7 +1111,7 @@ class UnrealInjector:
         output_files.extend(font_face_files)
 
         font_filename = os.path.basename(dst_font)
-        proj_prefix = f"{proj_name}/" if os.path.isdir(os.path.join(game_dir, proj_name, "Content")) else ""
+        proj_prefix = resolve_pak_project_prefix(game_dir, proj_name, layout=layout)
         font_note = ""
         if redirected_count > 0:
             font_note = (
@@ -1043,30 +1187,70 @@ class UnrealInjector:
                     if (
                         "/localization/arabicfonts/" in f"/{low_ep}"
                         or "/slate/fonts/" in f"/{low_ep}"
-                        or low_ep.endswith((".ufont", ".ttf", ".otf"))
+                        or low_ep.endswith((".ufont", ".ttf", ".otf", ".locmeta"))
                     ):
                         continue
                     data = read_pak_entry_bytes(existing_mod, entry)
                     if data is not None:
                         preserved_non_font_entries[norm_ep] = data
 
+        if (preserve_existing_mod_entries or not staged_files) and exe_max_locres_ver == VERSION_LEGACY:
+            loc_root = os.path.join(content_dir, "Localization")
+            if os.path.isdir(loc_root):
+                for entry_name in os.listdir(loc_root):
+                    if not entry_name.lower().startswith("arabicoverride"):
+                        continue
+                    ov_dir = os.path.join(loc_root, entry_name)
+                    if not os.path.isdir(ov_dir):
+                        continue
+                    for root_ov, _dirs_ov, files_ov in os.walk(ov_dir):
+                        for fn_ov in files_ov:
+                            fpath_ov = os.path.join(root_ov, fn_ov)
+                            low_fn = fn_ov.lower()
+                            if low_fn.endswith(".locres"):
+                                try:
+                                    with open(fpath_ov, "rb") as rf:
+                                        raw_ov = rf.read()
+                                    conv_ov = convert_locres_bytes_version(raw_ov, VERSION_LEGACY)
+                                    if conv_ov != raw_ov:
+                                        atomic_write_bytes(fpath_ov, conv_ov)
+                                except Exception:
+                                    pass
+                            elif low_fn.endswith(".locmeta") and not emit_locmeta:
+                                try:
+                                    os.remove(fpath_ov)
+                                except OSError:
+                                    pass
+
         if staged_files or layout.pak_files or pak_font_entries or preserved_non_font_entries:
             pak_payload = dict(preserved_non_font_entries)
             pak_payload.update(staged_files)
-            _augment_pak_locres_metadata(pak_payload)
+            if not staged_files:
+                if base_pak_ver is not None:
+                    pak_version = base_pak_ver
+                elif preserved_pak_version is not None:
+                    pak_version = preserved_pak_version
+                else:
+                    pak_version = 8
+                locmeta_ver = _detect_locmeta_version(
+                    layout, pak_version=pak_version, aes_key=effective_aes_key
+                )
+            _enforce_max_locres_version(pak_payload, exe_max_locres_ver)
+            _augment_pak_locres_metadata(
+                pak_payload, locmeta_version=locmeta_ver, emit_locmeta=emit_locmeta
+            )
             with open(dst_font, "rb") as f:
                 font_bytes = f.read()
             pak_payload[f"{proj_prefix}Content/Localization/ArabicFonts/{font_filename}"] = font_bytes
             pak_payload[f"{proj_prefix}Content/Slate/Fonts/{font_filename}"] = font_bytes
             pak_payload.update(pak_font_entries)
-            if not staged_files:
-                pak_version = (
-                    preserved_pak_version
-                    if preserved_pak_version is not None
-                    else self._detect_base_pak_version(game_dir)
-                )
             mod_pak = self._write_mod_pak(
-                game_dir, paks_dir, pak_payload, mount_point, pak_version
+                game_dir,
+                paks_dir,
+                pak_payload,
+                mount_point,
+                pak_version,
+                compression_slots=base_comp_slots,
             )
             output_files.append(mod_pak)
             method = "unreal_mods_pak"

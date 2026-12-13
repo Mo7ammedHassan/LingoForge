@@ -862,6 +862,47 @@ def patch_summary_offsets_after_name_resize(
                 struct.pack_into("<q", head_buf, off64, val64 + delta)
 
 
+def peek_uasset_total_header_size(head: bytes) -> Optional[int]:
+    """استخراج TotalHeaderSize من بداية ترويسة .uasset في O(1) دون اشتراط قراءة الترويسة كاملة."""
+    if not head or len(head) < 32:
+        return None
+    magic, legacy_ver, _ue3_ver, _file_ver_ue4 = struct.unpack_from("<Iiii", head, 0)
+    if magic != UASSET_MAGIC or legacy_ver not in (-5, -6, -7, -8):
+        return None
+    pos = 16
+    if legacy_ver <= -8:
+        if pos + 4 > len(head):
+            return None
+        file_ver_ue5 = struct.unpack_from("<i", head, pos)[0]
+        pos += 4
+    else:
+        file_ver_ue5 = 0
+    if pos + 4 > len(head):
+        return None
+    pos += 4  # LicenseeVersion
+    if legacy_ver <= -8 and file_ver_ue5 >= 1011:
+        if pos + 28 <= len(head):
+            cand_hdr_off = pos + 20
+            cand_hdr_sz, cand_cv_cnt = struct.unpack_from("<ii", head, cand_hdr_off)
+            if (
+                64 <= cand_hdr_sz
+                and 0 <= cand_cv_cnt <= 512
+                and cand_hdr_off + 8 + cand_cv_cnt * 20 < cand_hdr_sz
+            ):
+                return cand_hdr_sz
+    if pos + 4 > len(head):
+        return None
+    custom_ver_count = struct.unpack_from("<i", head, pos)[0]
+    pos += 4
+    if not (0 <= custom_ver_count <= 512):
+        return None
+    pos += custom_ver_count * 20
+    if pos + 4 > len(head):
+        return None
+    total_header_size = struct.unpack_from("<i", head, pos)[0]
+    return total_header_size if total_header_size >= 64 else None
+
+
 def parse_uasset_summary_and_names(uasset_bytes: bytes) -> Optional[dict]:
     """تحليل ترويسة .uasset وجدول الأسماء (FNameEntrySerialized) وإدخالات Imports/Exports (UE4.0–UE5.6+)."""
     if not uasset_bytes or len(uasset_bytes) < 64:
@@ -1015,24 +1056,44 @@ def parse_uasset_summary_and_names(uasset_bytes: bytes) -> Optional[dict]:
         )
 
     exports: List[dict] = []
-    if exp_cnt >= 1 and exp_off + 28 <= total_header_size:
-        cls_idx, super_idx, tpl_idx, outer_idx, obj_idx, obj_num, obj_flags = struct.unpack_from(
-            "<iiiiiiI", uasset_bytes, exp_off
-        )
-        exports.append(
-            {
-                "index": 0,
-                "class_index": cls_idx,
-                "super_index": super_idx,
-                "template_index": tpl_idx,
-                "outer_index": outer_idx,
-                "object_name": names[obj_idx]["name"] if 0 <= obj_idx < len(names) else "",
-                "object_name_idx": obj_idx,
-                "object_number": obj_num,
-                "object_flags": obj_flags,
-                "offset": exp_off,
-            }
-        )
+    has_template_index = (file_ver_ue4 == 0) or (file_ver_ue4 >= 508)
+    if exp_cnt >= 1:
+        if has_template_index and exp_off + 28 <= total_header_size:
+            cls_idx, super_idx, tpl_idx, outer_idx, obj_idx, obj_num, obj_flags = struct.unpack_from(
+                "<iiiiiiI", uasset_bytes, exp_off
+            )
+            exports.append(
+                {
+                    "index": 0,
+                    "class_index": cls_idx,
+                    "super_index": super_idx,
+                    "template_index": tpl_idx,
+                    "outer_index": outer_idx,
+                    "object_name": names[obj_idx]["name"] if 0 <= obj_idx < len(names) else "",
+                    "object_name_idx": obj_idx,
+                    "object_number": obj_num,
+                    "object_flags": obj_flags,
+                    "offset": exp_off,
+                }
+            )
+        elif (not has_template_index) and exp_off + 24 <= total_header_size:
+            cls_idx, super_idx, outer_idx, obj_idx, obj_num, obj_flags = struct.unpack_from(
+                "<iiiiiI", uasset_bytes, exp_off
+            )
+            exports.append(
+                {
+                    "index": 0,
+                    "class_index": cls_idx,
+                    "super_index": super_idx,
+                    "template_index": 0,
+                    "outer_index": outer_idx,
+                    "object_name": names[obj_idx]["name"] if 0 <= obj_idx < len(names) else "",
+                    "object_name_idx": obj_idx,
+                    "object_number": obj_num,
+                    "object_flags": obj_flags,
+                    "offset": exp_off,
+                }
+            )
 
     return {
         "legacy_ver": legacy_ver,
@@ -1092,8 +1153,9 @@ def parse_uasset_property_tag(
     limit: int,
     names: Sequence[str],
     file_version_ue5: int = 0,
+    file_version_ue4: int = 0,
 ) -> Optional[dict]:
-    """قراءة موحدة لوسم FPropertyTag في UE4 و UE5 (بما فيها UE 5.4+ FPropertyTypeName)."""
+    """قراءة موحدة لوسم FPropertyTag في UE4 و UE5 (بما فيها UE4.0–4.11 وUE 5.4+ FPropertyTypeName)."""
     if pos + 8 > limit:
         return None
     name_idx, _name_num = struct.unpack_from("<ii", buf, pos)
@@ -1190,15 +1252,17 @@ def parse_uasset_property_tag(
 
     extra_name = ""
     type_children: List[str] = []
+    ue4_ver = int(file_version_ue4 or 0)
     if type_name == "StructProperty":
-        if cur + 24 > limit:
+        struct_extra = 24 if (ue4_ver == 0 or ue4_ver >= 441) else 8
+        if cur + struct_extra > limit:
             return None
         s_idx, _s_num = struct.unpack_from("<ii", buf, cur)
         if not (0 <= s_idx < len(names)):
             return None
         extra_name = names[s_idx]
         type_children = [extra_name]
-        cur += 24  # StructName(8) + StructGuid(16)
+        cur += struct_extra  # StructName(8) [+ StructGuid(16) >= 441]
     elif type_name == "BoolProperty":
         if cur + 1 > limit:
             return None
@@ -1213,34 +1277,47 @@ def parse_uasset_property_tag(
         extra_name = names[e_idx]
         type_children = [extra_name]
         cur += 8
-    elif type_name in ("ArrayProperty", "SetProperty", "OptionalProperty"):
-        if cur + 8 > limit:
-            return None
-        i_idx, _i_num = struct.unpack_from("<ii", buf, cur)
-        if not (0 <= i_idx < len(names)):
-            return None
-        extra_name = names[i_idx]
-        type_children = [extra_name]
-        cur += 8
+    elif type_name == "ArrayProperty":
+        if ue4_ver == 0 or ue4_ver >= 282:
+            if cur + 8 > limit:
+                return None
+            i_idx, _i_num = struct.unpack_from("<ii", buf, cur)
+            if not (0 <= i_idx < len(names)):
+                return None
+            extra_name = names[i_idx]
+            type_children = [extra_name]
+            cur += 8
+    elif type_name in ("SetProperty", "OptionalProperty"):
+        if ue4_ver == 0 or ue4_ver >= 509:
+            if cur + 8 > limit:
+                return None
+            i_idx, _i_num = struct.unpack_from("<ii", buf, cur)
+            if not (0 <= i_idx < len(names)):
+                return None
+            extra_name = names[i_idx]
+            type_children = [extra_name]
+            cur += 8
     elif type_name == "MapProperty":
-        if cur + 16 > limit:
-            return None
-        k_idx, _k_num, v_idx, _v_num = struct.unpack_from("<iiii", buf, cur)
-        if not (0 <= k_idx < len(names)) or not (0 <= v_idx < len(names)):
-            return None
-        type_children = [names[k_idx], names[v_idx]]
-        cur += 16
+        if ue4_ver == 0 or ue4_ver >= 509:
+            if cur + 16 > limit:
+                return None
+            k_idx, _k_num, v_idx, _v_num = struct.unpack_from("<iiii", buf, cur)
+            if not (0 <= k_idx < len(names)) or not (0 <= v_idx < len(names)):
+                return None
+            type_children = [names[k_idx], names[v_idx]]
+            cur += 16
 
-    if cur >= limit:
-        return None
-    has_guid = buf[cur]
-    cur += 1
-    if has_guid not in (0, 1):
-        return None
-    if has_guid:
-        if cur + 16 > limit:
+    if ue4_ver == 0 or ue4_ver >= 503:
+        if cur >= limit:
             return None
-        cur += 16
+        has_guid = buf[cur]
+        cur += 1
+        if has_guid not in (0, 1):
+            return None
+        if has_guid:
+            if cur + 16 > limit:
+                return None
+            cur += 16
 
     val_start = cur
     val_end = cur + prop_size
@@ -1268,6 +1345,7 @@ def _rewrite_source_filename_in_uexp(
     names: List[dict],
     new_source_filename: str,
     file_version_ue5: int = 0,
+    file_version_ue4: int = 0,
 ) -> Optional[bytes]:
     """تحديث قيمة خاصية SourceFilename داخل بايتات .uexp (UE4.0–UE5.6+) مع ضبط حجم الخاصية."""
     if not orig_uexp:
@@ -1283,6 +1361,7 @@ def _rewrite_source_filename_in_uexp(
             limit,
             name_strs,
             file_version_ue5=file_version_ue5,
+            file_version_ue4=file_version_ue4,
         )
         if tag is None or tag["name"] == "None":
             return None
@@ -1346,13 +1425,15 @@ def clone_ufontface_uasset_uexp(
     if serial_pair_off is None:
         return None
 
-    file_ver_ue5 = parsed.get("file_version_ue5", 0)
+    file_ver_ue4 = int(parsed.get("file_version_ue4", 0) or 0)
+    file_ver_ue5 = int(parsed.get("file_version_ue5", 0) or 0)
     if new_ufont_source_filename:
         new_uexp = _rewrite_source_filename_in_uexp(
             orig_uexp,
             names,
             new_ufont_source_filename,
             file_version_ue5=file_ver_ue5,
+            file_version_ue4=file_ver_ue4,
         )
         if new_uexp is None:
             return None
@@ -1804,7 +1885,8 @@ def discover_game_font_faces(
                 uexp_bytes,
                 parsed["names"],
                 "../../../Engine/Content/Localization/ArabicFonts/Test.ufont",
-                file_version_ue5=parsed.get("file_version_ue5", 0),
+                file_version_ue5=int(parsed.get("file_version_ue5", 0) or 0),
+                file_version_ue4=int(parsed.get("file_version_ue4", 0) or 0),
             )
             if test_uexp is not None:
                 prio = 0 if "robotoregular" in u_key else 1

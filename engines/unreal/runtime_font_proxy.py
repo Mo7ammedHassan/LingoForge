@@ -7,7 +7,7 @@ import os
 import struct
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from core.backup import BackupManager, atomic_copy_file, atomic_write_text
+from core.backup import BackupManager, atomic_copy_file, atomic_write_text, compute_sha256
 from core.fonts import get_assets_fonts_dir, get_translator_root
 
 
@@ -102,6 +102,28 @@ def _is_tracked_created(game_dir: str, target_path: str) -> bool:
     key, _ = BackupManager.make_manifest_key(abs_game, target_path)
     manifest = BackupManager.load_manifest(abs_game)
     return any(p.lower() == key.lower() for p in manifest.get("created_files", []))
+
+
+def _is_our_proxy_dll(path: str, cand_name: Optional[str] = None) -> bool:
+    """التحقق من أن ملف الـ DLL الموجود هو نسخة من وكيل خط الأداة نفسه وليس إضافة طرف ثالث."""
+    if not os.path.isfile(path):
+        return False
+    bundled = os.path.join(_runtime_x64_dir(), cand_name or os.path.basename(path))
+    if os.path.isfile(bundled):
+        try:
+            if compute_sha256(path) == compute_sha256(bundled):
+                return True
+        except OSError:
+            pass
+    try:
+        if os.path.getsize(path) <= 512 * 1024:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if b"arabic_ue_font.ini" in raw or "arabic_ue_font.ini".encode("utf-16-le") in raw:
+                return True
+    except OSError:
+        pass
+    return False
 
 
 def _detect_anti_cheat(game_dir: str, exe_dir: str, imported_dlls: Sequence[str]) -> Optional[str]:
@@ -694,9 +716,18 @@ def inspect_unreal_exe_for_font_proxy(
         if cand.lower() not in imp_lower:
             continue
         dst_path = os.path.join(exe_dir, cand)
-        if not os.path.exists(dst_path) or checker(game_dir, dst_path):
+        if os.path.exists(dst_path) and (checker(game_dir, dst_path) or _is_our_proxy_dll(dst_path, cand)):
             info.chosen_proxy_dll = cand
             break
+
+    if not info.chosen_proxy_dll:
+        for cand in PROXY_CANDIDATES:
+            if cand.lower() not in imp_lower:
+                continue
+            dst_path = os.path.join(exe_dir, cand)
+            if not os.path.exists(dst_path):
+                info.chosen_proxy_dll = cand
+                break
 
     if not info.chosen_proxy_dll:
         info.warnings.append(
@@ -823,9 +854,26 @@ def deploy_unreal_runtime_font_proxy(
                 created_files.append(dst_w)
             deployed_fonts[weight_key] = dst_w
 
+    checker = tracked_created_checker or _is_tracked_created
     proxy_dst = os.path.join(exe_dir, hook_info.chosen_proxy_dll)
-    _write_tracked_copy(game_dir, proxy_src, proxy_dst)
+    if os.path.exists(proxy_dst) and _is_our_proxy_dll(proxy_dst, hook_info.chosen_proxy_dll):
+        if not checker(game_dir, proxy_dst):
+            BackupManager.register_created_file(game_dir, proxy_dst)
+        atomic_copy_file(proxy_src, proxy_dst)
+    else:
+        _write_tracked_copy(game_dir, proxy_src, proxy_dst)
     created_files.append(proxy_dst)
+
+    # إزالة أي نسخ مكررة قديمة لوكيل الأداة فقط (مثل version.dll + dwmapi.dll معاً) دون مساس بإضافات الطرف الثالث
+    for other_cand in PROXY_CANDIDATES:
+        if other_cand.lower() == hook_info.chosen_proxy_dll.lower():
+            continue
+        other_path = os.path.join(exe_dir, other_cand)
+        if os.path.isfile(other_path) and _is_our_proxy_dll(other_path, other_cand):
+            try:
+                os.remove(other_path)
+            except OSError:
+                pass
 
     def _rel_to_exe(p: Optional[str]) -> str:
         if not p:

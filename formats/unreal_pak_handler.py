@@ -5,16 +5,21 @@ import json
 import os
 import shutil
 import tempfile
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from core.backup import BackupManager, atomic_write_bytes, atomic_write_text
 from engines.unreal.aes_finder import get_cached_container_aes_key, get_registered_game_aes_key
-from engines.unreal.detector import find_unreal_layout, resolve_unreal_game_root
+from engines.unreal.detector import (
+    find_unreal_layout,
+    resolve_pak_project_prefix,
+    resolve_unreal_game_root,
+)
 from engines.unreal.exe_loctext_extractor import extract_unreal_exe_loctext
 from engines.unreal.iostore_parser import extract_iostore_entry_by_path
 from engines.unreal.pak_parser import (
     extract_pak_entry_by_path,
     normalize_mod_pak_version,
+    pak_patch_priority,
     read_pak_footer_version,
 )
 from engines.unreal.uasset_datatable import (
@@ -32,9 +37,11 @@ from formats.ini_handler import IniFormatHandler
 from formats.json_handler import JsonFormatHandler
 from formats.locres_handler import (
     VERSION_COMPACT,
+    VERSION_LEGACY,
     LocresData,
     LocresKeyEntry,
     LocresNamespace,
+    detect_exe_locres_capabilities,
     locres_to_entries,
     parse_locres_bytes,
     serialize_locres_bytes,
@@ -118,11 +125,8 @@ def save_staging_manifest(game_dir: str, manifest: Dict) -> None:
 
 def _resolve_localization_prefix(game_dir: str, proj_name: str) -> str:
     """تحديد بادئة مجلد Localization داخل حزمة التعديل بما يتوافق مع جذر اللعبة الفعلي."""
-    if os.path.isdir(os.path.join(game_dir, proj_name, "Content")):
-        return f"{proj_name}/Content/Localization"
-    if os.path.isdir(os.path.join(game_dir, "Content")):
-        return "Content/Localization"
-    return f"{proj_name}/Content/Localization"
+    prefix = resolve_pak_project_prefix(game_dir, proj_name)
+    return f"{prefix}Content/Localization"
 
 
 def _apply_locres_replacements(
@@ -207,11 +211,36 @@ def _merge_locres_data(base_locres: LocresData, incoming_locres: LocresData) -> 
     return LocresData(version=merged_ver, namespaces=ns_list)
 
 
+def _detect_game_mod_pak_version(game_dir: str) -> Optional[int]:
+    """اكتشاف رقم إصدار حزمة ~mods المتوافق مع حزم اللعبة الأصلية."""
+    layout = find_unreal_layout(game_dir)
+    for p in sorted(layout.pak_files, key=pak_patch_priority, reverse=True)[:3]:
+        pver = read_pak_footer_version(p)
+        if pver is not None:
+            return normalize_mod_pak_version(pver)
+    return None
+
+
+def _detect_game_locres_version(
+    game_dir: str,
+    exe_path: Optional[str] = None,
+    layout=None,
+) -> int:
+    """تحديد إصدار .locres المناسب لثنائي اللعبة (Legacy v0 لـ UE 4.0–4.13 أو Compact v1 للأحدث)."""
+    eff_exe = exe_path or (
+        layout.exe_path if layout is not None else find_unreal_layout(game_dir).exe_path
+    )
+    max_ver, _ = detect_exe_locres_capabilities(eff_exe)
+    if max_ver == VERSION_LEGACY:
+        return VERSION_LEGACY
+    return VERSION_COMPACT
+
+
 def _stage_locres_with_merge(
     game_dir: str,
     internal_path: str,
     out_locres: LocresData,
-    pak_version: int,
+    pak_version: Optional[int],
     source_pak: str,
 ) -> None:
     """تجهيز ملف .locres في منطقة staging مع دمجه مع أي .locres مُجهز مسبقاً بنفس المسار."""
@@ -261,13 +290,25 @@ def _stage_locres_with_merge(
 
     prev_ver = (
         int(existing_meta.get("pak_version"))
-        if isinstance(existing_meta, dict) and isinstance(existing_meta.get("pak_version"), int)
+        if isinstance(existing_meta, dict)
+        and isinstance(existing_meta.get("pak_version"), int)
+        and int(existing_meta.get("pak_version")) > 0
         else 0
     )
+    incoming_ver = int(pak_version) if isinstance(pak_version, int) and pak_version > 0 else 0
+    if prev_ver > 0 and incoming_ver > 0:
+        merged_pak_ver = min(prev_ver, incoming_ver)
+    elif prev_ver > 0:
+        merged_pak_ver = prev_ver
+    elif incoming_ver > 0:
+        merged_pak_ver = incoming_ver
+    else:
+        merged_pak_ver = _detect_game_mod_pak_version(game_dir) or 8
+
     entries[canonical_key] = {
         "staged_path": staged_file,
         "mount_point": "../../../",
-        "pak_version": max(prev_ver, int(pak_version or 8)),
+        "pak_version": merged_pak_ver,
         "source_pak": source_pak,
     }
     save_staging_manifest(game_dir, manifest)
@@ -380,7 +421,7 @@ class UnrealPakFormatHandler(FormatHandler):
                 game_dir=game_dir,
                 internal_path=internal_path,
                 out_locres=out_locres,
-                pak_version=raw.get("pak_version") or 8,
+                pak_version=raw.get("pak_version"),
                 source_pak=pak_path,
             )
             return
@@ -396,7 +437,7 @@ class UnrealPakFormatHandler(FormatHandler):
         manifest["entries"][internal_path] = {
             "staged_path": staged_file,
             "mount_point": "../../../",
-            "pak_version": raw.get("pak_version") or 8,
+            "pak_version": raw.get("pak_version") or _detect_game_mod_pak_version(game_dir) or 8,
             "source_pak": pak_path,
         }
         save_staging_manifest(game_dir, manifest)
@@ -443,8 +484,17 @@ class UnrealExeLocTextFormatHandler(FormatHandler):
                 )
             )
 
-        locres = LocresData(version=VERSION_COMPACT, namespaces=ns_list)
         game_dir = resolve_unreal_game_root(exe_path)
+        pak_version = _detect_game_mod_pak_version(game_dir)
+        if pak_version is None:
+            from core.game_locator import resolve_game_root
+
+            loc_res = resolve_game_root(exe_path)
+            if loc_res.engine.supported and loc_res.resolved_dir:
+                game_dir = loc_res.resolved_dir
+                pak_version = _detect_game_mod_pak_version(game_dir)
+        locres_ver = _detect_game_locres_version(game_dir, exe_path=exe_path)
+        locres = LocresData(version=locres_ver, namespaces=ns_list)
         loc_prefix = _resolve_localization_prefix(game_dir, proj_name)
         internal_path = f"{loc_prefix}/Game/en/Game.locres"
 
@@ -454,6 +504,7 @@ class UnrealExeLocTextFormatHandler(FormatHandler):
                 "exe_path": exe_path,
                 "proj_name": proj_name,
                 "internal_path": internal_path,
+                "pak_version": pak_version,
                 "locres": locres,
             },
             entries=locres_to_entries(locres),
@@ -478,7 +529,7 @@ class UnrealExeLocTextFormatHandler(FormatHandler):
             game_dir=game_dir,
             internal_path=internal_path,
             out_locres=out_locres,
-            pak_version=8,
+            pak_version=raw.get("pak_version") or _detect_game_mod_pak_version(game_dir),
             source_pak=exe_path,
         )
 
@@ -549,16 +600,12 @@ class UnrealUassetFTextFormatHandler(FormatHandler):
             if (ns.name, ke.key) in text_render_pairs
         }
 
-        locres = LocresData(version=VERSION_COMPACT, namespaces=ns_list)
+        locres_ver = _detect_game_locres_version(game_dir, layout=layout)
+        locres = LocresData(version=locres_ver, namespaces=ns_list)
         loc_prefix = _resolve_localization_prefix(game_dir, proj_name)
         internal_path = f"{loc_prefix}/Game/en/Game.locres"
 
-        pak_version = 8
-        for p in layout.pak_files[:2]:
-            pver = read_pak_footer_version(p)
-            if pver is not None:
-                pak_version = normalize_mod_pak_version(pver)
-                break
+        pak_version = _detect_game_mod_pak_version(game_dir)
 
         return ParsedDocument(
             format_name="unreal_uasset_ftext",
@@ -643,7 +690,7 @@ class UnrealUassetFTextFormatHandler(FormatHandler):
             game_dir=game_dir,
             internal_path=internal_path,
             out_locres=out_locres,
-            pak_version=raw.get("pak_version") or 8,
+            pak_version=raw.get("pak_version") or _detect_game_mod_pak_version(game_dir),
             source_pak=raw["anchor_path"],
         )
 
