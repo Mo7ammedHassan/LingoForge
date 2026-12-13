@@ -20,6 +20,7 @@ from core.backup import (
     is_file_likely_arabic,
 )
 from core.fonts import validate_custom_font_arg
+from core.game_locator import resolve_existing_state_dir, resolve_game_root
 from core.history import DevGamesHistory
 from core.models import CandidateFile, EngineInfo, PipelineReport, TranslationStats
 from engines.base import GameEngineAdapter
@@ -119,10 +120,10 @@ class AutoTranslatorPipeline:
     def _resolve_adapter(self, game_dir: str) -> Tuple[GameEngineAdapter, EngineInfo]:
         """تحديد محوّل المحرك المناسب لمجلد اللعبة وتحديث self.adapter."""
         if self._fixed_adapter is not None:
-            engine = self._fixed_adapter.detect(game_dir)
+            resolution = resolve_game_root(game_dir, adapters=[self._fixed_adapter])
             self.adapter = self._fixed_adapter
             self._configure_adapter(self._fixed_adapter)
-            return self._fixed_adapter, engine
+            return self._fixed_adapter, resolution.engine
         adapter, engine = detect_engine_adapter(game_dir, adapters=self._adapters)
         self.adapter = adapter
         self._configure_adapter(adapter)
@@ -141,15 +142,34 @@ class AutoTranslatorPipeline:
         self,
         game_dir: str,
         status_cb: Optional[Callable[[str, str], None]] = None,
+        _pre_resolved: Optional[Tuple[GameEngineAdapter, EngineInfo]] = None,
     ) -> PipelineReport:
         """فحص مجلد اللعبة واكتشاف المحرك وملفات اللغة المرشحة بدون تعديل أي ملف."""
         self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
-        adapter, engine = self._resolve_adapter(game_dir)
+        if _pre_resolved is not None:
+            adapter, engine = _pre_resolved
+            self.adapter = adapter
+            self._configure_adapter(adapter)
+        else:
+            adapter, engine = self._resolve_adapter(game_dir)
+
+        effective_dir = engine.game_dir or os.path.abspath(game_dir)
+        if (
+            engine.supported
+            and getattr(engine, "resolution_kind", "direct") in ("nested", "parent")
+            and getattr(engine, "requested_dir", "")
+        ):
+            self._emit_status(
+                status_cb,
+                "detect",
+                f"تم تحديد مجلد اللعبة الفعلي تلقائياً: {os.path.basename(effective_dir)}",
+            )
+
         report = PipelineReport(engine=engine)
         for rw in getattr(engine, "risk_warnings", []):
             if rw not in report.warnings:
                 report.warnings.append(rw)
-        interrupted_summary = TransactionJournal.get_interrupted_session_summary(game_dir)
+        interrupted_summary = TransactionJournal.get_interrupted_session_summary(effective_dir)
         if interrupted_summary.get("needs_recovery"):
             report.warnings.append(
                 "تنبيه أمان: توجد عملية التزام متوقفة أثناء الكتابة؛ ستتم استعادة الملفات الأصلية تلقائياً قبل المتابعة مع الحفاظ على التقدم."
@@ -171,6 +191,14 @@ class AutoTranslatorPipeline:
             f"جاري فحص ملفات {engine.engine_name} والبحث عن مصادر النصوص...",
         )
         candidates, dll_hints = adapter.scan_language_files(engine)
+        dll_hints = list(dll_hints)
+        if (
+            getattr(engine, "resolution_kind", "direct") in ("nested", "parent")
+            and getattr(engine, "requested_dir", "")
+        ):
+            auto_hint = f"مجلد اللعبة المكتشف تلقائياً: {effective_dir}"
+            if auto_hint not in dll_hints:
+                dll_hints.insert(0, auto_hint)
         report.candidates = candidates
         report.dll_hints = dll_hints
         self._emit_status(
@@ -261,22 +289,32 @@ class AutoTranslatorPipeline:
                 clear_cache=False,
             )
 
+        adapter, engine = self._resolve_adapter(game_dir)
+        if not engine.supported:
+            return PipelineReport(
+                engine=engine,
+                errors=[engine.unsupported_reason or "محرك اللعبة غير مدعوم."],
+                success=False,
+            )
+        effective_dir = engine.game_dir or os.path.abspath(game_dir)
+
         try:
-            with GameProcessLock(game_dir):
+            with GameProcessLock(effective_dir):
                 report = self._translate_impl(
-                    game_dir,
+                    effective_dir,
                     dry_run=False,
                     skip_inject=skip_inject,
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                     status_cb=status_cb,
                     clear_cache=clear_cache,
+                    _pre_resolved=(adapter, engine),
                 )
                 DevGamesHistory.record_translate_report(report, dry_run=False)
                 return report
         except RuntimeError as exc:
             report = PipelineReport(
-                engine=EngineInfo(engine_name="Unknown", game_dir=os.path.abspath(game_dir), supported=False)
+                engine=EngineInfo(engine_name="Unknown", game_dir=os.path.abspath(effective_dir), supported=False)
             )
             report.errors.append(str(exc))
             report.success = False
@@ -291,6 +329,7 @@ class AutoTranslatorPipeline:
         cancel_event: Optional[threading.Event] = None,
         status_cb: Optional[Callable[[str, str], None]] = None,
         clear_cache: bool = False,
+        _pre_resolved: Optional[Tuple[GameEngineAdapter, EngineInfo]] = None,
     ) -> PipelineReport:
         pre_warnings: List[str] = []
         if not dry_run:
@@ -304,7 +343,8 @@ class AutoTranslatorPipeline:
                 TransactionJournal.clear_session(game_dir, clear_cache=True)
 
         # المرحلة 0: الفحص والقراءة فقط دون لمس ملفات اللعبة
-        report = self.scan(game_dir, status_cb=status_cb)
+        report = self.scan(game_dir, status_cb=status_cb, _pre_resolved=_pre_resolved)
+        effective_dir = report.engine.game_dir or os.path.abspath(game_dir)
         if pre_warnings:
             report.warnings = pre_warnings + report.warnings
         if self.font_path:
@@ -332,7 +372,7 @@ class AutoTranslatorPipeline:
         unique_lines: List[str] = []
         seen_lines = set()
         self._emit_status(status_cb, "glossary", "جاري تحميل قاموس المصطلحات...")
-        glossary = self._resolve_glossary(game_dir, report.warnings)
+        glossary = self._resolve_glossary(effective_dir, report.warnings)
         glossary_direct_seen: set = set()
         glossary_inline_seen: set = set()
         extra_placeholder_re = adapter.get_extra_placeholder_pattern(report.engine)
@@ -360,7 +400,7 @@ class AutoTranslatorPipeline:
             )
             doc = handler.load(source_read_path)
             if doc.game_dir is None:
-                doc.game_dir = os.path.abspath(game_dir)
+                doc.game_dir = os.path.abspath(effective_dir)
             flat_items = doc.entries
             stats.total_keys += len(flat_items)
             parsed_entries: List[Tuple[PathTuple, str, list]] = []
@@ -397,7 +437,7 @@ class AutoTranslatorPipeline:
 
         # المرحلة 1: الترجمة في العزل التام مع حفظ كل دفعة بـ WAL + fsync (اللعبة لم تُمس بعد)
         cache_path = os.path.join(
-            BackupManager.get_state_dir(game_dir), "translation_cache.json"
+            BackupManager.get_state_dir(effective_dir), "translation_cache.json"
         )
         existing_cache = GoogleBatchTranslator._load_cache(cache_path)
         initial_completed = sum(1 for ln in unique_lines if ln in existing_cache)
@@ -416,11 +456,11 @@ class AutoTranslatorPipeline:
             "targets": target_meta,
             "staged_files": [],
         }
-        TransactionJournal.save_session(game_dir, session_state)
+        TransactionJournal.save_session(effective_dir, session_state)
 
         if cancel_event is not None and cancel_event.is_set():
             session_state["status"] = "paused"
-            TransactionJournal.save_session(game_dir, session_state)
+            TransactionJournal.save_session(effective_dir, session_state)
             report.interrupted = True
             report.success = False
             report.warnings.append(
@@ -430,7 +470,7 @@ class AutoTranslatorPipeline:
 
         def _on_batch_saved(done_count: int, total_count: int) -> None:
             session_state["completed_lines"] = done_count
-            TransactionJournal.save_session(game_dir, session_state, write_prev=False)
+            TransactionJournal.save_session(effective_dir, session_state, write_prev=False)
 
         tr_kwargs: Dict[str, object] = {
             "source_lang": "en",
@@ -468,7 +508,7 @@ class AutoTranslatorPipeline:
             done_count = max(done_now, int(getattr(exc, "completed_lines", initial_completed)))
             session_state["status"] = "paused"
             session_state["completed_lines"] = done_count
-            TransactionJournal.save_session(game_dir, session_state)
+            TransactionJournal.save_session(effective_dir, session_state)
             report.interrupted = True
             report.success = False
             report.warnings.append(
@@ -478,7 +518,7 @@ class AutoTranslatorPipeline:
         except Exception as exc:
             latest_cache = GoogleBatchTranslator._load_cache(cache_path)
             session_state["completed_lines"] = sum(1 for ln in unique_lines if ln in latest_cache)
-            TransactionJournal.save_session(game_dir, session_state)
+            TransactionJournal.save_session(effective_dir, session_state)
             report.errors.append(
                 f"انقطعت الترجمة ({exc})؛ تم حفظ التقدم المحقق حتى الآن ولم تُعدّل ملفات اللعبة."
             )
@@ -492,7 +532,7 @@ class AutoTranslatorPipeline:
         if cancel_event is not None and cancel_event.is_set():
             session_state["status"] = "paused"
             session_state["completed_lines"] = len(unique_lines)
-            TransactionJournal.save_session(game_dir, session_state)
+            TransactionJournal.save_session(effective_dir, session_state)
             report.interrupted = True
             report.success = False
             report.warnings.append(
@@ -508,9 +548,9 @@ class AutoTranslatorPipeline:
         )
         session_state["status"] = "staging"
         session_state["completed_lines"] = len(unique_lines)
-        TransactionJournal.save_session(game_dir, session_state)
+        TransactionJournal.save_session(effective_dir, session_state)
 
-        staging_dir = TransactionJournal.get_staging_dir(game_dir)
+        staging_dir = TransactionJournal.get_staging_dir(effective_dir)
         if os.path.isdir(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
         os.makedirs(staging_dir, exist_ok=True)
@@ -546,7 +586,7 @@ class AutoTranslatorPipeline:
                     overlay_ops.append((selected, handler, doc, replacements))
                     prepared_files[pf_idx] = None  # type: ignore[call-overload]
                 else:
-                    staged_path = self._resolve_safe_staging_path(game_dir, staging_dir, selected)
+                    staged_path = self._resolve_safe_staging_path(effective_dir, staging_dir, selected)
                     os.makedirs(os.path.dirname(staged_path), exist_ok=True)
                     handler.save(staged_path, doc, replacements)
                     if not os.path.isfile(staged_path) or os.path.getsize(staged_path) == 0:
@@ -565,7 +605,7 @@ class AutoTranslatorPipeline:
         except Exception as exc:
             shutil.rmtree(staging_dir, ignore_errors=True)
             session_state["status"] = "paused"
-            TransactionJournal.save_session(game_dir, session_state)
+            TransactionJournal.save_session(effective_dir, session_state)
             report.errors.append(
                 f"فشل تجهيز الملفات المترجمة في المنطقة المعزولة ({exc})؛ لم تُمس ملفات اللعبة الأصلية."
             )
@@ -580,12 +620,12 @@ class AutoTranslatorPipeline:
             "جاري حفظ النسخة الاحتياطية وتطبيق الملفات وحقن الخط...",
         )
         session_state["status"] = "committing"
-        TransactionJournal.mark_tmp_cleanup_needed(game_dir)
-        TransactionJournal.save_session(game_dir, session_state)
+        TransactionJournal.mark_tmp_cleanup_needed(effective_dir)
+        TransactionJournal.save_session(effective_dir, session_state)
 
         try:
             for selected, _ in direct_ops:
-                _, bak_warnings = BackupManager.backup_file(game_dir, selected.path)
+                _, bak_warnings = BackupManager.backup_file(effective_dir, selected.path)
                 report.warnings.extend(bak_warnings)
 
             for selected, staged_path in direct_ops:
@@ -594,7 +634,7 @@ class AutoTranslatorPipeline:
             if any(sel.format_name == "renpy_game" for sel, _, _, _ in overlay_ops):
                 from formats.renpy_handler import clear_renpy_staging
 
-                clear_renpy_staging(game_dir)
+                clear_renpy_staging(effective_dir)
 
             if any(
                 sel.format_name in (
@@ -607,7 +647,7 @@ class AutoTranslatorPipeline:
             ):
                 from formats.unreal_pak_handler import clear_unreal_staging
 
-                clear_unreal_staging(game_dir)
+                clear_unreal_staging(effective_dir)
 
             for selected, handler, doc, replacements in overlay_ops:
                 handler.save(selected.path, doc, replacements)
@@ -616,7 +656,7 @@ class AutoTranslatorPipeline:
                 report.engine, report.selected_file, skip_runtime_font=skip_inject
             )
         except Exception as exc:
-            _, rb_warns = BackupManager.rollback(game_dir)
+            _, rb_warns = BackupManager.rollback(effective_dir)
             report.warnings.extend(rb_warns)
             report.errors.append(
                 f"حدث خلل أثناء التطبيق وتمت استعادة اللعبة لحالتها الأصلية بأمان مع حفظ الترجمات: {exc}"
@@ -624,7 +664,7 @@ class AutoTranslatorPipeline:
             report.success = False
             return report
 
-        TransactionJournal.clear_session(game_dir, clear_cache=False)
+        TransactionJournal.clear_session(effective_dir, clear_cache=False)
         report.injection = injection
         if getattr(injection, "warnings", None):
             report.warnings.extend(injection.warnings)
@@ -734,7 +774,15 @@ class AutoTranslatorPipeline:
         clear_cache: bool = False,
     ) -> PipelineReport:
         """استيراد وترجمة النصوص الملتقطة وقت التشغيل (arabic_captured_texts.txt) ودمجها في ArabicOverride.json."""
-        abs_dir = os.path.abspath(game_dir)
+        self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
+        adapter, engine = self._resolve_adapter(game_dir)
+        if not engine.supported:
+            return PipelineReport(
+                engine=engine,
+                errors=[engine.unsupported_reason or "محرك اللعبة غير مدعوم."],
+                success=False,
+            )
+        abs_dir = os.path.abspath(engine.game_dir or game_dir)
         try:
             with GameProcessLock(abs_dir):
                 return self._translate_captured_texts_impl(
@@ -744,6 +792,7 @@ class AutoTranslatorPipeline:
                     status_cb=status_cb,
                     cancel_event=cancel_event,
                     clear_cache=clear_cache,
+                    _pre_resolved=(adapter, engine),
                 )
         except RuntimeError as exc:
             report = PipelineReport(
@@ -761,9 +810,15 @@ class AutoTranslatorPipeline:
         status_cb: Optional[Callable[[str, str], None]] = None,
         cancel_event: Optional[threading.Event] = None,
         clear_cache: bool = False,
+        _pre_resolved: Optional[Tuple[GameEngineAdapter, EngineInfo]] = None,
     ) -> PipelineReport:
-        self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
-        adapter, engine = self._resolve_adapter(abs_dir)
+        if _pre_resolved is not None:
+            adapter, engine = _pre_resolved
+            self.adapter = adapter
+            self._configure_adapter(adapter)
+        else:
+            self._emit_status(status_cb, "detect", "جاري اكتشاف محرك اللعبة ومعمارية التشغيل...")
+            adapter, engine = self._resolve_adapter(abs_dir)
         report = PipelineReport(engine=engine, success=False)
         if not engine.supported:
             report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
@@ -940,18 +995,27 @@ class AutoTranslatorPipeline:
 
     def update_font(self, game_dir: str, font_path: Optional[str] = None) -> PipelineReport:
         """إضافة أو تحديث الخط العربي الافتراضي أو المختار على لعبة معرّبة مسبقاً دون تعديل نصوصها."""
-        if not os.path.isdir(game_dir):
-            adapter, engine = self._resolve_adapter(game_dir)
+        adapter, engine = self._resolve_adapter(game_dir)
+        if not engine.supported:
+            abs_input = os.path.abspath(game_dir)
+            if (
+                getattr(engine, "resolution_kind", "direct") != "ambiguous"
+                and os.path.isdir(BackupManager.get_state_dir(abs_input))
+            ):
+                try:
+                    with GameProcessLock(abs_input):
+                        pass
+                except RuntimeError as exc:
+                    report = PipelineReport(engine=engine, success=False)
+                    report.errors.append(str(exc))
+                    return report
             report = PipelineReport(engine=engine, success=False)
             report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
             return report
+        effective_dir = engine.game_dir or os.path.abspath(game_dir)
         try:
-            with GameProcessLock(game_dir):
-                adapter, engine = self._resolve_adapter(game_dir)
+            with GameProcessLock(effective_dir):
                 report = PipelineReport(engine=engine, success=False)
-                if not engine.supported:
-                    report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
-                    return report
                 chosen_font = font_path if font_path is not None else self.font_path
                 if chosen_font:
                     ok_font, font_err = validate_custom_font_arg(chosen_font)
@@ -969,7 +1033,7 @@ class AutoTranslatorPipeline:
                 return report
         except RuntimeError as exc:
             report = PipelineReport(
-                engine=EngineInfo(engine_name="Unknown", game_dir=os.path.abspath(game_dir), supported=False)
+                engine=EngineInfo(engine_name="Unknown", game_dir=os.path.abspath(effective_dir), supported=False)
             )
             report.errors.append(str(exc))
             report.success = False
@@ -977,16 +1041,22 @@ class AutoTranslatorPipeline:
 
     @staticmethod
     def rollback(game_dir: str, clear_cache: bool = False) -> Tuple[List[str], List[str]]:
-        if not os.path.isdir(game_dir):
-            return BackupManager.rollback(game_dir, clear_cache=clear_cache)
+        resolved_dir, resolve_err = resolve_existing_state_dir(game_dir)
+        if resolve_err or not resolved_dir:
+            return [], [resolve_err or "تعذر تحديد مجلد اللعبة للاسترجاع."]
+        if not os.path.isdir(resolved_dir):
+            return BackupManager.rollback(resolved_dir, clear_cache=clear_cache)
         try:
-            with GameProcessLock(game_dir):
-                restored, warnings = BackupManager.rollback(game_dir, clear_cache=clear_cache)
-                DevGamesHistory.mark_rolled_back(game_dir)
+            with GameProcessLock(resolved_dir):
+                restored, warnings = BackupManager.rollback(resolved_dir, clear_cache=clear_cache)
+                DevGamesHistory.mark_rolled_back(resolved_dir)
                 return restored, warnings
         except RuntimeError as exc:
             return [], [str(exc)]
 
     @staticmethod
     def recover(game_dir: str) -> Tuple[bool, List[str], List[str]]:
-        return TransactionJournal.recover_if_interrupted_commit(game_dir)
+        resolved_dir, resolve_err = resolve_existing_state_dir(game_dir)
+        if resolve_err or not resolved_dir:
+            return False, [], [resolve_err or "تعذر تحديد مجلد اللعبة للاستعادة."]
+        return TransactionJournal.recover_if_interrupted_commit(resolved_dir)

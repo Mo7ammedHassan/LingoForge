@@ -34,6 +34,8 @@ def _print_scan_report(report) -> None:
     print("=== نتيجة فحص المحرك ===")
     print(f"المحرك: {eng.engine_name} | مدعوم: {'نعم' if eng.supported else 'لا'}")
     print(f"المعمارية: {eng.architecture} | نظام البناء: {eng.scripting_backend}")
+    if getattr(eng, "resolution_kind", "direct") in ("nested", "parent") and getattr(eng, "requested_dir", ""):
+        print(f"مجلد اللعبة المكتشف تلقائياً: {eng.game_dir} (من: {eng.requested_dir})")
     if eng.engine_name.lower() == "unity" or eng.has_tmp or eng.has_ugui:
         print(f"TextMeshPro: {'نعم' if eng.has_tmp else 'لا'} | UGUI: {'نعم' if eng.has_ugui else 'لا'}")
     u_ver = getattr(eng, "unity_version", "")
@@ -46,6 +48,15 @@ def _print_scan_report(report) -> None:
         print(f"الملف التنفيذي: {eng.exe_path}")
     if eng.data_dir:
         print(f"مجلد البيانات: {eng.data_dir}")
+
+    discovered_games = getattr(eng, "discovered_game_dirs", None) or []
+    if getattr(eng, "resolution_kind", "") == "ambiguous" and discovered_games:
+        print(f"\n=== الألعاب المكتشفة داخل المجلد ({len(discovered_games)}) ===")
+        for idx, g in enumerate(discovered_games, start=1):
+            print(
+                f"  [{idx}] {g.get('relative_path', '')} | {g.get('engine_name', '')} "
+                f"({g.get('architecture', '')}) -> {g.get('game_dir', '')}"
+            )
 
     if report.dll_hints:
         print(f"\n=== أدلة اللغة المستخرجة ({len(report.dll_hints)}) ===")
@@ -64,10 +75,12 @@ def _print_scan_report(report) -> None:
 
     if report.selected_file:
         print(f"\n>> الملف الفائز المختار تلقائياً: {report.selected_file.relative_path} (الدرجة: {report.selected_file.score}/100)")
+        print(f"   المسار: {report.selected_file.path}")
         if len(report.selected_files) > 1:
             print(f">> المصادر الإضافية المختارة للدمج ({len(report.selected_files) - 1}):")
             for extra in report.selected_files[1:]:
                 print(f"   + {extra.relative_path} [{extra.format_name}] (الدرجة: {extra.score}/100)")
+                print(f"     المسار: {extra.path}")
 
     interrupted = TransactionJournal.get_interrupted_session_summary(eng.game_dir)
     if interrupted.get("has_interrupted"):

@@ -36,6 +36,9 @@ class EngineInfo:
     unity_version: str = ""
     localization_systems: List[str] = field(default_factory=list)
     risk_warnings: List[str] = field(default_factory=list)
+    requested_dir: str = ""
+    resolution_kind: str = "direct"
+    discovered_game_dirs: List[Dict[str, str]] = field(default_factory=list)
 
 
 @dataclass

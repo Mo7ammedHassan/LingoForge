@@ -35,11 +35,18 @@ def get_default_adapter() -> GameEngineAdapter:
 def detect_engine_adapter(
     game_dir: str,
     adapters: Optional[Sequence[GameEngineAdapter]] = None,
+    auto_locate: bool = True,
 ) -> Tuple[GameEngineAdapter, EngineInfo]:
-    """فحص مجلد اللعبة عبر المحركات المسجلة وإرجاع أول محوّل يدعمها."""
+    """فحص مجلد اللعبة عبر المحركات المسجلة وإرجاع أول محوّل يدعمها (مع الاكتشاف التلقائي للجذر)."""
     candidates = list(adapters) if adapters is not None else get_registered_adapters()
     if not candidates:
         raise RuntimeError("لا توجد محركات مسجلة في سجل المحركات.")
+
+    if auto_locate:
+        from core.game_locator import resolve_game_root
+
+        resolution = resolve_game_root(game_dir, adapters=candidates)
+        return resolution.adapter, resolution.engine
 
     last_adapter = candidates[0]
     last_info: Optional[EngineInfo] = None

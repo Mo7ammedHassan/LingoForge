@@ -73,6 +73,9 @@ class TranslatorGUI:
 
     _CUSTOM_FONT_LABEL = "خط مخصص من الجهاز..."
     _PREVIEW_SAMPLE_TEXT = "مرحباً بك في عالم اللعبة — استعد للمغامرة!"
+    _DEFAULT_PATH_HINT = (
+        "يمكنك اختيار المجلد الرئيسي للعبة أو أي مجلد داخلي — سيبحث البرنامج تلقائياً عن ملفات اللعبة واللغة."
+    )
 
     def __init__(
         self,
@@ -110,8 +113,10 @@ class TranslatorGUI:
         self._has_active_backup = False
         self._translation_completed_dir: Optional[str] = None
         self._is_translating = False
+        self._suppress_hint_reset = False
         self._game_dir_trace_id: Optional[str] = None
         self._theme_dialog: Optional[tk.Toplevel] = None
+        self._last_game_picker_dialog: Optional[tk.Toplevel] = None
         self._style = ttk.Style(self.root)
 
         self._custom_pipeline = pipeline
@@ -129,6 +134,7 @@ class TranslatorGUI:
         self.last_report: Optional[PipelineReport] = None
 
         self.game_dir_var = tk.StringVar(value=initial_game_dir)
+        self.path_hint_var = tk.StringVar(value=self._DEFAULT_PATH_HINT)
         self.engine_label_var = tk.StringVar(value="—")
         self.arch_label_var = tk.StringVar(value="—")
         self.file_label_var = tk.StringVar(value="—")
@@ -389,6 +395,17 @@ class TranslatorGUI:
             pady=5,
         )
         self.scan_btn.pack(side=tk.RIGHT)
+
+        self._path_hint_lbl = tk.Label(
+            self._path_card,
+            textvariable=self.path_hint_var,
+            font=(ui, 8),
+            anchor="e",
+            justify=tk.RIGHT,
+            padx=12,
+            pady=0,
+        )
+        self._path_hint_lbl.pack(fill=tk.X, pady=(0, 6))
 
         # 2. شريط بطاقات الملخص الذكية (4 بطاقات متساوية من اليمين إلى اليسار)
         self._summary_grid = tk.Frame(self._main_frame)
@@ -1045,6 +1062,7 @@ class TranslatorGUI:
         self._path_card.configure(bg=p["surface"], highlightbackground=p["border"], highlightcolor=p["border"])
         self._path_inner.configure(bg=p["surface"])
         self._path_title_lbl.configure(bg=p["surface"], fg=p["text"])
+        self._path_hint_lbl.configure(bg=p["surface"], fg=p["text_muted"])
         self._dir_entry_wrap.configure(
             bg=p["inset"],
             highlightbackground=p["border"],
@@ -1533,10 +1551,13 @@ class TranslatorGUI:
     def _on_game_dir_changed(self, *_args: Any) -> None:
         if self._closing:
             return
+        if not self._suppress_hint_reset:
+            self.path_hint_var.set(self._DEFAULT_PATH_HINT)
         target = self.game_dir_var.get().strip()
         if target:
             try:
-                norm = os.path.abspath(target)
+                abs_t = os.path.abspath(target)
+                norm = os.path.dirname(abs_t) if os.path.isfile(abs_t) else abs_t
             except OSError:
                 norm = ""
             if self._translation_completed_dir and norm != self._translation_completed_dir:
@@ -1708,7 +1729,7 @@ class TranslatorGUI:
             return "log_warning"
         if stripped.startswith("✓") or "✓ " in stripped or "بنجاح" in stripped:
             return "log_success"
-        if any(tag in stripped for tag in ("[الخط]", "[قاموس]", "[أمان]", "[نسخ احتياطي]")):
+        if any(tag in stripped for tag in ("[الخط]", "[قاموس]", "[أمان]", "[نسخ احتياطي]", "[تحديد المسار]")):
             return "log_info"
         if line.startswith("  ") and (stripped.startswith("•") or stripped.startswith("-") or stripped.startswith("+")):
             return "log_muted"
@@ -1747,7 +1768,7 @@ class TranslatorGUI:
         """فتح نافذة اختيار مجلد اللعبة وتشغيل الفحص التلقائي فور الاختيار."""
         initial = self.game_dir_var.get().strip()
         chosen = filedialog.askdirectory(
-            title="اختر مجلد اللعبة الرئيسي",
+            title="اختر المجلد الرئيسي للعبة (أو أي مجلد بداخلها)",
             initialdir=initial if initial and os.path.isdir(initial) else None,
         )
         if chosen:
@@ -1805,6 +1826,8 @@ class TranslatorGUI:
 
     def _resolve_target_dir(self, game_dir: Optional[str]) -> Optional[str]:
         target = (game_dir if game_dir is not None else self.game_dir_var.get()).strip()
+        if target and os.path.isfile(target):
+            target = os.path.dirname(os.path.abspath(target))
         if not target or not os.path.isdir(target):
             self.append_log("[خطأ] يرجى تحديد مسار مجلد لعبة صالح أولاً.")
             if not self._is_busy:
@@ -1814,7 +1837,7 @@ class TranslatorGUI:
             else:
                 self.progress_text_var.set("مسار غير صالح — يرجى اختيار مجلد لعبة موجود.")
             return None
-        if game_dir is not None and self.game_dir_var.get().strip() != target:
+        if self.game_dir_var.get().strip() != target:
             self.game_dir_var.set(target)
         return target
 
@@ -2194,6 +2217,17 @@ class TranslatorGUI:
         lines.append(
             f"=== [{phase}] المحرك: {eng.engine_name} | {eng.architecture} | {eng.scripting_backend} ==="
         )
+        if getattr(eng, "resolution_kind", "direct") in ("nested", "parent") and getattr(eng, "requested_dir", ""):
+            lines.append(
+                f"[تحديد المسار] مجلد اللعبة الفعلي: {eng.game_dir} (من: {eng.requested_dir})"
+            )
+        discovered_games = getattr(eng, "discovered_game_dirs", None) or []
+        if getattr(eng, "resolution_kind", "") == "ambiguous" and discovered_games:
+            lines.append(f"[تحديد المسار] تم العثور على {len(discovered_games)} ألعاب داخل المجلد:")
+            for idx, g in enumerate(discovered_games, start=1):
+                lines.append(
+                    f"  [{idx}] {g.get('relative_path', '')} | {g.get('engine_name', '')} -> {g.get('game_dir', '')}"
+                )
         u_ver = getattr(eng, "unity_version", "")
         loc_sys = getattr(eng, "localization_systems", [])
         if u_ver or loc_sys:
@@ -2208,6 +2242,7 @@ class TranslatorGUI:
             lines.append(
                 f"المصدر المختار: {sel.relative_path} ({sel.format_name}) — الدرجة {sel.score}/100"
             )
+            lines.append(f"  • المسار الكامل: {sel.path}")
             for reason in sel.reasons:
                 lines.append(f"  • {reason}")
             if len(report.selected_files) > 1:
@@ -2215,6 +2250,16 @@ class TranslatorGUI:
                 for extra in report.selected_files[1:]:
                     lines.append(
                         f"  + {extra.relative_path} ({extra.format_name}) — {extra.score}/100"
+                    )
+                    lines.append(f"    المسار: {extra.path}")
+        if report.candidates and (report.selected_file is None or len(report.candidates) > 1):
+            selected_paths = {s.path for s in (report.selected_files or ([report.selected_file] if report.selected_file else []))}
+            other_cands = [c for c in report.candidates if c.path not in selected_paths][:5]
+            if other_cands:
+                lines.append(f"ملفات لغة مرشحة أخرى ({len(other_cands)}):")
+                for cand in other_cands:
+                    lines.append(
+                        f"  • {cand.relative_path} ({cand.format_name}) — {cand.score}/100 | {cand.path}"
                     )
         if report.stats is not None:
             st = report.stats
@@ -2244,17 +2289,199 @@ class TranslatorGUI:
             lines.append(f"[خطأ] {e}")
         return lines
 
+    def _show_game_picker_dialog(
+        self, discovered_games: List[Dict[str, str]]
+    ) -> Optional[str]:
+        """نافذة اختيار اللعبة المطلوبة عند احتواء المجلد على أكثر من لعبة."""
+        p = self._palette
+        ui = self._ui_font
+        dlg = tk.Toplevel(self.root)
+        dlg.title("اختر اللعبة المطلوبة")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.configure(bg=p["bg"])
+        apply_windows_titlebar_theme(dlg, bool(p.get("is_dark", True)))
+
+        result: Dict[str, Optional[str]] = {"chosen": None}
+
+        body = tk.Frame(dlg, bg=p["bg"], padx=self._s(16), pady=self._s(14))
+        body.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            body,
+            text=f"تم العثور على {len(discovered_games)} ألعاب داخل المجلد المحدد:",
+            bg=p["bg"],
+            fg=p["text"],
+            font=(ui, 10, "bold"),
+            anchor="e",
+            justify=tk.RIGHT,
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        tk.Label(
+            body,
+            text="اختر اللعبة التي تريد فحصها وتعريبها للمتابعة بأمان:",
+            bg=p["bg"],
+            fg=p["text_muted"],
+            font=(ui, 9),
+            anchor="e",
+            justify=tk.RIGHT,
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        list_frame = tk.Frame(
+            body,
+            bg=p["surface"],
+            highlightthickness=1,
+            highlightbackground=p["border"],
+            padx=self._s(6),
+            pady=self._s(6),
+        )
+        list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
+
+        listbox = tk.Listbox(
+            list_frame,
+            width=64,
+            height=min(10, max(4, len(discovered_games))),
+            bg=p["surface"],
+            fg=p["text"],
+            selectbackground=p["primary"],
+            selectforeground=p["on_primary"],
+            font=(ui, 9),
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            activestyle="none",
+        )
+        listbox.pack(fill=tk.BOTH, expand=True)
+
+        for idx, g in enumerate(discovered_games, start=1):
+            rel_p = g.get("relative_path") or g.get("game_dir") or ""
+            eng_name = g.get("engine_name") or ""
+            arch = g.get("architecture") or ""
+            label = f"{idx}. {rel_p}  —  {eng_name} ({arch})"
+            listbox.insert(tk.END, label)
+        if discovered_games:
+            listbox.selection_set(0)
+
+        def _on_select() -> None:
+            sel = listbox.curselection()
+            if not sel:
+                return
+            idx = int(sel[0])
+            if 0 <= idx < len(discovered_games):
+                result["chosen"] = discovered_games[idx].get("game_dir")
+            dlg.destroy()
+
+        def _on_cancel() -> None:
+            result["chosen"] = None
+            dlg.destroy()
+
+        listbox.bind("<Double-Button-1>", lambda _e: _on_select())
+
+        btns = tk.Frame(body, bg=p["bg"])
+        btns.pack(fill=tk.X)
+
+        select_btn = ThemedButton(
+            btns,
+            text="اختيار اللعبة",
+            command=_on_select,
+            variant="primary",
+            palette=p,
+            font=(ui, 9, "bold"),
+            padx=14,
+            pady=6,
+        )
+        select_btn.pack(side=tk.RIGHT)
+
+        cancel_btn = ThemedButton(
+            btns,
+            text="إلغاء",
+            command=_on_cancel,
+            variant="secondary",
+            palette=p,
+            font=(ui, 9),
+            padx=14,
+            pady=6,
+        )
+        cancel_btn.pack(side=tk.LEFT)
+
+        dlg._dialog_widgets = {  # type: ignore[attr-defined]
+            "listbox": listbox,
+            "select_btn": select_btn,
+            "cancel_btn": cancel_btn,
+        }
+        self._last_game_picker_dialog = dlg
+
+        dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
+        dlg.bind("<Escape>", lambda _e: _on_cancel())
+        dlg.bind("<Return>", lambda _e: _on_select())
+        dlg.update_idletasks()
+        try:
+            rx = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dlg.winfo_width()) // 2)
+            ry = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dlg.winfo_height()) // 2)
+            dlg.geometry(f"+{rx}+{ry}")
+        except Exception:
+            pass
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        dlg.focus_set()
+        self.root.wait_window(dlg)
+        return result["chosen"]
+
+    def _prompt_ambiguous_game_selection(self, report: PipelineReport) -> Optional[str]:
+        """استدعاء نافذة اختيار اللعبة إذا عُثر على عدة ألعاب في المجلد."""
+        eng = getattr(report, "engine", None)
+        if eng is None or getattr(eng, "resolution_kind", "") != "ambiguous":
+            return None
+        discovered = getattr(eng, "discovered_game_dirs", None) or []
+        if not discovered:
+            return None
+        return self._show_game_picker_dialog(discovered)
+
     def _apply_scan_completion(self, report: PipelineReport, target: str) -> None:
         self.last_report = report
+        eng = getattr(report, "engine", None)
+        effective_dir = (eng.game_dir or target) if eng else target
+
+        if eng and eng.supported and effective_dir and os.path.isdir(effective_dir):
+            try:
+                is_diff = os.path.normcase(os.path.abspath(effective_dir)) != os.path.normcase(
+                    os.path.abspath(target)
+                )
+            except OSError:
+                is_diff = effective_dir != target
+            if is_diff:
+                self._suppress_hint_reset = True
+                try:
+                    self.game_dir_var.set(effective_dir)
+                finally:
+                    self._suppress_hint_reset = False
+                self.path_hint_var.set(
+                    f"✓ تم تحديد مجلد اللعبة الفعلي تلقائياً: {effective_dir}"
+                )
+                self.append_log(
+                    f"[تحديد المسار] تم اكتشاف مجلد اللعبة الفعلي تلقائياً: {effective_dir}"
+                )
+            elif report.selected_file is not None:
+                self.path_hint_var.set(
+                    f"✓ موقع ملف اللغة: {report.selected_file.relative_path}"
+                )
+        elif eng and getattr(eng, "resolution_kind", "") == "ambiguous":
+            self.path_hint_var.set(
+                "تم العثور على أكثر من لعبة داخل هذا المجلد — اختر مجلد اللعبة المطلوبة."
+            )
+
         self._update_info_from_report(report)
 
         for ln in self._format_report_log_lines(report, "فحص"):
             self.append_log(ln)
 
-        if BackupManager.get_backup_summary(target).get("has_backup"):
-            self.append_log(
-                "[نسخ احتياطي] توجد نسخة احتياطية محفوظة في المجلد — يمكنك استرجاع الأصل (Rollback) أو إعادة الترجمة بأمان."
-            )
+        if effective_dir and os.path.isdir(effective_dir):
+            if BackupManager.get_backup_summary(effective_dir).get("has_backup"):
+                self.append_log(
+                    "[نسخ احتياطي] توجد نسخة احتياطية محفوظة في المجلد — يمكنك استرجاع الأصل (Rollback) أو إعادة الترجمة بأمان."
+                )
 
         if report.success and report.selected_file is not None:
             self._set_activity_status(
@@ -2970,10 +3197,24 @@ class TranslatorGUI:
                     self._set_busy(False)
                     report, target, prompt_backup = item[1], item[2], item[3]
                     self._apply_scan_completion(report, target)
-                    if prompt_backup:
-                        if not self.prompt_interrupted_session_if_present(target):
+                    effective_dir = (
+                        (report.engine.game_dir or target)
+                        if getattr(report, "engine", None)
+                        else target
+                    )
+                    if (
+                        getattr(report, "engine", None) is not None
+                        and getattr(report.engine, "resolution_kind", "") == "ambiguous"
+                        and getattr(report.engine, "discovered_game_dirs", None)
+                    ):
+                        chosen_dir = self._prompt_ambiguous_game_selection(report)
+                        if chosen_dir:
+                            self.game_dir_var.set(chosen_dir)
+                            self.start_scan_async(chosen_dir, prompt_backup=True)
+                    elif prompt_backup and effective_dir:
+                        if not self.prompt_interrupted_session_if_present(effective_dir):
                             self.prompt_backup_decision_if_present(
-                                target, async_rollback=True
+                                effective_dir, async_rollback=True
                             )
                 elif kind == "rollback_done":
                     pending_status = None
