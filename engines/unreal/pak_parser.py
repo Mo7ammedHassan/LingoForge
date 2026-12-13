@@ -595,16 +595,43 @@ def is_oodle_available(container_path: str = "") -> bool:
     return _get_ooz_module() is not None
 
 
-def _find_oodle_dll(pak_path: str) -> Optional[str]:
-    """البحث عن مكتبة oo2core_*_win64.dll أو win32.dll في مجلد اللعبة أو مجلدات الأداة لفك ضغط Oodle."""
-    if not pak_path:
-        return None
-    pak_dir = os.path.normcase(os.path.dirname(os.path.abspath(pak_path)))
-    try:
-        dir_mtime_ns = os.stat(pak_dir).st_mtime_ns
-    except OSError:
+def _find_oodle_dll(pak_path: str, allow_game_dir: Optional[bool] = None) -> Optional[str]:
+    """البحث عن مكتبة oo2core_*_win64.dll في مجلدات الأداة الموثوقة (ومجلد اللعبة فقط عند الموافقة الصريحة)."""
+    if allow_game_dir is None:
+        allow_game = os.environ.get("LINGOFORGE_ALLOW_GAME_OODLE_DLL", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+    else:
+        allow_game = bool(allow_game_dir)
+    if pak_path:
+        pak_dir = os.path.normcase(os.path.dirname(os.path.abspath(pak_path)))
+        try:
+            dir_mtime_ns = os.stat(pak_dir).st_mtime_ns
+        except OSError:
+            dir_mtime_ns = 0
+    else:
+        pak_dir = ""
         dir_mtime_ns = 0
-    cache_key = (pak_dir, dir_mtime_ns)
+
+    translator_root = get_translator_root()
+    oodle_dir = os.path.join(translator_root, "assets", "oodle")
+    tools_dir = os.path.join(translator_root, "tools")
+
+    def _safe_dir_mtime(p: str) -> int:
+        try:
+            return os.stat(p).st_mtime_ns
+        except OSError:
+            return 0
+
+    cache_key = (
+        pak_dir,
+        dir_mtime_ns,
+        allow_game,
+        _safe_dir_mtime(oodle_dir),
+        _safe_dir_mtime(tools_dir),
+    )
     with _OODLE_PATH_CACHE_LOCK:
         if cache_key in _OODLE_PATH_CACHE:
             _OODLE_PATH_CACHE.move_to_end(cache_key)
@@ -622,15 +649,6 @@ def _find_oodle_dll(pak_path: str) -> Optional[str]:
     arch_tok = "win64" if is_64 else "win32"
     arch_dir = "Win64" if is_64 else "Win32"
 
-    cur = os.path.dirname(os.path.abspath(pak_path))
-    roots: List[str] = []
-    for _ in range(5):
-        roots.append(cur)
-        parent = os.path.dirname(cur)
-        if not parent or parent == cur:
-            break
-        cur = parent
-
     probe_dirs: List[str] = []
     seen_dirs: set = set()
 
@@ -640,31 +658,40 @@ def _find_oodle_dll(pak_path: str) -> Optional[str]:
             seen_dirs.add(norm)
             probe_dirs.append(p)
 
-    temp_norm = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
-    for idx, root in reversed(list(enumerate(roots))):
-        for rel_dir in (
-            "",
-            os.path.join("Engine", "Binaries", "ThirdParty", "Oodle", arch_dir),
-            os.path.join("Engine", "Binaries", arch_dir),
-        ):
-            _add_probe(os.path.join(root, rel_dir) if rel_dir else root)
-        norm_root = os.path.normcase(os.path.abspath(root))
-        is_drive_root = os.path.dirname(norm_root) == norm_root
-        looks_like_game_root = os.path.isdir(os.path.join(root, "Engine")) or idx <= 3
-        if looks_like_game_root and not is_drive_root and norm_root != temp_norm:
-            try:
-                for sub in sorted(os.listdir(root)):
-                    if sub.lower() in (".arabic_translator", ".git", "__pycache__", "saved", "intermediate"):
-                        continue
-                    sub_path = os.path.join(root, sub)
-                    if os.path.isdir(sub_path):
-                        _add_probe(os.path.join(sub_path, "Binaries", arch_dir))
-            except OSError:
-                pass
+    _add_probe(oodle_dir)
+    _add_probe(tools_dir)
 
-    translator_root = get_translator_root()
-    _add_probe(os.path.join(translator_root, "assets", "oodle"))
-    _add_probe(os.path.join(translator_root, "tools"))
+    if allow_game and pak_path:
+        cur = os.path.dirname(os.path.abspath(pak_path))
+        roots: List[str] = []
+        for _ in range(5):
+            roots.append(cur)
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur:
+                break
+            cur = parent
+
+        temp_norm = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+        for idx, root in reversed(list(enumerate(roots))):
+            for rel_dir in (
+                "",
+                os.path.join("Engine", "Binaries", "ThirdParty", "Oodle", arch_dir),
+                os.path.join("Engine", "Binaries", arch_dir),
+            ):
+                _add_probe(os.path.join(root, rel_dir) if rel_dir else root)
+            norm_root = os.path.normcase(os.path.abspath(root))
+            is_drive_root = os.path.dirname(norm_root) == norm_root
+            looks_like_game_root = os.path.isdir(os.path.join(root, "Engine")) or idx <= 3
+            if looks_like_game_root and not is_drive_root and norm_root != temp_norm:
+                try:
+                    for sub in sorted(os.listdir(root)):
+                        if sub.lower() in (".arabic_translator", ".git", "__pycache__", "saved", "intermediate"):
+                            continue
+                        sub_path = os.path.join(root, sub)
+                        if os.path.isdir(sub_path):
+                            _add_probe(os.path.join(sub_path, "Binaries", arch_dir))
+                except OSError:
+                    pass
 
     def _oodle_ver_key(fname: str) -> Tuple[int, str]:
         m = _OODLE_VER_RE.search(fname)
@@ -783,23 +810,13 @@ def _try_zstd_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -
         except Exception:
             pass
 
-    # البحث عن zstd.dll / libzstd.dll في مجلدات اللعبة والأداة
-    probe_dirs: List[str] = []
-    if pak_path:
-        cur = os.path.dirname(os.path.abspath(pak_path))
-        for _ in range(4):
-            probe_dirs.append(cur)
-            probe_dirs.append(os.path.join(cur, "Engine", "Binaries", "ThirdParty", "zstd", "Win64"))
-            probe_dirs.append(os.path.join(cur, "Engine", "Binaries", "Win64"))
-            parent = os.path.dirname(cur)
-            if not parent or parent == cur:
-                break
-            cur = parent
+    # البحث عن zstd.dll / libzstd.dll في مجلدات الأداة الموثوقة فقط (دون تحميل أي DLL من مجلد اللعبة غير الموثوق)
     translator_root = get_translator_root()
-    probe_dirs.extend([
+    probe_dirs: List[str] = [
         os.path.join(translator_root, "assets", "zstd"),
         os.path.join(translator_root, "tools"),
-    ])
+        r"C:\Program Files\Git\mingw64\bin",
+    ]
     for pd in probe_dirs:
         if not os.path.isdir(pd):
             continue

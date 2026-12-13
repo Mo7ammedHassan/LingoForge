@@ -2,7 +2,7 @@
 
 > **Audit Date:** 2026-12-03 / 2026-12-13  
 > **Project Root:** `c:\Users\asus\OneDrive\Desktop\tr\translator`  
-> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**291 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`, and `Batch8SecurityAndHardeningTests`)
+> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**296 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`, `Batch8SecurityAndHardeningTests`, and `Batch9NativeRuntimeSecurityOpsTests`)
 
 ---
 
@@ -394,66 +394,28 @@ Read this section before picking up any issue from this backlog:
   - **Fix Applied:** Added `_PROLOG_BEFORE_DOCTYPE_RE` and `prolog_before_doctype` preservation in `XmlFormatHandler` so leading XML comments/PIs and `<!DOCTYPE ...>` both survive round-trip saves; added `arabic_ue_font.log` cleanup in `BackupManager.rollback()` (both root and beside removed `arabic_ue_font.ini`); widened `toc_header_size` cap to `1024` in both `iostore_parser.py` and `pak_parser.py` (`parse_utoc_header`) and removed dead `register_game_aes_key(..., None)` in `iostore_parser.py`.
   - **Verification:** `Batch8SecurityAndHardeningTests.test_core26_xml_comment_before_doctype_ue_log_cleanup_and_iostore_header`.
 
+- [x] **UNREAL-21 — `AllocNearRelayPage` downward ASLR search bug + `DeferredInitThreadProc` startup race & cross-cacheline patch (`injectors/unreal_runtime/unreal_font_proxy.cpp`, `injectors/unreal_runtime/x64/{version,winhttp,dwmapi}.dll`)** `[High]`
+  - **Fix Applied:** Added `ComputeDownwardRelayCandidate()` clamping downward `MEM_FREE` candidates near `min(probe, reg_end - 4096)` inside `[reg_start, reg_end]` (with `min_aligned` fallback), switched 4-byte `E8/E9` displacement patching to `PatchRel32AtomicSafe()` (aligned `InterlockedExchange` / QWORD `InterlockedCompareExchange64` avoiding `#AC` split-locks), elevated `DeferredInitThreadProc` thread priority via `THREAD_PRIORITY_HIGHEST` while preserving Loader-Lock-safe thread initialization, and rebuilt `x64/version.dll`, `winhttp.dll`, and `dwmapi.dll` via `build_proxies.py`.
+  - **Verification:** `Batch9NativeRuntimeSecurityOpsTests.test_unreal21_downward_aslr_clamp_atomic_patch_and_rebuilt_proxies` (real `cl.exe` C++ harness) + `Batch4UnrealProxyHardeningTests`.
+
+- [x] **UNITY-12 — Uncaught exceptions across C++ boundary in IL2CPP `MethodInfo` hooks + unconditional `WndProc` unhook (`injectors/unity_runtime/ArabicRuntimeInjector.cs`)** `[High]`
+  - **Fix Applied:** Added `VirtualQuery`-backed `IsExecutableCodePointer()` validation on offset-`0x00` `MethodInfo` pointers before hooking (gracefully falling back to `WndProc` on shifted layouts), wrapped `HookedStaticVoidMethod`, `HookedStaticOneArgMethod`, and `HookedWndProc` in outer `try/catch` guards across the C++ ABI boundary, and verified `GetWindowLongPtr64`/`GetWindowLong32 == _hookPtr` before restoring `_origWndProc` in `MonoWndProcBootstrap`.
+  - **Verification:** `Batch9NativeRuntimeSecurityOpsTests.test_unity12_il2cpp_native_exception_guards_executable_check_and_conditional_wndproc_unhook` (real `csc.exe` IL2CPP compilation).
+
+- [x] **RPGM-04 — MV `YEP_MessageCore` `checkWordWrap` infinite freeze on oversized words & multi-column `drawTextEx` overlap (`injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js`)** `[High]`
+  - **Fix Applied:** Guarded `checkWordWrap` wrapping with `hasLineContent` (`textState.x < bounds.rightX` in RTL / `textState.x > bounds.minX` in LTR) so oversized single words draw without spinning in an infinite loop, and bounded `drawTextEx` RTL `rightX` (`arabicRightBound`) to the active column width when `maxCols() > 1`.
+  - **Verification:** `Batch9NativeRuntimeSecurityOpsTests.test_rpgm04_wordwrap_oversized_word_no_freeze_and_multicolumn_drawtextex` (real Node.js execution) + `Batch6bGodotRpgmCrossHardeningTests`.
+
+- [x] **SEC-03 — Arbitrary DLL loading from untrusted game folders & unqualified CWD/PATH DLL search during read-only `scan` (`engines/unreal/pak_parser.py`, `engines/godot/gdscript_parser.py`)** `[High]`
+  - **Fix Applied:** Removed untrusted game-dir/parent-dir `libzstd.dll`/`zstd.dll` loading from `pak_parser.py` and removed unqualified CWD/PATH DLL names (`"libzstd.dll"`, `"zstd.dll"`) from `gdscript_parser.py` `_get_gdc_zstd_funcs()`; restricted game-dir `oo2core_*.dll` probing in `_find_oodle_dll()` behind explicit opt-in (`allow_game_dir=True` or `LINGOFORGE_ALLOW_GAME_OODLE_DLL=1`) while keeping trusted `assets/oodle/` and `tools/` active.
+  - **Verification:** `Batch9NativeRuntimeSecurityOpsTests.test_sec03_untrusted_game_dir_dll_and_unqualified_zstd_blocked`.
+
+- [x] **OPS-03 — Windows `GameProcessLock` PID-reuse permanent lock & deep `MAX_PATH` (260-char) overflow (`core/backup.py`)** `[Medium]`
+  - **Fix Applied:** Recorded Win32 `GetProcessTimes` (`proc_start_time`) in `process.lock` and added `_is_lock_owner_alive()` with `GetTickCount64()` boot-time comparison and process creation-time matching to reclaim stale locks across PID reuse or reboot (`ERROR_ACCESS_DENIED`), plus `_win_long_path()` (`\\?\` prefixing at >= 240 chars) across atomic write/copy/backup/rollback operations.
+  - **Verification:** `Batch9NativeRuntimeSecurityOpsTests.test_ops03_process_lock_pid_reuse_pre_reboot_and_long_path_backup`.
+
 ---
 
 ## 2. Open Issues by Subsystem
 
-### A. Core, Pipeline, GUI, Translator & Formats
-
-> *All 26 Core, Pipeline, GUI, Cache, Glossary & Formats issues (`CORE-01` .. `CORE-26`) have been resolved and verified in Section 1.*
-
----
-
-### B. Unreal Engine & Native C++ Runtime Proxy
-
-> *`UNREAL-01` .. `UNREAL-20` are resolved and verified in Section 1 (`Batch3UnrealHardeningTests`, `Batch4UnrealProxyHardeningTests`). One newly audited issue (`UNREAL-21`) is open below for Batch 9.*
-
-- [ ] **UNREAL-21 — `AllocNearRelayPage` downward ASLR search bug + `DeferredInitThreadProc` startup race & cross-cacheline patch (`injectors/unreal_runtime/unreal_font_proxy.cpp:1928-1943, 2150-2182`)** `[High · Batch 9]`
-  - **Root Cause:** When downward `VirtualQuery` encounters a large `MEM_FREE` block starting gigabytes below `exe_base` (common with Windows High-Entropy ASLR), `AllocNearRelayPage` tests `InRel32Range(reg_start)` instead of clamping near `min(probe, reg_end - gran)` and aborts immediately (`break`), causing font injection to fail silently. Additionally, `DeferredInitThreadProc` races Slate's initial font load on fast SSDs and patches 4-byte `E8/E9` displacements non-atomically across cache lines.
-  - **Suggested Fix:** Clamp downward probe candidates to `min(probe, reg_end - gran)` inside `[reg_start, reg_end]`, rebuild `version.dll`/`winhttp.dll`/`dwmapi.dll` via `build_proxies.py`, and re-verify with the C++ test harness.
-
----
-
-### C. Unity Engine & C# Runtime Injector
-
-> *`UNITY-01` .. `UNITY-11` are resolved and verified in Section 1 (`UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `HollowKnightAndLegacyTmpRegressionTests`). One newly audited issue (`UNITY-12`) is open below for Batch 9.*
-
-- [ ] **UNITY-12 — Uncaught exceptions across C++ boundary in IL2CPP `MethodInfo` hooks + unconditional `WndProc` unhook (`injectors/unity_runtime/ArabicRuntimeInjector.cs:325-329, 10257-10325`)** `[High · Batch 9]`
-  - **Root Cause:** `HookedStaticVoidMethod` and `HookedStaticOneArgMethod` are invoked directly from native C++ (`UnityPlayer.dll`) without outer `try/catch`, so any exception crashes the game; direct `0x00` `MethodInfo` pointer assumptions are fragile on Unity 6.x / IL2CPP v31+; `MonoWndProcBootstrap` restores `_origWndProc` unconditionally without checking `GetWindowLongPtr == hookPtr`, risking breaking Steam/Discord overlays hooked after it.
-  - **Suggested Fix:** Guard native-invoked hook callbacks with `try/catch` and verify current `GWLP_WNDPROC` matches `hookPtr` before restoring `_origWndProc`.
-
----
-
-### D. Godot Engine
-
-*All 5 audited Godot Engine issues (`GODOT-01` .. `GODOT-05`) have been resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`).*
-
----
-
-### E. Ren'Py Engine
-
-*All 9 audited & discovered Ren'Py Engine issues (`RENPY-01` .. `RENPY-09`) have been resolved and verified in Section 1 (`RenPySupportTests`).*
-
----
-
-### F. RPG Maker MV / MZ
-
-> *`RPGM-01` .. `RPGM-03` are resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch6bGodotRpgmCrossHardeningTests`). One newly audited issue (`RPGM-04`) is open below for Batch 9.*
-
-- [ ] **RPGM-04 — MV `YEP_MessageCore` `checkWordWrap` infinite freeze on oversized words & multi-column `drawTextEx` overlap (`injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js:231, 252-272, 304-316`)** `[High · Batch 9]`
-  - **Root Cause:** When a single word/URL exceeds the box width and `checkWordWrap` returns `true` at the start of a line, `processNormalCharacter` calls `processNewLine`, restores `textState.index = savedIdx`, and returns without advancing, creating an infinite loop that freezes the game; `drawTextEx` also sets `arabicRightX = win.contentsWidth()`, overlapping columns in multi-column windows.
-  - **Suggested Fix:** Only honor `shouldWrap` when the cursor has already advanced past the start of the line (`x < rightX` in RTL / `x > minX` in LTR), and respect column rects in `drawTextEx`.
-
----
-
-### G. Cross-Engine, Security, Packaging & Repo Hygiene
-
-> *`CROSS-01` .. `CROSS-04`, `OPS-01`, `OPS-02`, `SEC-01`, and `SEC-02` are resolved and verified in Section 1 (`RenPySupportTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`, `Batch8SecurityAndHardeningTests`). Two newly audited Security & Ops issues (`SEC-03`, `OPS-03`) are open below for Batch 9.*
-
-- [ ] **SEC-03 — Arbitrary DLL loading from untrusted game folders & unqualified CWD/PATH DLL search during read-only `scan` (`engines/unreal/pak_parser.py:598-735, 786-834`, `engines/godot/gdscript_parser.py:368-371`)** `[High · Batch 9]`
-  - **Root Cause:** Scanning an untrusted game probes and loads `oo2core_*.dll` / `libzstd.dll` / `zstd.dll` directly from the game directory and parent folders via `ctypes.WinDLL`/`CDLL` (executing `DllMain`), and `gdscript_parser.py` probes unqualified `libzstd.dll`/`zstd.dll` on PATH/CWD.
-  - **Suggested Fix:** Restrict `zstd` DLL loading to stdlib/Python modules and trusted `translator/assets/zstd/`, remove unqualified PATH/CWD DLL names, and gate game-dir `oo2core_*.dll` loading behind an explicit user-consent option or `assets/oodle/`.
-
-- [ ] **OPS-03 — Windows `GameProcessLock` PID-reuse permanent lock & deep `MAX_PATH` (260-char) overflow (`core/backup.py:29-31, 60-89, 156-159, 469`)** `[Medium · Batch 9]`
-  - **Root Cause:** `_is_pid_alive` treats `ERROR_ACCESS_DENIED (5)` as alive, so after a crash + reboot if a system service reuses the stale PID, `process.lock` stays permanently locked; additionally `.arabic_translator\backups\...` + `.PID.UUID.arabic_commit.tmp` can exceed Windows 260-char `MAX_PATH` on deep OneDrive/Steam paths without `\\?\` long-path handling.
-  - **Suggested Fix:** Store process creation timestamp (`GetProcessTimes`) in `process.lock` to detect PID reuse, and apply canonical `\\?\` prefixing when paths approach 240+ chars.
+> *All 87 audited issues across Batches 1–9 (`CORE-01` .. `CORE-26`, `UNREAL-01` .. `UNREAL-21`, `UNITY-01` .. `UNITY-12`, `GODOT-01` .. `GODOT-05`, `RENPY-01` .. `RENPY-09`, `RPGM-01` .. `RPGM-04`, `CROSS-01` .. `CROSS-04`, `OPS-01` .. `OPS-03`, `SEC-01` .. `SEC-03`) are resolved and verified in Section 1.*

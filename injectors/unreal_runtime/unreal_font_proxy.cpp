@@ -1882,6 +1882,27 @@ static bool ScanFreeTypeHooksInMemory(
     return true;
 }
 
+static uintptr_t ComputeDownwardRelayCandidate(
+    uintptr_t probe,
+    uintptr_t reg_start,
+    uintptr_t reg_end,
+    uintptr_t gran)
+{
+    if (gran == 0 || reg_end <= reg_start || reg_end < 4096) return 0;
+    uintptr_t min_aligned = (reg_start + gran - 1) & ~(gran - 1);
+    if (min_aligned < reg_start) return 0;
+    uintptr_t max_addr = reg_end - 4096;
+    uintptr_t upper = (probe < max_addr) ? probe : max_addr;
+    uintptr_t aligned = upper & ~(gran - 1);
+    if (aligned >= min_aligned && aligned + 4096 <= reg_end) {
+        return aligned;
+    }
+    if (min_aligned + 4096 <= reg_end) {
+        return min_aligned;
+    }
+    return 0;
+}
+
 static void* AllocNearRelayPage(const uint8_t* exe_base, uint32_t size_of_image, const uint32_t* sites, uint32_t site_count) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -1932,9 +1953,18 @@ static void* AllocNearRelayPage(const uint8_t* exe_base, uint32_t size_of_image,
         uintptr_t reg_start = (uintptr_t)mbi.BaseAddress;
         uintptr_t reg_end = reg_start + mbi.RegionSize;
         if (mbi.State == MEM_FREE) {
-            uintptr_t aligned = (reg_start + gran - 1) & ~(gran - 1);
-            if (aligned + 4096 <= reg_end && InRel32Range(aligned)) {
+            uintptr_t aligned = ComputeDownwardRelayCandidate(probe, reg_start, reg_end, gran);
+            if (aligned != 0 && InRel32Range(aligned)) {
                 void* p = VirtualAlloc((LPVOID)aligned, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (p) return p;
+                if (aligned >= reg_start + gran && aligned > min_search + gran) {
+                    probe = aligned - gran;
+                    continue;
+                }
+            }
+            uintptr_t min_aligned = (reg_start + gran - 1) & ~(gran - 1);
+            if (min_aligned != aligned && min_aligned >= reg_start && min_aligned + 4096 <= reg_end && InRel32Range(min_aligned)) {
+                void* p = VirtualAlloc((LPVOID)min_aligned, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (p) return p;
             }
         }
@@ -1963,6 +1993,30 @@ static bool VerifySitesAgainstTarget(
         if ((uint64_t)t != (uint64_t)target_rva) return false;
     }
     return true;
+}
+
+static void PatchRel32AtomicSafe(uint8_t* patch_loc, int32_t new_rel) {
+    uintptr_t addr = reinterpret_cast<uintptr_t>(patch_loc);
+    if ((addr & 3u) == 0u) {
+        InterlockedExchange(reinterpret_cast<volatile LONG*>(patch_loc), static_cast<LONG>(new_rel));
+        return;
+    }
+    uintptr_t offset_in_qword = addr & 7u;
+    if (offset_in_qword <= 4u) {
+        volatile LONG64* qword_ptr = reinterpret_cast<volatile LONG64*>(addr & ~7ULL);
+        uint32_t shift = static_cast<uint32_t>(offset_in_qword * 8u);
+        uint64_t mask = 0xFFFFFFFFULL << shift;
+        uint64_t val = static_cast<uint64_t>(static_cast<uint32_t>(new_rel)) << shift;
+        for (;;) {
+            LONG64 old_q = *qword_ptr;
+            LONG64 new_q = static_cast<LONG64>((static_cast<uint64_t>(old_q) & ~mask) | val);
+            if (InterlockedCompareExchange64(qword_ptr, new_q, old_q) == old_q) {
+                return;
+            }
+        }
+    }
+    *(volatile int32_t*)patch_loc = new_rel;
+    MemoryBarrier();
 }
 
 static void InitializeArabicFontHook(HMODULE hSelf) {
@@ -2148,7 +2202,7 @@ static void InitializeArabicFontHook(HMODULE hSelf) {
         int32_t new_rel = (int32_t)((intptr_t)relay - (intptr_t)(exe_base + sites[i] + 5));
         DWORD old_prot = 0;
         if (VirtualProtect(patch_loc, 4, PAGE_EXECUTE_READWRITE, &old_prot)) {
-            *(int32_t*)patch_loc = new_rel;
+            PatchRel32AtomicSafe(patch_loc, new_rel);
             DWORD dummy = 0;
             VirtualProtect(patch_loc, 4, old_prot, &dummy);
             FlushInstructionCache(GetCurrentProcess(), patch_loc, 4);
@@ -2175,6 +2229,7 @@ static void InitializeArabicFontHook(HMODULE hSelf) {
 
 #ifndef PROXY_UNIT_TEST
 static DWORD WINAPI DeferredInitThreadProc(LPVOID param) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HMODULE hSelf = (HMODULE)param;
     InitOnceExecuteOnce(&g_real_dll_once, InitRealDllCallback, nullptr, nullptr);
     InitializeArabicFontHook(hSelf);

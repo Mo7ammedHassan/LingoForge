@@ -183,10 +183,16 @@
     };
 
     function getLineBounds(win, textState) {
-        var minX = (textState && typeof textState.arabicMinX === 'number') ? textState.arabicMinX : 0;
+        var minX = (textState && typeof textState.arabicMinX === 'number')
+            ? textState.arabicMinX
+            : ((textState && typeof textState.left === 'number')
+                ? textState.left
+                : (win && typeof win.newLineX === 'function' ? win.newLineX() : 0));
         var rightX = (textState && typeof textState.arabicRightX === 'number')
             ? textState.arabicRightX
-            : (win && typeof win.contentsWidth === 'function' ? win.contentsWidth() : 0);
+            : ((textState && typeof textState.arabicRightBound === 'number' && textState.arabicRightBound > minX)
+                ? textState.arabicRightBound
+                : (win && typeof win.contentsWidth === 'function' ? win.contentsWidth() : 0));
         return { minX: minX, rightX: rightX };
     }
 
@@ -228,7 +234,9 @@
                 : ((typeof textState.left === 'number' && textState.left > 0)
                     ? textState.left
                     : (typeof win.newLineX === 'function' ? win.newLineX() : 0));
-            var rightX = typeof win.contentsWidth === 'function' ? win.contentsWidth() : 0;
+            var rightX = (typeof textState.arabicRightBound === 'number' && textState.arabicRightBound > leftMargin)
+                ? textState.arabicRightBound
+                : (typeof win.contentsWidth === 'function' ? win.contentsWidth() : 0);
             textState.arabicMinX = leftMargin;
             textState.arabicRightX = rightX;
             var checkIdx = typeof lineStartIdx === 'number' ? lineStartIdx : (textState.index || 0);
@@ -249,11 +257,12 @@
             if (textState.arabicRtl === undefined && ArabicText.rtlMessages) {
                 ArabicText.setupMessageLine(this, textState, lineStartIndex(text, index));
             }
-            if (typeof this.checkWordWrap === 'function') {
+            var bounds = getLineBounds(this, textState);
+            var hasLineContent = textState.arabicRtl ? (textState.x < bounds.rightX) : (textState.x > bounds.minX);
+            if (typeof this.checkWordWrap === 'function' && hasLineContent) {
                 var shouldWrap = false;
                 if (textState.arabicRtl) {
                     var savedX = textState.x;
-                    var bounds = getLineBounds(this, textState);
                     textState.x = (bounds.rightX - savedX) + bounds.minX;
                     shouldWrap = this.checkWordWrap(textState);
                     textState.x = savedX;
@@ -302,6 +311,23 @@
                     this.resetFontSettings();
                 }
                 var textState = { index: 0, x: x, y: y, left: x, arabicKeepLeft: true };
+                if (typeof this.maxCols === 'function' && this.maxCols() > 1) {
+                    var cols = this.maxCols();
+                    var cw = typeof this.contentsWidth === 'function' ? this.contentsWidth() : 0;
+                    var sp = typeof this.spacing === 'function' ? this.spacing() : 0;
+                    var colW = typeof this.itemWidth === 'function'
+                        ? this.itemWidth()
+                        : (sp > 0 ? Math.max(1, Math.floor((cw + sp) / cols) - sp) : Math.floor(cw / cols));
+                    var colStep = colW + sp;
+                    if (colW > 0 && colStep > 0) {
+                        var colIdx = Math.max(0, Math.min(cols - 1, Math.floor(Math.max(0, x) / colStep)));
+                        var colRight = colIdx * colStep + colW;
+                        var candidateRight = cw > 0 ? Math.min(cw, colRight) : colRight;
+                        if (candidateRight > x) {
+                            textState.arabicRightBound = candidateRight;
+                        }
+                    }
+                }
                 textState.text = converted;
                 textState.height = typeof this.calcTextHeight === 'function'
                     ? this.calcTextHeight(textState, false)
@@ -311,7 +337,7 @@
                     this.processCharacter(textState);
                 }
                 if (typeof textState.arabicMaxWidth === 'number') {
-                    return textState.arabicMaxWidth;
+                    return Math.max(textState.arabicMaxWidth, Math.max(0, textState.x - x));
                 }
                 return textState.x - x;
             };

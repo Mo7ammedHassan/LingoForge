@@ -365,7 +365,6 @@ def _get_gdc_zstd_funcs():
                     dp = os.path.join(pd, dll_name)
                     if os.path.isfile(dp):
                         probe_paths.append(dp)
-        probe_paths.extend(["libzstd.dll", "zstd.dll"])
         for dp in probe_paths:
             try:
                 lib = ctypes.CDLL(dp)

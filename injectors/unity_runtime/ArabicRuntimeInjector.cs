@@ -184,6 +184,12 @@ namespace ArabicTranslatorRuntime
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
 
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+        private static extern IntPtr GetWindowLong32(IntPtr hWnd, int nIndex);
+
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
         private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
@@ -209,6 +215,7 @@ namespace ArabicTranslatorRuntime
         private static WndProcDelegate _pinnedWndProc;
         private static IntPtr _hwnd;
         private static IntPtr _origWndProc;
+        private static IntPtr _hookPtr;
 
         public static void EnsureStarted(Action tickCallback, Action<string> log)
         {
@@ -261,6 +268,15 @@ namespace ArabicTranslatorRuntime
                 _pinnedWndProc = new WndProcDelegate(HookedWndProc);
             }
             IntPtr hookPtr = Marshal.GetFunctionPointerForDelegate(_pinnedWndProc);
+            IntPtr curPrev = IntPtr.Size == 8
+                ? GetWindowLongPtr64(hwnd, -4)
+                : GetWindowLong32(hwnd, -4);
+            _hwnd = hwnd;
+            _hookPtr = hookPtr;
+            if (curPrev != IntPtr.Zero)
+            {
+                _origWndProc = curPrev;
+            }
             IntPtr prev = IntPtr.Size == 8
                 ? SetWindowLongPtr64(hwnd, -4, hookPtr)
                 : SetWindowLong32(hwnd, -4, hookPtr);
@@ -268,7 +284,6 @@ namespace ArabicTranslatorRuntime
             {
                 return;
             }
-            _hwnd = hwnd;
             _origWndProc = prev;
             if (_log != null)
             {
@@ -320,17 +335,27 @@ namespace ArabicTranslatorRuntime
                         }
                         if (ArabicFontInjector.IsRunnerActive && _origWndProc != IntPtr.Zero && Interlocked.Exchange(ref _unhooked, 1) == 0)
                         {
-                            if (IntPtr.Size == 8)
+                            IntPtr currentProc = IntPtr.Size == 8
+                                ? GetWindowLongPtr64(_hwnd, -4)
+                                : GetWindowLong32(_hwnd, -4);
+                            if (_hookPtr != IntPtr.Zero && currentProc == _hookPtr)
                             {
-                                SetWindowLongPtr64(_hwnd, -4, _origWndProc);
+                                if (IntPtr.Size == 8)
+                                {
+                                    SetWindowLongPtr64(_hwnd, -4, _origWndProc);
+                                }
+                                else
+                                {
+                                    SetWindowLong32(_hwnd, -4, _origWndProc);
+                                }
+                                if (_log != null)
+                                {
+                                    _log("Unity 4.x runner initialized via WndProc hook; restored original WndProc.");
+                                }
                             }
-                            else
+                            else if (_log != null)
                             {
-                                SetWindowLong32(_hwnd, -4, _origWndProc);
-                            }
-                            if (_log != null)
-                            {
-                                _log("Unity 4.x runner initialized via WndProc hook; restored original WndProc.");
+                                _log("Unity 4.x runner skipped WndProc unhook because another hook is chained on top.");
                             }
                         }
                     }
@@ -344,7 +369,14 @@ namespace ArabicTranslatorRuntime
                 }
                 return IntPtr.Zero;
             }
-            return CallWindowProcW(_origWndProc, hWnd, msg, wParam, lParam);
+            try
+            {
+                return CallWindowProcW(_origWndProc, hWnd, msg, wParam, lParam);
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
         }
     }
 
@@ -9353,8 +9385,23 @@ namespace ArabicTranslatorRuntime
         [DllImport("kernel32.dll", EntryPoint = "GetProcAddress", CharSet = CharSet.Ansi)]
         private static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MEMORY_BASIC_INFORMATION
+        {
+            public IntPtr BaseAddress;
+            public IntPtr AllocationBase;
+            public uint AllocationProtect;
+            public IntPtr RegionSize;
+            public uint State;
+            public uint Protect;
+            public uint Type;
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern UIntPtr VirtualQuery(IntPtr lpAddress, out MEMORY_BASIC_INFORMATION lpBuffer, UIntPtr dwLength);
 
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentProcessId();
@@ -10227,6 +10274,40 @@ namespace ArabicTranslatorRuntime
             }
         }
 
+        private static bool IsExecutableCodePointer(IntPtr ptr)
+        {
+            if (ptr == IntPtr.Zero)
+            {
+                return false;
+            }
+            try
+            {
+                MEMORY_BASIC_INFORMATION mbi;
+                UIntPtr queried = VirtualQuery(
+                    ptr,
+                    out mbi,
+                    (UIntPtr)(uint)Marshal.SizeOf(typeof(MEMORY_BASIC_INFORMATION))
+                );
+                if (queried == UIntPtr.Zero)
+                {
+                    return false;
+                }
+                if (mbi.State != 0x1000u)
+                {
+                    return false;
+                }
+                if ((mbi.Protect & 0x101u) != 0u)
+                {
+                    return false;
+                }
+                return (mbi.Protect & 0xF0u) != 0u;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool TryInstallMethodInfoHook(Action<string> log)
         {
             string[][] targets = new string[][]
@@ -10255,7 +10336,7 @@ namespace ArabicTranslatorRuntime
                 }
 
                 IntPtr origPtr = Marshal.ReadIntPtr(methodInfo);
-                if (origPtr == IntPtr.Zero)
+                if (!IsExecutableCodePointer(origPtr))
                 {
                     continue;
                 }
@@ -10306,22 +10387,46 @@ namespace ArabicTranslatorRuntime
 
         private static void HookedStaticVoidMethod(IntPtr methodInfo)
         {
-            if (_origStaticVoidDelegate != null)
+            try
             {
-                _origStaticVoidDelegate(methodInfo);
+                if (_origStaticVoidDelegate != null)
+                {
+                    _origStaticVoidDelegate(methodInfo);
+                }
             }
-            _mainThreadHookFired = true;
-            InvokeThrottledMainThreadCallback();
+            catch
+            {
+            }
+            try
+            {
+                _mainThreadHookFired = true;
+                InvokeThrottledMainThreadCallback();
+            }
+            catch
+            {
+            }
         }
 
         private static void HookedStaticOneArgMethod(IntPtr arg0, IntPtr methodInfo)
         {
-            if (_origStaticOneArgDelegate != null)
+            try
             {
-                _origStaticOneArgDelegate(arg0, methodInfo);
+                if (_origStaticOneArgDelegate != null)
+                {
+                    _origStaticOneArgDelegate(arg0, methodInfo);
+                }
             }
-            _mainThreadHookFired = true;
-            InvokeThrottledMainThreadCallback();
+            catch
+            {
+            }
+            try
+            {
+                _mainThreadHookFired = true;
+                InvokeThrottledMainThreadCallback();
+            }
+            catch
+            {
+            }
         }
 
         private static bool TryInstallWndProcHook(Action<string> log)
@@ -10334,6 +10439,7 @@ namespace ArabicTranslatorRuntime
 
             _pinnedWndProcHook = new WndProcDelegate(HookedWndProc);
             IntPtr hookPtr = Marshal.GetFunctionPointerForDelegate(_pinnedWndProcHook);
+            _gameWindowHwnd = hwnd;
             IntPtr prev = IntPtr.Size == 8
                 ? SetWindowLongPtr64(hwnd, -4, hookPtr)
                 : SetWindowLong32(hwnd, -4, hookPtr);
@@ -10342,7 +10448,6 @@ namespace ArabicTranslatorRuntime
                 return false;
             }
 
-            _gameWindowHwnd = hwnd;
             _origWndProc = prev;
             _mainThreadHookState = 2;
             if (log != null)
@@ -10386,15 +10491,28 @@ namespace ArabicTranslatorRuntime
         {
             if (msg == WM_ARABIC_MAIN_TICK)
             {
-                _mainThreadHookFired = true;
-                if (IsAttached && _domain != IntPtr.Zero && _threadAttach != null)
+                try
                 {
-                    _threadAttach(_domain);
+                    _mainThreadHookFired = true;
+                    if (IsAttached && _domain != IntPtr.Zero && _threadAttach != null)
+                    {
+                        _threadAttach(_domain);
+                    }
+                    InvokeThrottledMainThreadCallback();
                 }
-                InvokeThrottledMainThreadCallback();
+                catch
+                {
+                }
                 return IntPtr.Zero;
             }
-            return CallWindowProcW(_origWndProc, hWnd, msg, wParam, lParam);
+            try
+            {
+                return CallWindowProcW(_origWndProc, hWnd, msg, wParam, lParam);
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
         }
 
         private static void InvokeThrottledMainThreadCallback()
