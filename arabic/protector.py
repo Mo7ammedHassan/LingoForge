@@ -83,7 +83,7 @@ def _compile_combined_placeholder_re(extra_pattern: str, extra_flags: int = 0) -
 
 def mask_line(line: str, extra_re: Optional[re.Pattern] = None) -> MaskedLine:
     """استخراج المسافات الطرفية واستبدال المتغيرات والوسوم برموز [[[i]]]."""
-    m = re.match(r"^(\s*)(.*?)(\s*)$", line)
+    m = re.match(r"^(\s*)(.*?)(\s*)$", line, re.DOTALL)
     lead_ws, core, trail_ws = m.group(1), m.group(2), m.group(3)
     placeholders: List[str] = []
 
@@ -109,7 +109,7 @@ def _normalize_corrupted_tokens(
     cleaned = strip_directional_marks(text)
 
     token_pat = re.compile(
-        r"([\[【]+(?:\s*[\[【]+)*)\s*([0-9\u0660-\u0669\u06F0-\u06F9]+)\s*((?:\]|\】)+(?:\s*(?:\]|\】)+)*)"
+        r"([\[【](?:\s*[\[【])*)\s*([0-9\u0660-\u0669\u06F0-\u06F9]+)\s*((?:\]|\】)(?:\s*(?:\]|\】))*)"
     )
 
     strong_present: Set[int] = set()

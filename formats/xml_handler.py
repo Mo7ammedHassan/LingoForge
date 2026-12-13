@@ -39,6 +39,12 @@ _DOCTYPE_RE = re.compile(
     r"<!DOCTYPE\s+[^\s\[>]+(?:\s+[^\[>]+)?(?:\s*\[[\s\S]*?\])?\s*>",
     re.IGNORECASE,
 )
+_PROLOG_BEFORE_DOCTYPE_RE = re.compile(
+    r"^((?:\s|<!--[\s\S]*?-->|<\?[\s\S]*?\?>)*)("
+    r"<!DOCTYPE\s+[^\s\[>]+(?:\s+[^\[>]+)?(?:\s*\[[\s\S]*?\])?\s*>"
+    r")",
+    re.IGNORECASE,
+)
 _COMMENT_OR_CDATA_RE = re.compile(
     r"(<!--[\s\S]*?-->|<\?[\s\S]*?\?>)|<!\[CDATA\[([\s\S]*?)\]\]>"
 )
@@ -94,11 +100,13 @@ class XmlFormatHandler(FormatHandler):
         namespaces = _extract_namespaces(cleaned)
 
         doctype = ""
-        body_for_parse = _XML_DECL_RE.sub("", cleaned, count=1)
-        m_doc = _DOCTYPE_RE.match(body_for_parse.lstrip())
+        prolog_before_doctype = ""
+        body_for_parse = _XML_DECL_RE.sub("", cleaned, count=1).lstrip()
+        m_doc = _PROLOG_BEFORE_DOCTYPE_RE.match(body_for_parse)
         if m_doc:
-            doctype = m_doc.group(0)
-            body_for_parse = body_for_parse.lstrip()[m_doc.end() :].lstrip()
+            prolog_before_doctype = m_doc.group(1).strip()
+            doctype = m_doc.group(2)
+            body_for_parse = body_for_parse[m_doc.end() :].lstrip()
 
         cdata_items: List[str] = []
 
@@ -142,6 +150,7 @@ class XmlFormatHandler(FormatHandler):
             raw_data={
                 "root": root,
                 "has_decl": has_decl,
+                "prolog_before_doctype": prolog_before_doctype,
                 "doctype": doctype,
                 "namespaces": namespaces,
                 "cdata_paths": cdata_paths,
@@ -162,6 +171,7 @@ class XmlFormatHandler(FormatHandler):
         raw = doc.raw_data
         root_copy: ET.Element = copy.deepcopy(raw["root"])
         has_decl: bool = bool(raw.get("has_decl"))
+        prolog_before_doctype: str = str(raw.get("prolog_before_doctype") or "")
         doctype: str = str(raw.get("doctype") or "")
         namespaces: List[Tuple[str, str]] = list(raw.get("namespaces") or [])
         cdata_paths: Set[Tuple[int, str]] = set(raw.get("cdata_paths") or set())
@@ -226,6 +236,8 @@ class XmlFormatHandler(FormatHandler):
         parts: List[str] = []
         if has_decl:
             parts.append(f'<?xml version="1.0" encoding="{decl_enc}"?>\n')
+        if prolog_before_doctype:
+            parts.append(prolog_before_doctype + "\n")
         if doctype:
             parts.append(doctype + "\n")
         parts.append(xml_body)

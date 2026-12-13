@@ -98,17 +98,21 @@ def normalize_mod_pak_version(base_version: Optional[int]) -> int:
     return 8
 
 
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:+")
+
+
 def _normalize_internal_path(mount_point: str, dir_part: str, file_part: str = "") -> str:
     """توحيد المسار الداخلي للملف داخل الحزمة بصيغة موحدة (مثل Game/Content/...)."""
     parts: List[str] = []
     for raw in (mount_point, dir_part, file_part):
-        cleaned = raw.replace("\\", "/").strip("/")
+        _drv, no_drv = os.path.splitdrive(str(raw or ""))
+        cleaned = _DRIVE_PREFIX_RE.sub("", no_drv.replace("\\", "/")).strip("/")
         while cleaned.startswith("../"):
             cleaned = cleaned[3:]
         if cleaned and cleaned not in (".", ".."):
             parts.append(cleaned)
     joined = "/".join(parts)
-    # إزالة أية أجزاء ../ متبقية بعد الدمج
+    # إزالة أية أجزاء ../ متبقية أو أحرف أقراص بعد الدمج
     norm_segs: List[str] = []
     for seg in joined.split("/"):
         if not seg or seg == ".":
@@ -116,6 +120,8 @@ def _normalize_internal_path(mount_point: str, dir_part: str, file_part: str = "
         if seg == "..":
             if norm_segs:
                 norm_segs.pop()
+            continue
+        if ":" in seg:
             continue
         norm_segs.append(seg)
     return "/".join(norm_segs)
@@ -681,9 +687,12 @@ def _find_oodle_dll(pak_path: str) -> Optional[str]:
     return _store_oodle_cache(None)
 
 
+_MAX_PAK_DECOMPRESSED_CHUNK_BYTES = 256 * 1024 * 1024
+
+
 def _try_oodle_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -> Optional[bytes]:
     """فك ضغط كتلة Oodle عبر oo2core_*.dll أولاً ثم التراجع إلى pyooz (ooz)."""
-    if expected_size <= 0 or not chunk:
+    if expected_size <= 0 or expected_size > _MAX_PAK_DECOMPRESSED_CHUNK_BYTES or not chunk:
         return None
     dll_path = _find_oodle_dll(pak_path) if pak_path else None
     if dll_path:
@@ -742,23 +751,34 @@ def _get_zstd_module():
 
 def _try_zstd_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -> Optional[bytes]:
     """فك ضغط كتلة Zstd عبر وحدة Python المتوفرة أو مكتبة libzstd.dll/zstd.dll إن وُجدت."""
-    if expected_size <= 0 or not chunk:
+    if expected_size <= 0 or expected_size > _MAX_PAK_DECOMPRESSED_CHUNK_BYTES or not chunk:
         return None
+    max_cap = min(_MAX_PAK_DECOMPRESSED_CHUNK_BYTES, expected_size + 4096)
     zmod = _get_zstd_module()
     if zmod is not None:
         try:
             if hasattr(zmod, "ZstdDecompressor"):
                 dec = zmod.ZstdDecompressor()
                 try:
-                    out = dec.decompress(chunk, max_output_size=expected_size)
+                    out = dec.decompress(chunk, max_output_size=max_cap)
                 except TypeError:
                     try:
-                        out = dec.decompress(chunk, max_length=expected_size)
+                        out = dec.decompress(chunk, max_length=max_cap + 1)
                     except TypeError:
                         out = dec.decompress(chunk)
+                if len(out) > max_cap:
+                    return None
                 return bytes(out)
             if hasattr(zmod, "decompress"):
-                out = zmod.decompress(chunk)
+                try:
+                    out = zmod.decompress(chunk, max_output_size=max_cap)
+                except TypeError:
+                    try:
+                        out = zmod.decompress(chunk, max_length=max_cap + 1)
+                    except TypeError:
+                        out = zmod.decompress(chunk)
+                if len(out) > max_cap:
+                    return None
                 return bytes(out)
         except Exception:
             pass
@@ -814,30 +834,59 @@ def _try_zstd_decompress(chunk: bytes, expected_size: int, pak_path: str = "") -
     return None
 
 
+def _decompress_zlib_bounded(
+    chunk: bytes, wbits: int, max_bytes: int
+) -> Optional[bytes]:
+    """فك ضغط zlib/gzip على شرائح مع حد صارم للحجم الناتج لمنع قنابل فك الضغط."""
+    if max_bytes <= 0:
+        return None
+    try:
+        decomp = zlib.decompressobj(wbits)
+        parts: List[bytes] = []
+        total = 0
+        step = 65536
+        for pos in range(0, len(chunk), step):
+            piece = decomp.decompress(chunk[pos : pos + step], max_bytes - total + 1)
+            total += len(piece)
+            if total > max_bytes:
+                return None
+            if piece:
+                parts.append(piece)
+        tail = decomp.flush(max_bytes - total + 1)
+        total += len(tail)
+        if total > max_bytes:
+            return None
+        if tail:
+            parts.append(tail)
+        return b"".join(parts)
+    except zlib.error:
+        return None
+
+
 def _decompress_chunk(
     chunk: bytes,
     method: str,
     expected_size: int,
     pak_path: str = "",
 ) -> Optional[bytes]:
-    """فك ضغط كتلة بيانات من .pak حسب الخوارزمية."""
+    """فك ضغط كتلة بيانات من .pak حسب الخوارزمية مع حماية سقف الذاكرة."""
     low = (method or "").strip().lower()
     if low in ("", "none"):
         return chunk
+    if expected_size < 0 or expected_size > _MAX_PAK_DECOMPRESSED_CHUNK_BYTES:
+        return None
+    max_out = (
+        min(int(expected_size) + 4096, _MAX_PAK_DECOMPRESSED_CHUNK_BYTES)
+        if expected_size > 0
+        else _MAX_PAK_DECOMPRESSED_CHUNK_BYTES
+    )
     if low == "zlib":
-        try:
-            return zlib.decompress(chunk)
-        except zlib.error:
-            return None
+        return _decompress_zlib_bounded(chunk, zlib.MAX_WBITS, max_out)
     if low == "gzip":
-        try:
-            return gzip.decompress(chunk)
-        except OSError:
-            try:
-                return zlib.decompress(chunk, 16 + zlib.MAX_WBITS)
-            except zlib.error:
-                return None
+        return _decompress_zlib_bounded(chunk, 16 + zlib.MAX_WBITS, max_out)
     if low == "lz4":
+        if expected_size <= 0:
+            return None
         try:
             from engines.unity.assets_extractor import lz4_decompress_block
 
@@ -922,6 +971,8 @@ def _read_pak_entry_from_handle(
     remaining = entry.uncompressed_size
     block_cap = local_meta["compression_block_size"] or entry.compression_block_size or remaining
     for b_start, b_end in blocks:
+        if remaining <= 0:
+            break
         abs_start = (entry.offset + b_start) if pak.version >= 5 else b_start
         abs_end = (entry.offset + b_end) if pak.version >= 5 else b_end
         raw_len = max(0, abs_end - abs_start)
@@ -1237,7 +1288,7 @@ def parse_utoc_header(utoc_path: str) -> Optional[UtocInfo]:
         if file_size < 16:
             return None
         with open(utoc_path, "rb") as f:
-            head = f.read(min(file_size, 256))
+            head = f.read(min(file_size, 1024))
             if head[:16] != UTOC_MAGIC:
                 return None
 
@@ -1284,7 +1335,7 @@ def parse_utoc_header(utoc_path: str) -> Optional[UtocInfo]:
                 indexed=indexed,
             )
 
-            hdr_size = toc_header_size if 96 <= toc_header_size <= 256 else 144
+            hdr_size = toc_header_size if 96 <= toc_header_size <= 1024 else 144
             block_entry_sz = compressed_block_entry_size if 8 <= compressed_block_entry_size <= 32 else 12
             comp_offset = hdr_size + (toc_entry_count * 12) + (toc_entry_count * 10)
             if version >= 5:

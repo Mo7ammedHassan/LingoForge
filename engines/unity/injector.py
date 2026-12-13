@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 from typing import List, Optional, Tuple
 
-from core.backup import BackupManager, atomic_copy_file, atomic_write_text
+from core.backup import BackupManager, _replace_with_retry, atomic_copy_file, atomic_write_text
 from core.fonts import (
     deploy_normalized_arabic_font,
     get_default_arabic_font_filename,
@@ -255,7 +255,7 @@ class UnityInjector:
             if proc.returncode != 0 or not os.path.isfile(tmp_dll):
                 return False, combined_out or f"فشل مترجم csc برمز خروج {proc.returncode}"
 
-            os.replace(tmp_dll, output_dll_path)
+            _replace_with_retry(tmp_dll, output_dll_path)
             return True, combined_out
 
     def compile_injector(

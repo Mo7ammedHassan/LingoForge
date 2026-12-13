@@ -275,7 +275,9 @@ class AutoTranslatorPipeline:
                 DevGamesHistory.record_translate_report(report, dry_run=False)
                 return report
         except RuntimeError as exc:
-            report = PipelineReport(engine=EngineInfo(game_dir=os.path.abspath(game_dir), supported=False))
+            report = PipelineReport(
+                engine=EngineInfo(engine_name="Unknown", game_dir=os.path.abspath(game_dir), supported=False)
+            )
             report.errors.append(str(exc))
             report.success = False
             return report
@@ -744,7 +746,9 @@ class AutoTranslatorPipeline:
                     clear_cache=clear_cache,
                 )
         except RuntimeError as exc:
-            report = PipelineReport(engine=EngineInfo(game_dir=abs_dir, supported=False))
+            report = PipelineReport(
+                engine=EngineInfo(engine_name="Unknown", game_dir=abs_dir, supported=False)
+            )
             report.errors.append(str(exc))
             report.success = False
             return report
@@ -936,32 +940,52 @@ class AutoTranslatorPipeline:
 
     def update_font(self, game_dir: str, font_path: Optional[str] = None) -> PipelineReport:
         """إضافة أو تحديث الخط العربي الافتراضي أو المختار على لعبة معرّبة مسبقاً دون تعديل نصوصها."""
-        adapter, engine = self._resolve_adapter(game_dir)
-        report = PipelineReport(engine=engine, success=False)
-        if not engine.supported:
+        if not os.path.isdir(game_dir):
+            adapter, engine = self._resolve_adapter(game_dir)
+            report = PipelineReport(engine=engine, success=False)
             report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
             return report
-        chosen_font = font_path if font_path is not None else self.font_path
-        if chosen_font:
-            ok_font, font_err = validate_custom_font_arg(chosen_font)
-            if not ok_font:
-                report.errors.append(font_err or f"ملف الخط المحدد غير صالح: '{chosen_font}'")
-                report.success = False
+        try:
+            with GameProcessLock(game_dir):
+                adapter, engine = self._resolve_adapter(game_dir)
+                report = PipelineReport(engine=engine, success=False)
+                if not engine.supported:
+                    report.errors.append(engine.unsupported_reason or "محرك اللعبة غير مدعوم.")
+                    return report
+                chosen_font = font_path if font_path is not None else self.font_path
+                if chosen_font:
+                    ok_font, font_err = validate_custom_font_arg(chosen_font)
+                    if not ok_font:
+                        report.errors.append(font_err or f"ملف الخط المحدد غير صالح: '{chosen_font}'")
+                        report.success = False
+                        return report
+                injection = adapter.update_font(engine, custom_font_path=chosen_font)
+                report.injection = injection
+                if getattr(injection, "warnings", None):
+                    report.warnings.extend(injection.warnings)
+                report.success = injection.success
+                if not injection.success:
+                    report.errors.append(injection.message)
                 return report
-        injection = adapter.update_font(engine, custom_font_path=chosen_font)
-        report.injection = injection
-        if getattr(injection, "warnings", None):
-            report.warnings.extend(injection.warnings)
-        report.success = injection.success
-        if not injection.success:
-            report.errors.append(injection.message)
-        return report
+        except RuntimeError as exc:
+            report = PipelineReport(
+                engine=EngineInfo(engine_name="Unknown", game_dir=os.path.abspath(game_dir), supported=False)
+            )
+            report.errors.append(str(exc))
+            report.success = False
+            return report
 
     @staticmethod
     def rollback(game_dir: str, clear_cache: bool = False) -> Tuple[List[str], List[str]]:
-        restored, warnings = BackupManager.rollback(game_dir, clear_cache=clear_cache)
-        DevGamesHistory.mark_rolled_back(game_dir)
-        return restored, warnings
+        if not os.path.isdir(game_dir):
+            return BackupManager.rollback(game_dir, clear_cache=clear_cache)
+        try:
+            with GameProcessLock(game_dir):
+                restored, warnings = BackupManager.rollback(game_dir, clear_cache=clear_cache)
+                DevGamesHistory.mark_rolled_back(game_dir)
+                return restored, warnings
+        except RuntimeError as exc:
+            return [], [str(exc)]
 
     @staticmethod
     def recover(game_dir: str) -> Tuple[bool, List[str], List[str]]:

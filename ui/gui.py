@@ -125,6 +125,7 @@ class TranslatorGUI:
         self._progress_indeterminate = False
         self._active_scan_proc: Optional[subprocess.Popen] = None
         self._active_worker_proc: Optional[subprocess.Popen] = None
+        self._active_bg_thread: Optional[threading.Thread] = None
         self.last_report: Optional[PipelineReport] = None
 
         self.game_dir_var = tk.StringVar(value=initial_game_dir)
@@ -1684,6 +1685,12 @@ class TranslatorGUI:
                 proc.wait(timeout=1.0)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        bg_t = self._active_bg_thread
+        if bg_t is not None and bg_t.is_alive() and bg_t is not threading.current_thread():
+            try:
+                bg_t.join(timeout=3.0)
+            except RuntimeError:
+                pass
         try:
             self._set_indeterminate(False)
             self.root.destroy()
@@ -2459,7 +2466,16 @@ class TranslatorGUI:
             except Exception as exc:
                 self._ui_queue.put(("error", str(exc)))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        def _tracked_worker() -> None:
+            try:
+                _worker()
+            finally:
+                if self._active_bg_thread is threading.current_thread():
+                    self._active_bg_thread = None
+
+        t = threading.Thread(target=_tracked_worker, daemon=True)
+        self._active_bg_thread = t
+        t.start()
 
     def run_scan(self, game_dir: Optional[str] = None) -> Optional[PipelineReport]:
         """فحص اللعبة وتحديث معلومات الواجهة دون تعديل الملفات."""
@@ -2718,7 +2734,16 @@ class TranslatorGUI:
             except Exception as exc:
                 self._ui_queue.put(("error", f"حدث خطأ غير متوقع أثناء التعريب: {exc}"))
 
-        threading.Thread(target=_worker, daemon=True).start()
+        def _tracked_worker() -> None:
+            try:
+                _worker()
+            finally:
+                if self._active_bg_thread is threading.current_thread():
+                    self._active_bg_thread = None
+
+        t = threading.Thread(target=_tracked_worker, daemon=True)
+        self._active_bg_thread = t
+        t.start()
 
     def on_rollback_click(self) -> None:
         if self._is_busy:
@@ -2832,8 +2857,13 @@ class TranslatorGUI:
                 )
             except Exception as exc:
                 self._ui_queue.put(("error", f"فشل استرجاع النسخة الأصلية: {exc}"))
+            finally:
+                if self._active_bg_thread is threading.current_thread():
+                    self._active_bg_thread = None
 
-        threading.Thread(target=_worker, daemon=True).start()
+        t = threading.Thread(target=_worker, daemon=True)
+        self._active_bg_thread = t
+        t.start()
 
     def on_update_font_click(self) -> None:
         if self._is_busy:
@@ -2853,8 +2883,13 @@ class TranslatorGUI:
                 self._ui_queue.put(("update_font_done", report))
             except Exception as exc:
                 self._ui_queue.put(("error", str(exc)))
+            finally:
+                if self._active_bg_thread is threading.current_thread():
+                    self._active_bg_thread = None
 
-        threading.Thread(target=_worker, daemon=True).start()
+        t = threading.Thread(target=_worker, daemon=True)
+        self._active_bg_thread = t
+        t.start()
 
     def on_translate_captured_click(self) -> None:
         if self._is_busy:
@@ -2892,8 +2927,13 @@ class TranslatorGUI:
                 self._ui_queue.put(("captured_done", report))
             except Exception as exc:
                 self._ui_queue.put(("error", str(exc)))
+            finally:
+                if self._active_bg_thread is threading.current_thread():
+                    self._active_bg_thread = None
 
-        threading.Thread(target=_worker, daemon=True).start()
+        t = threading.Thread(target=_worker, daemon=True)
+        self._active_bg_thread = t
+        t.start()
 
     def _poll_queue(self) -> None:
         self._poll_after_id = None

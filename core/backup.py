@@ -194,6 +194,12 @@ class GameProcessLock:
                     owner = os.getpid()
                 if owner in (None, os.getpid()):
                     _remove_file_force(self.lock_path)
+                    lock_dir = os.path.dirname(self.lock_path)
+                    try:
+                        if os.path.isdir(lock_dir) and not os.listdir(lock_dir):
+                            os.rmdir(lock_dir)
+                    except OSError:
+                        pass
         self._acquired = False
 
 
@@ -443,6 +449,11 @@ class BackupManager:
         internal_rel = os.path.join("_external", f"{digest}_{os.path.basename(abs_target)}")
         return abs_target, internal_rel
 
+    @staticmethod
+    def _manifest_has_file_key(files_map: Dict, rel_path: str) -> bool:
+        target_norm = os.path.normcase(str(rel_path))
+        return any(os.path.normcase(str(k)) == target_norm for k in files_map.keys())
+
     @classmethod
     def backup_file(cls, game_dir: str, target_path: str) -> Tuple[Optional[str], List[str]]:
         """إنشاء نسخة احتياطية آمنة مع منع الكتابة فوق ملف .bak أصلي بنسخة معرّبة."""
@@ -460,6 +471,7 @@ class BackupManager:
 
         manifest = cls.load_manifest(abs_game)
         files_map = manifest.setdefault("files", {})
+        already_tracked = cls._manifest_has_file_key(files_map, rel_path)
         target_is_arabic = is_file_likely_arabic(abs_target)
 
         if target_is_arabic:
@@ -470,7 +482,7 @@ class BackupManager:
         chosen_backup: Optional[str] = None
         bak_created_by_tool = False
         if is_external:
-            if rel_path not in files_map or not os.path.exists(internal_backup_path):
+            if not already_tracked or not os.path.exists(internal_backup_path):
                 atomic_copy_file(abs_target, internal_backup_path)
             chosen_backup = internal_backup_path
         elif os.path.exists(bak_path):
@@ -493,7 +505,7 @@ class BackupManager:
             chosen_backup = bak_path
             bak_created_by_tool = True
 
-        if rel_path not in files_map:
+        if not already_tracked:
             source_for_hash = chosen_backup if os.path.exists(chosen_backup) else abs_target
             files_map[rel_path] = {
                 "original_path": abs_target,
@@ -562,11 +574,12 @@ class BackupManager:
 
         manifest = cls.load_manifest(abs_game)
         files_map = manifest.setdefault("files", {})
-        if rel_path in files_map:
+        if cls._manifest_has_file_key(files_map, rel_path):
             return
 
         created_list = manifest.setdefault("created_files", [])
-        if not any(p.lower() == rel_path.lower() for p in created_list):
+        rel_norm = os.path.normcase(rel_path)
+        if not any(os.path.normcase(p) == rel_norm for p in created_list):
             created_list.append(rel_path)
             cls.save_manifest(abs_game, manifest)
 
@@ -577,8 +590,12 @@ class BackupManager:
         abs_target = os.path.abspath(target_path)
         rel_path, _ = cls.make_manifest_key(abs_game, abs_target)
         manifest = cls.load_manifest(abs_game)
-        created_lower = {p.lower() for p in manifest.get("created_files", [])}
-        if os.path.exists(abs_target) and rel_path.lower() not in created_lower:
+        files_map = manifest.get("files", {})
+        created_lower = {os.path.normcase(p) for p in manifest.get("created_files", [])}
+        if os.path.exists(abs_target) and (
+            cls._manifest_has_file_key(files_map, rel_path)
+            or os.path.normcase(rel_path) not in created_lower
+        ):
             cls.backup_file(abs_game, abs_target)
         else:
             cls.register_created_file(abs_game, abs_target)
@@ -761,11 +778,19 @@ class BackupManager:
                     _ensure_writable_if_exists(target)
                     os.remove(target)
                     restored.append(f"حذف (مضاف): {rel_path}")
+                    if rel_path.lower().endswith("arabic_ue_font.ini"):
+                        _remove_file_force(os.path.join(os.path.dirname(target), "arabic_ue_font.log"))
                 except OSError as exc:
                     warnings.append(f"تعذر حذف الملف المضاف '{rel_path}': {exc}")
                     remaining_created.append(rel_path)
 
-        for log_name in ("arabic_font_log.txt", "arabic_translator_log.txt", "arabic_captured_texts.txt", "arabic_renpy_log.txt"):
+        for log_name in (
+            "arabic_font_log.txt",
+            "arabic_translator_log.txt",
+            "arabic_captured_texts.txt",
+            "arabic_renpy_log.txt",
+            "arabic_ue_font.log",
+        ):
             log_path = os.path.join(abs_game, log_name)
             if os.path.isfile(log_path):
                 try:

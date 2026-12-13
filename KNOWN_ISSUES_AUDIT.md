@@ -2,7 +2,7 @@
 
 > **Audit Date:** 2026-12-03 / 2026-12-13  
 > **Project Root:** `c:\Users\asus\OneDrive\Desktop\tr\translator`  
-> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**283 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`, and `Batch7OpsPackagingHardeningTests`)
+> **Baseline Test Suite:** `cd translator; python -m unittest discover -s tests -q` (**291 tests passing**, including `Batch1HardeningRegressionTests`, `UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `Batch3UnrealHardeningTests`, `HollowKnightAndLegacyTmpRegressionTests`, `Batch4UnrealProxyHardeningTests`, `Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`, `RenPySupportTests`, `Batch7GodotRenPyDeepSmartTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`, and `Batch8SecurityAndHardeningTests`)
 
 ---
 
@@ -36,14 +36,14 @@ Read this section before picking up any issue from this backlog:
 
 | Subsystem | Resolved (`[x]`) | Critical (`[ ]`) | High (`[ ]`) | Medium (`[ ]`) | Low (`[ ]`) | Total Open |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Core, Pipeline, GUI, Translator & Formats | 21 | 0 | 0 | 0 | 0 | 0 |
-| Unreal Engine & Native C++ Proxy | 20 | 0 | 0 | 0 | — | 0 |
-| Unity Engine & C# Runtime Injector | 11 | 0 | 0 | 0 | 0 | 0 |
+| Core, Pipeline, GUI, Translator & Formats | 26 | 0 | 0 | 0 | 0 | 0 |
+| Unreal Engine & Native C++ Proxy | 20 | 0 | 1 | 0 | — | 1 |
+| Unity Engine & C# Runtime Injector | 11 | 0 | 1 | 0 | 0 | 1 |
 | Godot Engine | 5 | 0 | 0 | 0 | 0 | 0 |
 | Ren'Py Engine | 9 | 0 | 0 | 0 | 0 | 0 |
-| RPG Maker MV / MZ | 3 | 0 | 0 | 0 | 0 | 0 |
-| Cross-Engine, Security, Packaging & Repo | 6 | 0 | 0 | 0 | 0 | 0 |
-| **Total** | **75** | **0** | **0** | **0** | **0** | **0** |
+| RPG Maker MV / MZ | 3 | 0 | 1 | 0 | 0 | 1 |
+| Cross-Engine, Security, Packaging & Repo | 8 | 0 | 1 | 1 | 0 | 2 |
+| **Total** | **82** | **0** | **4** | **1** | **0** | **5** |
 
 > *Note:* `UNREAL-20`, `CORE-20`, `OPS-01`, and `OPS-02` bundle multiple cohesive Medium/Low sub-items with exact per-item file locations so nothing from the audit is lost.
 
@@ -55,12 +55,14 @@ Read this section before picking up any issue from this backlog:
 - **Batch 4 (Done `[x]` — Unreal Native C++ Proxy & System32 Exports):** `UNREAL-02`, `UNREAL-03`, `UNREAL-13`, `UNREAL-18`, plus remaining C++/ASM sub-items of `UNREAL-20` (#5, C++ parts of #6 & #11) (`Batch4UnrealProxyHardeningTests` + MSVC/MASM rebuilt `version.dll` / `winhttp.dll` / `dwmapi.dll`).
 - **Batch 5 (Done `[x]` — GUI Concurrency, Worker Protocol, GoogleBatch & Format Handlers):** `CORE-04` .. `CORE-20` (`Batch5CoreHardeningTests`, `Batch5FormatHandlersHardeningTests`).
 - **Batch 6a (Done `[x]` — Ren'Py Root-Cause Hardening & Cross-Engine Backup/Registry):** `RENPY-01` .. `RENPY-09`, `CROSS-01`, `CROSS-03`, plus Ren'Py `zlib` bounds of `CROSS-02` (`RenPySupportTests`).
-- **Batch 6b (Done `[x]` — Godot, RPG Maker & Remaining Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-04`, `RPGM-02`, `RPGM-03`, `CROSS-02` (Unity/Godot), `CROSS-04` (`Batch6bGodotRpgmCrossHardeningTests`).
+- **Batch 6b (Done `[x]` — Godot, RPG Maker & Remaining Cross-Engine Cleanup):** `GODOT-02` .. `GODOT-05`, `RPGM-02`, `RPGM-03`, `CROSS-02` (Unity/Godot), `CROSS-04` (`Batch6bGodotRpgmCrossHardeningTests`).
 - **Batch 7 (Done `[x]` — Packaging, PyInstaller Readiness & Repo Hygiene):** `OPS-01`, `OPS-02` (`Batch7OpsPackagingHardeningTests`).
+- **Batch 8 (Done `[x]` — Security, DoS, Backup Safety & Core Hardening):** `SEC-01`, `SEC-02`, `CORE-22` .. `CORE-26` (`Batch8SecurityAndHardeningTests`).
+- **Batch 9 (Planned `[ ]` — Runtime C++/C#/JS, DLL Trust Boundary & Win32 Ops):** `SEC-03`, `RPGM-04`, `UNREAL-21`, `UNITY-12`, `OPS-03`.
 
 ---
 
-## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5, Batch 6a, Batch 6b & Batch 7 — Verified)
+## 1. Resolved Issues (Batch 1, Batch 2, Batch 3, Batch 4, Batch 5, Batch 6a, Batch 6b, Batch 7 & Batch 8 — Verified)
 
 - [x] **CORE-01 — Nested rich-text tags sentinel leak & greedy multiline tags (`arabic/shaper.py`)** `[Critical]`
   - **Fix Applied:** Restored `tag_placeholders` in reverse order in `bidi_line_visual`; prevented same-name cross-nesting across the 5 paired-tag regexes; gated `process_text` multiline wrappers via `_is_outer_tag_wrapping_whole` and fixed attribute-less multiline tags (`<b>...\n...</b>`); tightened `_SHAPER_ANGLE_TAG_RE` and `_SHAPER_PRINTF_RE`.
@@ -364,25 +366,61 @@ Read this section before picking up any issue from this backlog:
   - **Fix Applied:** Checkpointed logical milestones in git (`52ba91c`, `a577278`, `8e01248`, plus Batch 7), confirmed `translator/` clean of stray `.log`/`.obj`/`.exp`/`.lib` artifacts, added `*.obj`/`*.exp`/`*.lib`/`*.pdb`/`*.ilk` to `.gitignore`, created `pyproject.toml` (`requires-python >= 3.10`, zero runtime deps, `[tool.setuptools]` flat-layout config, `ruff`/`mypy`), and began test modularization by extracting shared PE fixture helpers into `tests/test_helpers.py` alongside focused `test_batch3..7_*.py` suites (existing `test_translator_pipeline.py` and `ArabicRuntimeInjector.cs` remain intact for stability). *(External host note: `C:\.git` lies outside the `translator/` workspace and was intentionally left untouched for manual user review.)*
   - **Verification:** `Batch7OpsPackagingHardeningTests.test_ops02_pyproject_toml_gitignore_and_test_helpers`.
 
+- [x] **SEC-01 — Zip Slip / Arbitrary File Write via untrusted archive paths in Godot `.pck` & Unreal `.pak`/`.utoc` (`formats/godot_pck_handler.py`, `formats/unreal_pak_handler.py`, `engines/unreal/pak_parser.py`)** `[High]`
+  - **Fix Applied:** Stripped Windows drive letters, `..`/`.` segments, and colon segments in `engines/unreal/pak_parser.py` (`_normalize_internal_path`), `formats/godot_pck_handler.py` (`_resolve_output_relpath`), and `formats/unreal_pak_handler.py` (`_sanitize_unreal_rel_path`, applied to both filesystem staging paths and `staging_manifest.json` keys); added strict `os.path.commonpath` containment helpers (`_resolve_safe_under` in `formats/unreal_pak_handler.py` and `_safe_join_under` in `formats/godot_pck_handler.py`) across all `.locres`/`.ini`/DataTable/Godot output writes.
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_sec01_zip_slip_blocked_in_godot_pck_and_unreal_pak_handlers`.
+
+- [x] **SEC-02 — Remaining unbounded decompression & memory allocations (`engines/unreal/pak_parser.py`, `engines/unity/assets_extractor.py`, `engines/renpy/rpa_parser.py`, `engines/renpy/rpyc_parser.py`)** `[High]`
+  - **Fix Applied:** Added streaming bounded `_decompress_zlib_bounded` (covering `zlib` & `gzip`) and `_MAX_PAK_DECOMPRESSED_CHUNK_BYTES` (256 MB) caps in `engines/unreal/pak_parser.py` (`_decompress_chunk`, `_try_oodle_decompress`, bounded `_try_zstd_decompress` with `max_output_size`/`max_length` + output-length checks, and `remaining <= 0` termination in `_read_pak_entry_from_handle`); clamped `copy_len` to remaining `uncompressed_size - len(dst)` in `lz4_decompress_block` (`engines/unity/assets_extractor.py`); bounded RPA index reads to 64 MB in `parse_rpa_index` and added 16 MB allocation caps on `bytes`/`bytearray` in `_SafeRpaIndexUnpickler` (`rpa_parser.py`) and `_InertAstUnpickler` (`rpyc_parser.py`).
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_sec02_bounded_decompression_and_allocations`.
+
+- [x] **CORE-22 — Exponential ReDoS ($O(2^N)$) in `_normalize_corrupted_tokens` & missing `re.DOTALL` in `mask_line` (`arabic/protector.py`)** `[High]`
+  - **Fix Applied:** Replaced nested-quantifier `token_pat` with linear-time `([\[【](?:\s*[\[【])*)\s*([0-9\u0660-\u0669\u06F0-\u06F9]+)\s*((?:\]|\】)(?:\s*(?:\]|\】))*)` and added `re.DOTALL` to `mask_line()`.
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_core22_protector_redos_linear_and_multiline_mask`.
+
+- [x] **CORE-23 — Case-sensitive `BackupManager` keys risking data loss, unlocked `rollback()`/`update_font()`, & daemon threads killed on GUI close (`core/backup.py`, `core/pipeline.py`, `ui/gui.py`)** `[High]`
+  - **Fix Applied:** Added `os.path.normcase` comparison (`_manifest_has_file_key`) across `backup_file()`, `register_created_file()`, and `track_target_before_write()`; wrapped `AutoTranslatorPipeline.rollback()` and `update_font()` in `GameProcessLock` (with empty `.arabic_translator` cleanup in `GameProcessLock.__exit__` and `engine_name="Unknown"` fix on lock `RuntimeError` reports); tracked and joined `_active_bg_thread` across `start_scan_async`, `start_translate_async`, `start_rollback_async`, `on_update_font_click`, and `on_translate_captured_click` in `TranslatorGUI._on_window_close()`.
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_core23_backup_case_insensitive_locks_and_gui_close`.
+
+- [x] **CORE-24 — Raw `os.replace()` calls without `_replace_with_retry` (`engines/unity/injector.py`, `formats/locres_handler.py`, `formats/unreal_pak_handler.py`)** `[Medium]`
+  - **Fix Applied:** Switched `UnityInjector._run_csc_compile` to `_replace_with_retry`, `LocresFormatHandler.save` and `_stage_locres_with_merge` to `atomic_write_bytes`, and `save_staging_manifest` to `atomic_write_text`.
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_core24_atomic_replace_retry_unity_locres_unreal`.
+
+- [x] **CORE-25 — `GoogleBatchTranslator` fails without splitting on HTTP `400`/`413`/`414` & ignores `Retry-After` on `429` (`translators/google_batch.py`)** `[Medium]`
+  - **Fix Applied:** Added automatic binary-split on HTTP `400`/`413`/`414` when `len(lines) > 1` and safe capped `Retry-After` (`[wait, 60.0]`) handling on HTTP `429` in `_translate_batch_with_retry()`.
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_core25_google_batch_split_on_400_413_414_and_retry_after`.
+
+- [x] **CORE-26 — Edge hardening: XML comments before `DOCTYPE`, `arabic_ue_font.log` rollback cleanup, & `IoStore`/`.utoc` header cap (`formats/xml_handler.py`, `core/backup.py`, `engines/unreal/iostore_parser.py`, `engines/unreal/pak_parser.py`)** `[Medium]`
+  - **Fix Applied:** Added `_PROLOG_BEFORE_DOCTYPE_RE` and `prolog_before_doctype` preservation in `XmlFormatHandler` so leading XML comments/PIs and `<!DOCTYPE ...>` both survive round-trip saves; added `arabic_ue_font.log` cleanup in `BackupManager.rollback()` (both root and beside removed `arabic_ue_font.ini`); widened `toc_header_size` cap to `1024` in both `iostore_parser.py` and `pak_parser.py` (`parse_utoc_header`) and removed dead `register_game_aes_key(..., None)` in `iostore_parser.py`.
+  - **Verification:** `Batch8SecurityAndHardeningTests.test_core26_xml_comment_before_doctype_ue_log_cleanup_and_iostore_header`.
+
 ---
 
 ## 2. Open Issues by Subsystem
 
 ### A. Core, Pipeline, GUI, Translator & Formats
 
-> All 21 Core, Pipeline, GUI, Cache, Glossary & Formats issues (`CORE-01` .. `CORE-21`) have been resolved and verified in Section 1.
+> *All 26 Core, Pipeline, GUI, Cache, Glossary & Formats issues (`CORE-01` .. `CORE-26`) have been resolved and verified in Section 1.*
 
 ---
 
 ### B. Unreal Engine & Native C++ Runtime Proxy
 
-*All 20 audited Unreal Engine & Native C++ Runtime Proxy issues (`UNREAL-01` .. `UNREAL-20`) have been resolved and verified in Section 1 (`Batch3UnrealHardeningTests`, `Batch4UnrealProxyHardeningTests`).*
+> *`UNREAL-01` .. `UNREAL-20` are resolved and verified in Section 1 (`Batch3UnrealHardeningTests`, `Batch4UnrealProxyHardeningTests`). One newly audited issue (`UNREAL-21`) is open below for Batch 9.*
+
+- [ ] **UNREAL-21 — `AllocNearRelayPage` downward ASLR search bug + `DeferredInitThreadProc` startup race & cross-cacheline patch (`injectors/unreal_runtime/unreal_font_proxy.cpp:1928-1943, 2150-2182`)** `[High · Batch 9]`
+  - **Root Cause:** When downward `VirtualQuery` encounters a large `MEM_FREE` block starting gigabytes below `exe_base` (common with Windows High-Entropy ASLR), `AllocNearRelayPage` tests `InRel32Range(reg_start)` instead of clamping near `min(probe, reg_end - gran)` and aborts immediately (`break`), causing font injection to fail silently. Additionally, `DeferredInitThreadProc` races Slate's initial font load on fast SSDs and patches 4-byte `E8/E9` displacements non-atomically across cache lines.
+  - **Suggested Fix:** Clamp downward probe candidates to `min(probe, reg_end - gran)` inside `[reg_start, reg_end]`, rebuild `version.dll`/`winhttp.dll`/`dwmapi.dll` via `build_proxies.py`, and re-verify with the C++ test harness.
 
 ---
 
 ### C. Unity Engine & C# Runtime Injector
 
-*All 11 audited Unity & C# Runtime Injector issues (`UNITY-01` .. `UNITY-11`) have been resolved and verified in Section 1 (`UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `HollowKnightAndLegacyTmpRegressionTests`).*
+> *`UNITY-01` .. `UNITY-11` are resolved and verified in Section 1 (`UnityFontMetricsAndFamilyRegressionTests`, `Batch2UnityStabilityRegressionTests`, `HollowKnightAndLegacyTmpRegressionTests`). One newly audited issue (`UNITY-12`) is open below for Batch 9.*
+
+- [ ] **UNITY-12 — Uncaught exceptions across C++ boundary in IL2CPP `MethodInfo` hooks + unconditional `WndProc` unhook (`injectors/unity_runtime/ArabicRuntimeInjector.cs:325-329, 10257-10325`)** `[High · Batch 9]`
+  - **Root Cause:** `HookedStaticVoidMethod` and `HookedStaticOneArgMethod` are invoked directly from native C++ (`UnityPlayer.dll`) without outer `try/catch`, so any exception crashes the game; direct `0x00` `MethodInfo` pointer assumptions are fragile on Unity 6.x / IL2CPP v31+; `MonoWndProcBootstrap` restores `_origWndProc` unconditionally without checking `GetWindowLongPtr == hookPtr`, risking breaking Steam/Discord overlays hooked after it.
+  - **Suggested Fix:** Guard native-invoked hook callbacks with `try/catch` and verify current `GWLP_WNDPROC` matches `hookPtr` before restoring `_origWndProc`.
 
 ---
 
@@ -400,10 +438,22 @@ Read this section before picking up any issue from this backlog:
 
 ### F. RPG Maker MV / MZ
 
-*All 3 audited RPG Maker MV / MZ issues (`RPGM-01` .. `RPGM-03`) have been resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch6bGodotRpgmCrossHardeningTests`).*
+> *`RPGM-01` .. `RPGM-03` are resolved and verified in Section 1 (`Batch1HardeningRegressionTests`, `Batch6bGodotRpgmCrossHardeningTests`). One newly audited issue (`RPGM-04`) is open below for Batch 9.*
+
+- [ ] **RPGM-04 — MV `YEP_MessageCore` `checkWordWrap` infinite freeze on oversized words & multi-column `drawTextEx` overlap (`injectors/rpgmaker_runtime/AutoTranslator_ArabicText.js:231, 252-272, 304-316`)** `[High · Batch 9]`
+  - **Root Cause:** When a single word/URL exceeds the box width and `checkWordWrap` returns `true` at the start of a line, `processNormalCharacter` calls `processNewLine`, restores `textState.index = savedIdx`, and returns without advancing, creating an infinite loop that freezes the game; `drawTextEx` also sets `arabicRightX = win.contentsWidth()`, overlapping columns in multi-column windows.
+  - **Suggested Fix:** Only honor `shouldWrap` when the cursor has already advanced past the start of the line (`x < rightX` in RTL / `x > minX` in LTR), and respect column rects in `drawTextEx`.
 
 ---
 
 ### G. Cross-Engine, Security, Packaging & Repo Hygiene
 
-*All audited Cross-Engine, Packaging & Hygiene issues (`CROSS-01` .. `CROSS-04`, `OPS-01`, `OPS-02`) have been resolved and verified in Section 1 (`RenPySupportTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`).*
+> *`CROSS-01` .. `CROSS-04`, `OPS-01`, `OPS-02`, `SEC-01`, and `SEC-02` are resolved and verified in Section 1 (`RenPySupportTests`, `Batch6bGodotRpgmCrossHardeningTests`, `Batch7OpsPackagingHardeningTests`, `Batch8SecurityAndHardeningTests`). Two newly audited Security & Ops issues (`SEC-03`, `OPS-03`) are open below for Batch 9.*
+
+- [ ] **SEC-03 — Arbitrary DLL loading from untrusted game folders & unqualified CWD/PATH DLL search during read-only `scan` (`engines/unreal/pak_parser.py:598-735, 786-834`, `engines/godot/gdscript_parser.py:368-371`)** `[High · Batch 9]`
+  - **Root Cause:** Scanning an untrusted game probes and loads `oo2core_*.dll` / `libzstd.dll` / `zstd.dll` directly from the game directory and parent folders via `ctypes.WinDLL`/`CDLL` (executing `DllMain`), and `gdscript_parser.py` probes unqualified `libzstd.dll`/`zstd.dll` on PATH/CWD.
+  - **Suggested Fix:** Restrict `zstd` DLL loading to stdlib/Python modules and trusted `translator/assets/zstd/`, remove unqualified PATH/CWD DLL names, and gate game-dir `oo2core_*.dll` loading behind an explicit user-consent option or `assets/oodle/`.
+
+- [ ] **OPS-03 — Windows `GameProcessLock` PID-reuse permanent lock & deep `MAX_PATH` (260-char) overflow (`core/backup.py:29-31, 60-89, 156-159, 469`)** `[Medium · Batch 9]`
+  - **Root Cause:** `_is_pid_alive` treats `ERROR_ACCESS_DENIED (5)` as alive, so after a crash + reboot if a system service reuses the stale PID, `process.lock` stays permanently locked; additionally `.arabic_translator\backups\...` + `.PID.UUID.arabic_commit.tmp` can exceed Windows 260-char `MAX_PATH` on deep OneDrive/Steam paths without `\\?\` long-path handling.
+  - **Suggested Fix:** Store process creation timestamp (`GetProcessTimes`) in `process.lock` to detect PID reuse, and apply canonical `\\?\` prefixing when paths approach 240+ chars.

@@ -116,8 +116,25 @@ def _get_inert_ast_class(module: str, name: str) -> Type[_InertAstObject]:
     return cls
 
 
+_MAX_PICKLE_BYTES_ALLOC = 16 * 1024 * 1024
+
+
 class _SecurityUnpicklingError(pickle.UnpicklingError):
     """استثناء أمني عند اكتشاف كائن أو وحدة محظورة داخل .rpyc."""
+
+
+def _safe_rpyc_bytes(*args: Any) -> bytes:
+    if len(args) == 1 and isinstance(args[0], int):
+        if args[0] < 0 or args[0] > _MAX_PICKLE_BYTES_ALLOC:
+            raise _SecurityUnpicklingError(f"تخصيص bytes مرفوض داخل .rpyc: {args[0]}")
+    return bytes(*args)
+
+
+def _safe_rpyc_bytearray(*args: Any) -> bytearray:
+    if len(args) == 1 and isinstance(args[0], int):
+        if args[0] < 0 or args[0] > _MAX_PICKLE_BYTES_ALLOC:
+            raise _SecurityUnpicklingError(f"تخصيص bytearray مرفوض داخل .rpyc: {args[0]}")
+    return bytearray(*args)
 
 
 def _safe_reconstructor(cls: type, base: type, state: Any = None):
@@ -158,8 +175,8 @@ class _InertAstUnpickler(pickle.Unpickler):
                 "set": set,
                 "frozenset": frozenset,
                 "slice": slice,
-                "bytearray": bytearray,
-                "bytes": bytes,
+                "bytearray": _safe_rpyc_bytearray,
+                "bytes": _safe_rpyc_bytes,
                 "complex": complex,
                 "object": object,
                 "str": str,

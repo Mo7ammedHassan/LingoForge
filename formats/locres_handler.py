@@ -7,6 +7,7 @@ import struct
 from typing import Dict, List, Optional, Sequence, Tuple
 import zlib
 
+from core.backup import atomic_write_bytes
 from formats.base import FormatHandler, ParsedDocument, PathTuple
 
 
@@ -645,10 +646,4 @@ class LocresFormatHandler(FormatHandler):
         # التحقق الفوري من سلامة الملف الثنائي قبل الكتابة النهائية
         parse_locres_bytes(updated_bytes)
 
-        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-        tmp_path = file_path + ".tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(updated_bytes)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, file_path)
+        atomic_write_bytes(file_path, updated_bytes)

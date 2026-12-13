@@ -41,6 +41,24 @@ class RpaArchive:
     entries: Dict[str, List[RpaEntry]] = field(default_factory=dict)
 
 
+_MAX_RPA_INDEX_BYTES = 64 * 1024 * 1024
+_MAX_PICKLE_BYTES_ALLOC = 16 * 1024 * 1024
+
+
+def _safe_bytes(*args):
+    if len(args) == 1 and isinstance(args[0], int):
+        if args[0] < 0 or args[0] > _MAX_PICKLE_BYTES_ALLOC:
+            raise pickle.UnpicklingError(f"تخصيص bytes مرفوض داخل فهرس RPA: {args[0]}")
+    return bytes(*args)
+
+
+def _safe_bytearray(*args):
+    if len(args) == 1 and isinstance(args[0], int):
+        if args[0] < 0 or args[0] > _MAX_PICKLE_BYTES_ALLOC:
+            raise pickle.UnpicklingError(f"تخصيص bytearray مرفوض داخل فهرس RPA: {args[0]}")
+    return bytearray(*args)
+
+
 class _SafeRpaIndexUnpickler(pickle.Unpickler):
     """مفكك pickle مقيّد لفهارس RPA يمنع استدعاء أي أصناف أو دوال غير آمنة."""
 
@@ -51,8 +69,8 @@ class _SafeRpaIndexUnpickler(pickle.Unpickler):
             return codecs.encode
         if module in ("builtins", "__builtin__"):
             safe_builtins = {
-                "bytes": bytes,
-                "bytearray": bytearray,
+                "bytes": _safe_bytes,
+                "bytearray": _safe_bytearray,
                 "tuple": tuple,
                 "list": list,
                 "dict": dict,
@@ -100,9 +118,6 @@ def _coerce_prefix_bytes(raw_prefix: object) -> bytes:
     return b""
 
 
-_MAX_RPA_INDEX_BYTES = 64 * 1024 * 1024
-
-
 def _decompress_zlib_bounded(data: bytes, max_bytes: int = _MAX_RPA_INDEX_BYTES) -> bytes:
     decomp = zlib.decompressobj()
     chunks: List[bytes] = []
@@ -142,25 +157,31 @@ def parse_rpa_index(rpa_path: str) -> Optional[RpaArchive]:
             if cand_magic == "RPA-2.0" and len(parts) >= 2:
                 magic = cand_magic
                 index_offset = int(parts[1], 16)
+                if index_offset < 0:
+                    return None
                 key = 0
                 f.seek(index_offset)
-                compressed_index = f.read()
+                compressed_index = f.read(_MAX_RPA_INDEX_BYTES + 1)
             elif cand_magic == "RPA-3.0" and len(parts) >= 3:
                 magic = cand_magic
                 index_offset = int(parts[1], 16)
+                if index_offset < 0:
+                    return None
                 key = 0
                 for tok in parts[2:]:
                     key ^= int(tok, 16)
                 f.seek(index_offset)
-                compressed_index = f.read()
+                compressed_index = f.read(_MAX_RPA_INDEX_BYTES + 1)
             elif cand_magic in ("RPA-3.2", "RPA-4.0") and len(parts) >= 3:
                 magic = cand_magic
                 index_offset = int(parts[1], 16)
+                if index_offset < 0:
+                    return None
                 key = 0
                 for tok in parts[2:]:
                     key ^= int(tok, 16)
                 f.seek(index_offset)
-                compressed_index = f.read()
+                compressed_index = f.read(_MAX_RPA_INDEX_BYTES + 1)
             else:
                 rpi_path = os.path.splitext(rpa_path)[0] + ".rpi"
                 if not os.path.isfile(rpi_path):
@@ -169,7 +190,9 @@ def parse_rpa_index(rpa_path: str) -> Optional[RpaArchive]:
                 index_offset = 0
                 key = 0
                 with open(rpi_path, "rb") as rpi_f:
-                    compressed_index = rpi_f.read()
+                    compressed_index = rpi_f.read(_MAX_RPA_INDEX_BYTES + 1)
+            if len(compressed_index) > _MAX_RPA_INDEX_BYTES:
+                return None
     except (OSError, ValueError):
         return None
 

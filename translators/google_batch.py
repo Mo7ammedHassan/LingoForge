@@ -232,8 +232,31 @@ class GoogleBatchTranslator(TranslatorProvider):
                 raise
             except urllib.error.HTTPError as exc:
                 last_error = exc
+                status_code = getattr(exc, "code", None)
+                if status_code in (400, 413, 414) and len(lines) > 1:
+                    mid = len(lines) // 2
+                    left = self._translate_batch_with_retry(
+                        lines[:mid], source_lang, target_lang, endpoint_idx_ref, cancel_event=cancel_event
+                    )
+                    self._wait_inter_batch(cancel_event)
+                    right = self._translate_batch_with_retry(
+                        lines[mid:], source_lang, target_lang, endpoint_idx_ref, cancel_event=cancel_event
+                    )
+                    return left + right
                 endpoint_idx_ref[0] += 1
                 wait = min(30.0, 1.5 * (2 ** min(attempt, 4)))
+                if status_code == 429:
+                    headers = getattr(exc, "headers", None)
+                    raw_ra = None
+                    if headers is not None and hasattr(headers, "get"):
+                        raw_ra = headers.get("Retry-After") or headers.get("retry-after")
+                    if raw_ra is not None:
+                        try:
+                            ra_sec = float(str(raw_ra).strip())
+                            if ra_sec > 0:
+                                wait = min(60.0, max(wait, ra_sec))
+                        except (TypeError, ValueError):
+                            pass
                 if cancel_event is not None:
                     if cancel_event.wait(wait):
                         raise TranslationInterruptedError(0, 0) from exc

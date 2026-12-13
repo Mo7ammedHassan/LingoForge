@@ -292,7 +292,7 @@ def parse_iostore_container(
     partition_size = struct.unpack_from("<Q", data, 88)[0]
     chunks_without_hash_count = struct.unpack_from("<I", data, 96)[0]
 
-    hdr_size = toc_header_size if 96 <= toc_header_size <= 256 else 144
+    hdr_size = toc_header_size if 96 <= toc_header_size <= 1024 else 144
     block_entry_sz = compressed_block_entry_size if 8 <= compressed_block_entry_size <= 32 else 12
     comp_blk_sz = compression_block_size if compression_block_size > 0 else 65536
 
@@ -419,8 +419,6 @@ def parse_iostore_container(
         # حتى لحاويات IoStore ذات فهرس غير مشفر ولكن كتل مشفرة
         resolved_key = bytes(aes_key)
         cache_pak_aes_key(utoc_path, resolved_key)
-    elif resolved_key is None and encrypted and index_decrypted is False:
-        register_game_aes_key(_find_game_root_for_pak(utoc_path), resolved_key)
 
     return IoStoreContainer(
         utoc_path=utoc_path,

@@ -1312,13 +1312,16 @@ def lz4_decompress_block(src: bytes, uncompressed_size: int) -> bytes:
                 if b != 255:
                     break
 
+        copy_len = min(match_len, uncompressed_size - len(dst))
+        if copy_len <= 0:
+            break
         match_pos = len(dst) - offset
-        if offset >= match_len:
-            dst.extend(dst[match_pos : match_pos + match_len])
+        if offset >= copy_len:
+            dst.extend(dst[match_pos : match_pos + copy_len])
         else:
             chunk = dst[match_pos:]
-            reps = (match_len // offset) + 1
-            dst.extend((chunk * reps)[:match_len])
+            reps = (copy_len // offset) + 1
+            dst.extend((chunk * reps)[:copy_len])
 
     return bytes(dst[:uncompressed_size])
 

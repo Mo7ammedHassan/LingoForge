@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from typing import Dict, List, Set, Tuple
 
-from core.backup import BackupManager, atomic_write_bytes
+from core.backup import BackupManager, atomic_write_bytes, atomic_write_text
 from engines.unreal.aes_finder import get_cached_container_aes_key, get_registered_game_aes_key
 from engines.unreal.detector import find_unreal_layout, resolve_unreal_game_root
 from engines.unreal.exe_loctext_extractor import extract_unreal_exe_loctext
@@ -81,16 +81,39 @@ def load_staging_manifest(game_dir: str) -> Dict:
     return {"entries": {}}
 
 
+def _sanitize_unreal_rel_path(rel_path: str) -> str:
+    """تطهير المسار الداخلي لـ Unreal وإزالة حروف الأقراص ومقاطع اجتياز المسار."""
+    _drv, no_drv = os.path.splitdrive(str(rel_path or ""))
+    clean_parts = [
+        seg
+        for seg in no_drv.replace("\\", "/").split("/")
+        if seg and seg not in (".", "..") and ":" not in seg
+    ]
+    if not clean_parts:
+        raise ValueError(f"مسار مورد Unreal غير صالح أو فارغ: {rel_path}")
+    return "/".join(clean_parts)
+
+
+def _resolve_safe_under(base_dir: str, rel_path: str) -> str:
+    """تطهير المسار الداخلي وضمان بقائه داخل المجلد المحدد لمنع اجتياز المسار أو الكتابة خارجه."""
+    abs_base = os.path.abspath(base_dir)
+    clean_rel = _sanitize_unreal_rel_path(rel_path)
+    candidate = os.path.abspath(os.path.join(abs_base, *clean_rel.split("/")))
+    if os.path.commonpath([abs_base, candidate]) != abs_base:
+        raise ValueError(f"رفض كتابة مسار يتجاوز المنطقة المعزولة: {rel_path}")
+    return candidate
+
+
 def save_staging_manifest(game_dir: str, manifest: Dict) -> None:
     staging_dir = get_unreal_staging_dir(game_dir)
     os.makedirs(staging_dir, exist_ok=True)
     manifest_path = os.path.join(staging_dir, STAGING_MANIFEST_NAME)
-    tmp_path = manifest_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, manifest_path)
+    atomic_write_text(
+        manifest_path,
+        json.dumps(manifest, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+        tmp_suffix=".tmp",
+    )
 
 
 def _resolve_localization_prefix(game_dir: str, proj_name: str) -> str:
@@ -192,7 +215,7 @@ def _stage_locres_with_merge(
     source_pak: str,
 ) -> None:
     """تجهيز ملف .locres في منطقة staging مع دمجه مع أي .locres مُجهز مسبقاً بنفس المسار."""
-    norm_internal = internal_path.replace("\\", "/").lstrip("/")
+    norm_internal = _sanitize_unreal_rel_path(internal_path)
     norm_low = norm_internal.lower()
     manifest = load_staging_manifest(game_dir)
     entries = manifest["entries"]
@@ -201,13 +224,18 @@ def _stage_locres_with_merge(
     matched_key = None
     existing_meta = None
     for k, meta in entries.items():
-        if isinstance(k, str) and k.replace("\\", "/").lstrip("/").lower() == norm_low:
-            matched_key = k
-            existing_meta = meta
-            break
+        if isinstance(k, str):
+            try:
+                if _sanitize_unreal_rel_path(k).lower() == norm_low:
+                    matched_key = k
+                    existing_meta = meta
+                    break
+            except ValueError:
+                continue
 
-    canonical_key = matched_key or norm_internal
-    staged_file = os.path.join(staging_dir, "files", canonical_key.replace("/", os.sep))
+    canonical_key = _sanitize_unreal_rel_path(matched_key) if matched_key else norm_internal
+    staged_files_root = os.path.join(staging_dir, "files")
+    staged_file = _resolve_safe_under(staged_files_root, canonical_key)
 
     existing_path = (
         existing_meta.get("staged_path") if isinstance(existing_meta, dict) else None
@@ -229,13 +257,7 @@ def _stage_locres_with_merge(
     updated_bytes = serialize_locres_bytes(final_locres)
     parse_locres_bytes(updated_bytes)
 
-    os.makedirs(os.path.dirname(staged_file), exist_ok=True)
-    tmp_path = staged_file + ".tmp"
-    with open(tmp_path, "wb") as f:
-        f.write(updated_bytes)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, staged_file)
+    atomic_write_bytes(staged_file, updated_bytes)
 
     prev_ver = (
         int(existing_meta.get("pak_version"))
@@ -348,7 +370,7 @@ class UnrealPakFormatHandler(FormatHandler):
     ) -> None:
         raw = doc.raw_data
         pak_path = raw["pak_path"]
-        internal_path = raw["internal_path"].replace("\\", "/").lstrip("/")
+        internal_path = _sanitize_unreal_rel_path(raw["internal_path"])
         game_dir = doc.game_dir or resolve_unreal_game_root(pak_path)
         inner_mode = raw.get("inner_mode", "locres")
         if inner_mode == "locres":
@@ -364,7 +386,7 @@ class UnrealPakFormatHandler(FormatHandler):
             return
 
         staging_dir = get_unreal_staging_dir(game_dir)
-        staged_file = os.path.join(staging_dir, "files", internal_path.replace("/", os.sep))
+        staged_file = _resolve_safe_under(os.path.join(staging_dir, "files"), internal_path)
         os.makedirs(os.path.dirname(staged_file), exist_ok=True)
         ext = raw.get("inner_ext") or os.path.splitext(internal_path)[1]
         _, inner_handler = _get_inner_text_handler(ext)
@@ -717,8 +739,9 @@ class UnrealUassetDataTableFormatHandler(FormatHandler):
                 continue
 
             if asset.source_pak:
-                ua_rel = asset.uasset_path.replace("\\", "/").lstrip("/")
-                ua_staged = os.path.join(staging_dir, "files", ua_rel.replace("/", os.sep))
+                ua_rel = _sanitize_unreal_rel_path(asset.uasset_path)
+                staged_files_root = os.path.join(staging_dir, "files")
+                ua_staged = _resolve_safe_under(staged_files_root, ua_rel)
                 atomic_write_bytes(ua_staged, new_uasset)
                 pak_ver = normalize_mod_pak_version(asset.pak_version)
                 manifest["entries"][ua_rel] = {
@@ -728,8 +751,8 @@ class UnrealUassetDataTableFormatHandler(FormatHandler):
                     "source_pak": asset.source_pak,
                 }
                 if asset.is_split_uexp and asset.uexp_path and new_uexp is not None:
-                    ue_rel = asset.uexp_path.replace("\\", "/").lstrip("/")
-                    ue_staged = os.path.join(staging_dir, "files", ue_rel.replace("/", os.sep))
+                    ue_rel = _sanitize_unreal_rel_path(asset.uexp_path)
+                    ue_staged = _resolve_safe_under(staged_files_root, ue_rel)
                     atomic_write_bytes(ue_staged, new_uexp)
                     manifest["entries"][ue_rel] = {
                         "staged_path": ue_staged,
@@ -739,12 +762,12 @@ class UnrealUassetDataTableFormatHandler(FormatHandler):
                     }
                 staged_any = True
             else:
-                ua_disk = os.path.join(game_dir, asset.uasset_path.replace("/", os.sep))
+                ua_disk = _resolve_safe_under(game_dir, asset.uasset_path)
                 if os.path.isfile(ua_disk):
                     BackupManager.backup_file(game_dir, ua_disk)
                 atomic_write_bytes(ua_disk, new_uasset)
                 if asset.is_split_uexp and asset.uexp_path and new_uexp is not None:
-                    ue_disk = os.path.join(game_dir, asset.uexp_path.replace("/", os.sep))
+                    ue_disk = _resolve_safe_under(game_dir, asset.uexp_path)
                     if os.path.isfile(ue_disk):
                         BackupManager.backup_file(game_dir, ue_disk)
                     atomic_write_bytes(ue_disk, new_uexp)

@@ -48,12 +48,16 @@ def _split_virtual_pck_path(virtual_path: str) -> Tuple[str, str]:
 
 
 def _resolve_output_relpath(res_path: str, target_ext: Optional[str] = None) -> str:
-    clean = res_path.replace("\\", "/")
+    clean = str(res_path or "").replace("\\", "/")
     if clean.startswith("res://"):
         clean = clean[6:]
-    clean = clean.lstrip("/")
-    if not clean:
-        clean = "strings"
+    _drv, no_drv = os.path.splitdrive(clean)
+    safe_segs = [
+        seg
+        for seg in no_drv.lstrip("/").split("/")
+        if seg and seg not in (".", "..") and ":" not in seg
+    ]
+    clean = "/".join(safe_segs) or "strings"
     if target_ext:
         if clean.lower().endswith(".remap"):
             clean = clean[:-6]
@@ -69,6 +73,23 @@ def _resolve_output_relpath(res_path: str, target_ext: Optional[str] = None) -> 
                 return f"{parent_dir}/ar.po" if parent_dir else "ar.po"
         clean = f"{stem}{target_ext}"
     return clean
+
+
+def _safe_join_under(base_dir: str, rel_path: str) -> str:
+    """دمج المسار النسبي داخل المجلد الهدف مع منع اجتياز المسار أو الكتابة خارجه."""
+    abs_base = os.path.abspath(base_dir)
+    _drv, no_drv = os.path.splitdrive(str(rel_path or ""))
+    parts = [
+        seg
+        for seg in no_drv.replace("\\", "/").split("/")
+        if seg and seg not in (".", "..") and ":" not in seg
+    ]
+    if not parts:
+        raise ValueError(f"مسار إخراج Godot غير صالح أو فارغ: {rel_path}")
+    candidate = os.path.abspath(os.path.join(abs_base, *parts))
+    if os.path.commonpath([abs_base, candidate]) != abs_base:
+        raise ValueError(f"رفض كتابة مسار يتجاوز مجلد الإخراج: {rel_path}")
+    return candidate
 
 
 def _escape_po(text: str) -> str:
@@ -548,7 +569,7 @@ class GodotPckFormatHandler(FormatHandler):
 
         if inner_mode == "po":
             out_rel = _resolve_output_relpath(res_path, target_ext=".ar.po")
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(l10n_dir, out_rel)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             PoFormatHandler().save(out_path, raw["inner_doc"], replacements)
             _set_po_language_ar(out_path)
@@ -557,7 +578,7 @@ class GodotPckFormatHandler(FormatHandler):
 
         if inner_mode == "csv":
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(l10n_dir, out_rel)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
             inner_doc: ParsedDocument = raw["inner_doc"]
@@ -585,7 +606,7 @@ class GodotPckFormatHandler(FormatHandler):
 
         if inner_mode == "translation":
             out_rel = _resolve_output_relpath(res_path, target_ext=".ar.po")
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(l10n_dir, out_rel)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
             lines: List[str] = [
@@ -622,9 +643,7 @@ class GodotPckFormatHandler(FormatHandler):
                     ar_trans_rel = _resolve_output_relpath(
                         res_path, target_ext=".ar.translation"
                     )
-                    ar_trans_path = os.path.join(
-                        l10n_dir, ar_trans_rel.replace("/", os.sep)
-                    )
+                    ar_trans_path = _safe_join_under(l10n_dir, ar_trans_rel)
                     BackupManager.register_created_file(game_dir, ar_trans_path)
                     atomic_write_bytes(ar_trans_path, ar_blob)
 
@@ -634,9 +653,7 @@ class GodotPckFormatHandler(FormatHandler):
                 )
                 if orig_blob:
                     orig_rel = _resolve_output_relpath(res_path)
-                    ov_path = os.path.join(
-                        overrides_dir, orig_rel.replace("/", os.sep)
-                    )
+                    ov_path = _safe_join_under(overrides_dir, orig_rel)
                     BackupManager.register_created_file(game_dir, ov_path)
                     atomic_write_bytes(ov_path, orig_blob)
             return
@@ -647,7 +664,7 @@ class GodotPckFormatHandler(FormatHandler):
             idx_map = _idx_replacements(replacements)
             patched_bytes = patch_gdc_bytecode(raw["raw_bytes"], idx_map)
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(overrides_dir, out_rel)
             BackupManager.register_created_file(game_dir, out_path)
             atomic_write_bytes(out_path, patched_bytes)
             return
@@ -658,7 +675,7 @@ class GodotPckFormatHandler(FormatHandler):
             idx_map = _idx_replacements(replacements)
             patched_text = patch_gd_script_text(raw["text"], raw["spans"], idx_map)
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(overrides_dir, out_rel)
             BackupManager.register_created_file(game_dir, out_path)
             atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
@@ -669,14 +686,14 @@ class GodotPckFormatHandler(FormatHandler):
             idx_map = _idx_replacements(replacements)
             patched_text = patch_tscn_text(raw["text"], raw["spans"], idx_map)
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(overrides_dir, out_rel)
             BackupManager.register_created_file(game_dir, out_path)
             atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
 
         if inner_mode in ("scn", "custom_res"):
             out_rel = _resolve_output_relpath(res_path, target_ext=".ar.po")
-            out_path = os.path.join(l10n_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(l10n_dir, out_rel)
             _write_godot_ar_po(game_dir, out_path, doc.entries, replacements)
             return
 
@@ -686,7 +703,7 @@ class GodotPckFormatHandler(FormatHandler):
             idx_map = _idx_replacements(replacements)
             patched_text = patch_tres_text(raw["text"], raw["spans"], idx_map)
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(overrides_dir, out_rel)
             BackupManager.register_created_file(game_dir, out_path)
             atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
@@ -706,7 +723,7 @@ class GodotPckFormatHandler(FormatHandler):
             else:
                 patched_text = patch_dialogue_manager_text(raw["text"], raw["records"], idx_map)
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(overrides_dir, out_rel)
             BackupManager.register_created_file(game_dir, out_path)
             atomic_write_text(out_path, patched_text, encoding="utf-8", newline="")
             return
@@ -718,7 +735,7 @@ class GodotPckFormatHandler(FormatHandler):
                 "yaml": YamlFormatHandler,
             }[inner_mode]
             out_rel = _resolve_output_relpath(res_path)
-            out_path = os.path.join(overrides_dir, out_rel.replace("/", os.sep))
+            out_path = _safe_join_under(overrides_dir, out_rel)
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
             handler_cls().save(out_path, raw["inner_doc"], replacements)
             BackupManager.register_created_file(game_dir, out_path)
