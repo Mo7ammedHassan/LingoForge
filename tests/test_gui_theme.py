@@ -216,6 +216,82 @@ class ModernGuiTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_action_buttons_and_completed_banner_lifecycle(self) -> None:
+        import json
+
+        root = self._make_root()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # بناء لعبة RPG Maker MV/MZ بسيطة قابلة للتعريب
+                www_dir = os.path.join(tmp, "www")
+                data_dir = os.path.join(www_dir, "data")
+                os.makedirs(data_dir, exist_ok=True)
+                with open(os.path.join(tmp, "Game.exe"), "wb") as fh:
+                    fh.write(b"MZ" + b"\x00" * 64)
+                with open(os.path.join(www_dir, "index.html"), "w", encoding="utf-8") as fh:
+                    fh.write("<html><body></body></html>")
+                with open(os.path.join(data_dir, "System.json"), "w", encoding="utf-8") as fh:
+                    json.dump({"gameTitle": "Fresh Game", "terms": {"basic": ["Level", "LV"]}}, fh)
+
+                def fake_ep(batch_text, _ep, _sl, _tl):
+                    return "\n".join("ع:" + ln for ln in batch_text.splitlines())
+
+                pipe = AutoTranslatorPipeline(
+                    translator=GoogleBatchTranslator(inter_batch_delay=0.0, endpoint_caller=fake_ep)
+                )
+                app = TranslatorGUI(root=root, initial_game_dir="", pipeline=pipe)
+                app.inject_var.set(False)
+                root.update_idletasks()
+
+                # 1) بدون مجلد: زر Rollback معطل وبلونه المطفي وزر التعريب ظاهر ونشط
+                self.assertEqual(str(app.rollback_btn.cget("state")), "disabled")
+                self.assertEqual(app.rollback_btn.cget("bg"), app._palette["disabled_bg"])
+                self.assertEqual(str(app.translate_btn.cget("state")), "normal")
+                self.assertEqual(app._completed_banner.winfo_manager(), "")
+
+                # 2) بعد فحص لعبة حديثة غير معربة: زر Rollback يبقى معطلاً ومطفياً
+                scan_rep = app.run_scan(tmp)
+                self.assertIsNotNone(scan_rep)
+                self.assertTrue(scan_rep.success)
+                root.update_idletasks()
+                self.assertEqual(str(app.rollback_btn.cget("state")), "disabled")
+                self.assertEqual(app.rollback_btn.cget("bg"), app._palette["disabled_bg"])
+                self.assertEqual(app.translate_btn.winfo_manager(), "pack")
+                self.assertEqual(str(app.translate_btn.cget("state")), "normal")
+                self.assertEqual(app._completed_banner.winfo_manager(), "")
+
+                # 3) بعد اكتمال التعريب: تختفي أزرار التعريب/الإيقاف وتظهر شارة الاكتمال، ويتفعل Rollback
+                tr_rep = app.run_translate_sync(tmp)
+                self.assertIsNotNone(tr_rep)
+                self.assertTrue(tr_rep.success)
+                root.update_idletasks()
+                self.assertEqual(app.translate_btn.winfo_manager(), "")
+                self.assertEqual(app.pause_btn.winfo_manager(), "")
+                self.assertEqual(str(app.translate_btn.cget("state")), "disabled")
+                self.assertEqual(app._completed_banner.winfo_manager(), "pack")
+                self.assertIn("مكتمل", app._completed_badge.cget("text"))
+                self.assertEqual(str(app.rollback_btn.cget("state")), "normal")
+                self.assertEqual(app.rollback_btn.cget("bg"), app._palette["danger_bg"])
+
+                # تبديل السمة أثناء ظهور شارة الاكتمال يحدث ألوانها بسلاسة
+                app.apply_theme("soft_light", overrides={}, persist=False)
+                self.assertEqual(app._completed_banner.cget("bg"), app._palette["success_bg"])
+                self.assertEqual(app._completed_badge.cget("bg"), app._palette["success"])
+
+                # 4) بعد الاسترجاع (Rollback): تختفي شارة الاكتمال ويعود زر التعريب وينطفئ زر Rollback
+                _restored, warnings = app.run_rollback(tmp)
+                self.assertEqual(warnings, [])
+                root.update_idletasks()
+                self.assertEqual(app._completed_banner.winfo_manager(), "")
+                self.assertEqual(app.translate_btn.winfo_manager(), "pack")
+                self.assertEqual(str(app.translate_btn.cget("state")), "normal")
+                self.assertEqual(app.pause_btn.winfo_manager(), "pack")
+                self.assertEqual(str(app.pause_btn.cget("state")), "disabled")
+                self.assertEqual(str(app.rollback_btn.cget("state")), "disabled")
+                self.assertEqual(app.rollback_btn.cget("bg"), app._palette["disabled_bg"])
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

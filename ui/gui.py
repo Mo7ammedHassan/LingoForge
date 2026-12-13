@@ -107,6 +107,10 @@ class TranslatorGUI:
         self._log_expanded = True
         self._engine_supported_state: Optional[bool] = None
         self._backup_state_kind = "clean"
+        self._has_active_backup = False
+        self._translation_completed_dir: Optional[str] = None
+        self._is_translating = False
+        self._game_dir_trace_id: Optional[str] = None
         self._theme_dialog: Optional[tk.Toplevel] = None
         self._style = ttk.Style(self.root)
 
@@ -189,6 +193,13 @@ class TranslatorGUI:
         self._build_widgets()
         self.apply_theme(self._theme_name, self._theme_overrides, persist=False)
         self._update_font_preview()
+        try:
+            self._game_dir_trace_id = self.game_dir_var.trace_add(
+                "write", self._on_game_dir_changed
+            )
+        except Exception:
+            self._game_dir_trace_id = None
+        self._on_game_dir_changed()
 
         self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         if self._owns_root:
@@ -649,11 +660,37 @@ class TranslatorGUI:
             text="↺   استرجاع النسخة الأصلية (Rollback)",
             command=self.on_rollback_click,
             variant="danger",
+            state=tk.DISABLED,
             font=(ui, 9, "bold"),
             padx=12,
             pady=7,
         )
         self.rollback_btn.pack(side=tk.LEFT)
+
+        # شارة الاكتمال التعبيرية التي تحل محل أزرار التنفيذ بعد انتهاء التعريب بنجاح
+        self._completed_banner = tk.Frame(
+            actions_row,
+            bd=0,
+            highlightthickness=1,
+            padx=self._s(12),
+            pady=self._s(6),
+        )
+        self._completed_badge = tk.Label(
+            self._completed_banner,
+            text="✓ مكتمل",
+            font=(ui, 9, "bold"),
+            padx=self._s(10),
+            pady=self._s(2),
+        )
+        self._completed_badge.pack(side=tk.RIGHT, padx=(self._s(10), 0))
+        self._completed_label = tk.Label(
+            self._completed_banner,
+            text="تم تعريب اللعبة بنجاح — جاهزة للتشغيل",
+            font=(ui, 9, "bold"),
+            anchor="e",
+            justify=tk.RIGHT,
+        )
+        self._completed_label.pack(side=tk.RIGHT, fill=tk.X, expand=True)
 
         # --- محتوى التبويب الثاني: خيارات متقدمة وأدوات ---
         self._adv_pane = tk.Frame(self._tab_body)
@@ -1079,6 +1116,13 @@ class TranslatorGUI:
         self._font_preview_label.configure(bg=p["inset"], fg=p["text"])
         self.font_desc_label.configure(bg=p["surface"], fg=p["text_muted"])
         self._quick_divider.configure(bg=p["border"])
+        self._completed_banner.configure(
+            bg=p["success_bg"],
+            highlightbackground=p["success_border"],
+            highlightcolor=p["success_border"],
+        )
+        self._completed_badge.configure(bg=p["success"], fg="#FFFFFF")
+        self._completed_label.configure(bg=p["success_bg"], fg=p["success_fg"])
 
         self._adv_opts_title.configure(bg=p["surface"], fg=p["text"])
         self._glossary_lbl.configure(bg=p["surface"], fg=p["text_secondary"])
@@ -1439,14 +1483,84 @@ class TranslatorGUI:
     def _get_pipeline(self) -> AutoTranslatorPipeline:
         return self._build_pipeline_from_snapshot(self._snapshot_pipeline_config())
 
+    def _is_translation_completed_for_current_dir(self) -> bool:
+        if not self._translation_completed_dir:
+            return False
+        target = self.game_dir_var.get().strip()
+        if not target:
+            return False
+        try:
+            return os.path.abspath(target) == self._translation_completed_dir
+        except OSError:
+            return False
+
+    def _sync_action_buttons_state(self) -> None:
+        """مزامنة حالة أزرار التنفيذ والاكتمال والاسترجاع مع حالة اللعبة الحالية."""
+        try:
+            if not self.root.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        completed = (not self._is_busy) and self._is_translation_completed_for_current_dir()
+        if completed:
+            if self.translate_btn.winfo_manager():
+                self.translate_btn.pack_forget()
+            if self.pause_btn.winfo_manager():
+                self.pause_btn.pack_forget()
+            self.translate_btn.configure(state=tk.DISABLED)
+            self.pause_btn.configure(state=tk.DISABLED)
+            if not self._completed_banner.winfo_manager():
+                self._completed_banner.pack(
+                    side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(self._s(10), 0)
+                )
+        else:
+            if self._completed_banner.winfo_manager():
+                self._completed_banner.pack_forget()
+            if not self.translate_btn.winfo_manager():
+                self.translate_btn.pack(side=tk.RIGHT, padx=(8, 0))
+            if not self.pause_btn.winfo_manager():
+                self.pause_btn.pack(side=tk.RIGHT)
+            self.translate_btn.configure(state=tk.DISABLED if self._is_busy else tk.NORMAL)
+            self.pause_btn.configure(
+                state=tk.NORMAL if (self._is_busy and self._is_translating) else tk.DISABLED
+            )
+
+        can_rollback = (not self._is_busy) and bool(self._has_active_backup)
+        self.rollback_btn.configure(state=tk.NORMAL if can_rollback else tk.DISABLED)
+
+    def _on_game_dir_changed(self, *_args: Any) -> None:
+        if self._closing:
+            return
+        target = self.game_dir_var.get().strip()
+        if target:
+            try:
+                norm = os.path.abspath(target)
+            except OSError:
+                norm = ""
+            if self._translation_completed_dir and norm != self._translation_completed_dir:
+                self._translation_completed_dir = None
+            try:
+                if norm and os.path.isdir(norm):
+                    self._has_active_backup = bool(
+                        BackupManager.get_backup_summary(norm).get("has_backup")
+                    )
+                else:
+                    self._has_active_backup = False
+            except OSError:
+                self._has_active_backup = False
+        else:
+            self._translation_completed_dir = None
+            self._has_active_backup = False
+        self._sync_action_buttons_state()
+
     def _set_busy(self, busy: bool, translating: bool = False) -> None:
         self._is_busy = busy
+        self._is_translating = bool(busy and translating)
         state = tk.DISABLED if busy else tk.NORMAL
         for btn in (
             self.browse_btn,
             self.scan_btn,
-            self.translate_btn,
-            self.rollback_btn,
             self.update_font_btn,
             self.captured_btn,
             self.browse_glossary_btn,
@@ -1457,7 +1571,7 @@ class TranslatorGUI:
         ):
             btn.configure(state=state)
         self.font_combo.configure(state="disabled" if busy else "readonly")
-        self.pause_btn.configure(state=tk.NORMAL if (busy and translating) else tk.DISABLED)
+        self._sync_action_buttons_state()
 
     def _set_indeterminate(self, active: bool, value: Optional[int] = None) -> None:
         if active:
@@ -1533,6 +1647,12 @@ class TranslatorGUI:
         if event is None or getattr(event, "widget", None) is self.root:
             self._closing = True
             self._cancel_scheduled_afters()
+            if self._game_dir_trace_id is not None:
+                try:
+                    self.game_dir_var.trace_remove("write", self._game_dir_trace_id)
+                except Exception:
+                    pass
+                self._game_dir_trace_id = None
 
     def _on_window_close(self) -> None:
         self._closing = True
@@ -1716,7 +1836,9 @@ class TranslatorGUI:
         else:
             self._backup_state_kind = "clean"
             self.backup_label_var.set("لا يوجد نسخ احتياطي نشط (اللعبة بحالتها الأصلية)")
+        self._has_active_backup = bool(summary.get("has_backup"))
         self._sync_status_dots()
+        self._sync_action_buttons_state()
         return summary
 
     def prompt_interrupted_session_if_present(self, game_dir: str) -> bool:
@@ -2230,6 +2352,7 @@ class TranslatorGUI:
         use_subprocess = self._custom_pipeline is None
 
         self._cancel_event.clear()
+        self._translation_completed_dir = None
         self._worker_stage = "scan"
         self._set_busy(True)
         self._set_activity_status(
@@ -2344,6 +2467,7 @@ class TranslatorGUI:
         if not target:
             return None
 
+        self._translation_completed_dir = None
         self._set_activity_status(
             "scan", "جاري فحص اللعبة واكتشاف مصادر النصوص...", progress_value=0
         )
@@ -2354,6 +2478,18 @@ class TranslatorGUI:
 
     def _apply_translate_completion(self, report: PipelineReport) -> None:
         self.last_report = report
+        if report.success:
+            completed_dir = (
+                getattr(report.engine, "game_dir", "") or self.game_dir_var.get().strip()
+            )
+            try:
+                self._translation_completed_dir = (
+                    os.path.abspath(completed_dir) if completed_dir else None
+                )
+            except OSError:
+                self._translation_completed_dir = None
+        else:
+            self._translation_completed_dir = None
         self._update_info_from_report(report)
         for ln in self._format_report_log_lines(report, "تعريب"):
             self.append_log(ln)
@@ -2423,6 +2559,7 @@ class TranslatorGUI:
         pipeline = None if use_subprocess else self._build_pipeline_from_snapshot(cfg)
 
         self._cancel_event.clear()
+        self._translation_completed_dir = None
         self._worker_stage = "scan"
         self._set_busy(True, translating=True)
         self._set_activity_status(
@@ -2654,6 +2791,7 @@ class TranslatorGUI:
         for w in warnings:
             self.append_log(f"[تحذير] {w}")
 
+        self._translation_completed_dir = None
         self._refresh_backup_status(target)
         self._set_activity_status(
             "done",
@@ -2799,6 +2937,7 @@ class TranslatorGUI:
                             )
                 elif kind == "rollback_done":
                     pending_status = None
+                    self._translation_completed_dir = None
                     self._set_busy(False)
                     target, restored, warnings, rescan_after = (
                         item[1],
