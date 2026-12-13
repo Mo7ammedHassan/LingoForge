@@ -187,6 +187,38 @@ int main() {
             )
             self.assertTrue(ok_il2cpp, msg_il2cpp)
 
+    def test_unity_il2cpp_stripped_font_fontengine_fallback(self) -> None:
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cs_path = os.path.join(root, "injectors", "unity_runtime", "ArabicRuntimeInjector.cs")
+        with open(cs_path, "r", encoding="utf-8") as f:
+            cs_src = f.read()
+
+        for sym in (
+            "il2cpp_array_new",
+            "il2cpp_field_get_type",
+            "il2cpp_thread_detach",
+            "il2cpp_thread_current",
+            "DetachCurrentThread",
+            "Internal_ApplicationQuit",
+            "HookedApplicationQuit",
+            "RestoreApplicationQuitHook",
+            "BeginShutdown",
+            "ProcessExit",
+            "DescribeIl2CppException",
+            "AddCharacterToLookupCache",
+            "get_characterLookupTable",
+            "EnsureNativeFallbackOnLoadedFontAssets",
+            "CreateNativeTmpFontAssetViaFontEngine",
+            "GetNativeMobileSdfShader",
+            "GetOrCreateNativeListField",
+            "AttachNativeFallbackToLoadedFontAssets",
+            "HasNativeHorizontalPreferredFitter",
+            "FitNativeSingleLineTmpText",
+            '"UnityEngine.Font", "System.Int32", "System.Int32", null, "System.Int32", "System.Int32", null, "System.Boolean"',
+            '"System.UInt32", "TMPro.TMP_FontAsset", "UnityEngine.TextCore.Glyph"',
+        ):
+            self.assertIn(sym, cs_src)
+
     def test_rpgm04_wordwrap_oversized_word_no_freeze_and_multicolumn_drawtextex(self) -> None:
         node = shutil.which("node")
         if not node:

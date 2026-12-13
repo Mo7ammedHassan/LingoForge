@@ -8620,11 +8620,29 @@ namespace ArabicTranslatorRuntime
             }
 
             Log("Initializing IL2CPP Arabic runtime injector...");
+            try
+            {
+                AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+            }
+            catch
+            {
+            }
             EnsureOverridesLoaded();
 
             Thread worker = new Thread(BackgroundLoop);
             worker.IsBackground = true;
             worker.Start();
+        }
+
+        private static void OnProcessExit(object sender, EventArgs e)
+        {
+            try
+            {
+                Il2CppNativeApi.BeginShutdown(false);
+            }
+            catch
+            {
+            }
         }
 
         private static void BackgroundLoop()
@@ -8633,8 +8651,13 @@ namespace ArabicTranslatorRuntime
             {
                 Thread.Sleep(1500);
                 bool attached = false;
+                bool bgDetached = false;
                 for (int attempt = 0; attempt < 120; attempt++)
                 {
+                    if (Il2CppNativeApi.IsShuttingDown)
+                    {
+                        return;
+                    }
                     if (!attached)
                     {
                         attached = Il2CppNativeApi.TryBindAndAttach(Log);
@@ -8648,19 +8671,50 @@ namespace ArabicTranslatorRuntime
                     TryCaptureUnitySyncContext();
                     if (attached && _capturedSyncContext == null)
                     {
-                        Il2CppNativeApi.TryInstallMainThreadHook(OnNativeMainThreadTick, Log);
+                        if (!Il2CppNativeApi.IsMainThreadHookInstalled)
+                        {
+                            Il2CppNativeApi.TryInstallMainThreadHook(OnNativeMainThreadTick, Log);
+                            if (Il2CppNativeApi.IsMainThreadHookInstalled && !bgDetached)
+                            {
+                                Il2CppNativeApi.DetachCurrentThread();
+                                bgDetached = true;
+                            }
+                        }
+                        else if (!Il2CppNativeApi.MainThreadHookFired && Il2CppNativeApi.ShouldRetryMainThreadHook())
+                        {
+                            Il2CppNativeApi.EnsureCurrentThreadAttached();
+                            Il2CppNativeApi.TryInstallMainThreadHook(OnNativeMainThreadTick, Log);
+                            Il2CppNativeApi.DetachCurrentThread();
+                            bgDetached = true;
+                        }
                     }
-                    DispatchManagedInteropTick();
+                    if (!bgDetached)
+                    {
+                        DispatchManagedInteropTick();
+                    }
                     Thread.Sleep(attached ? 1500 : 500);
                 }
 
-                while (true)
+                while (!Il2CppNativeApi.IsShuttingDown)
                 {
                     if (_capturedSyncContext == null)
                     {
-                        Il2CppNativeApi.TryInstallMainThreadHook(OnNativeMainThreadTick, Log);
+                        if (Il2CppNativeApi.IsMainThreadHookInstalled && Il2CppNativeApi.MainThreadHookState == 2)
+                        {
+                            Il2CppNativeApi.TryInstallMainThreadHook(OnNativeMainThreadTick, Log);
+                        }
+                        else if (!Il2CppNativeApi.IsMainThreadHookInstalled || (!Il2CppNativeApi.MainThreadHookFired && Il2CppNativeApi.ShouldRetryMainThreadHook()))
+                        {
+                            Il2CppNativeApi.EnsureCurrentThreadAttached();
+                            Il2CppNativeApi.TryInstallMainThreadHook(OnNativeMainThreadTick, Log);
+                            Il2CppNativeApi.DetachCurrentThread();
+                            bgDetached = true;
+                        }
                     }
-                    DispatchManagedInteropTick();
+                    if (!bgDetached)
+                    {
+                        DispatchManagedInteropTick();
+                    }
                     Thread.Sleep(2500);
                 }
             }
@@ -8668,20 +8722,33 @@ namespace ArabicTranslatorRuntime
             {
                 Log("WARNING in IL2CPP BackgroundLoop: " + ex.Message);
             }
+            finally
+            {
+                Il2CppNativeApi.DetachCurrentThread();
+            }
         }
 
         public static void OnUpdate()
         {
+            if (Il2CppNativeApi.IsShuttingDown)
+            {
+                return;
+            }
             EnsureOverridesLoaded();
             ApplyManagedInteropTick(true);
         }
 
         private static void OnNativeMainThreadTick()
         {
+            if (Il2CppNativeApi.IsShuttingDown)
+            {
+                return;
+            }
             try
             {
                 EnsureOverridesLoaded();
                 bool justAttachedFont = Il2CppNativeApi.EnsureNativeTmpFallbackFont(Log);
+                Il2CppNativeApi.EnsureNativeFallbackOnLoadedFontAssets(Log);
                 if (_store.HasOverrides)
                 {
                     Il2CppNativeApi.ApplyNativeI2LocalizationOverrides(_store, Log);
@@ -9448,6 +9515,12 @@ namespace ArabicTranslatorRuntime
         private delegate IntPtr Il2CppThreadAttachDelegate(IntPtr domain);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void Il2CppThreadDetachDelegate(IntPtr thread);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr Il2CppThreadCurrentDelegate();
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate IntPtr Il2CppDomainGetAssembliesDelegate(IntPtr domain, out UIntPtr size);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -9528,6 +9601,12 @@ namespace ArabicTranslatorRuntime
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int Il2CppArrayObjectHeaderSizeDelegate();
 
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr Il2CppArrayNewDelegate(IntPtr elementTypeInfo, UIntPtr length);
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate IntPtr Il2CppFieldGetTypeDelegate(IntPtr field);
+
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
         private delegate IntPtr Il2CppStringNewDelegate(string text);
 
@@ -9577,10 +9656,45 @@ namespace ArabicTranslatorRuntime
         private static IntPtr _nativeArabicOsFont;
         private static IntPtr _nativeArabicFontAssetGcHandle;
         private static IntPtr _nativeArabicOsFontGcHandle;
+        private static int _shuttingDown;
+        private static IntPtr _quitHookedMethodInfo;
+        private static IntPtr _quitOrigMethodPtr;
+        private static Il2CppStaticVoidMethodDelegate _quitOrigDelegate;
+        private static Il2CppStaticVoidMethodDelegate _pinnedQuitHook;
+        private static IntPtr _isPlayingMethod;
+        private static bool _isPlayingChecked;
+        private static int _lastLoadedFontAssetCount;
         private const uint WM_ARABIC_MAIN_TICK = 0x8000 + 0x4152;
+
+        public static bool IsShuttingDown
+        {
+            get { return Interlocked.CompareExchange(ref _shuttingDown, 0, 0) != 0; }
+        }
+
+        public static bool IsMainThreadHookInstalled
+        {
+            get { return _mainThreadHookState != 0; }
+        }
+
+        public static int MainThreadHookState
+        {
+            get { return _mainThreadHookState; }
+        }
+
+        public static bool MainThreadHookFired
+        {
+            get { return _mainThreadHookFired; }
+        }
+
+        public static bool ShouldRetryMainThreadHook()
+        {
+            return _mainThreadHookState == 1 && !_mainThreadHookFired;
+        }
 
         private static Il2CppDomainGetDelegate _domainGet;
         private static Il2CppThreadAttachDelegate _threadAttach;
+        private static Il2CppThreadDetachDelegate _threadDetach;
+        private static Il2CppThreadCurrentDelegate _threadCurrent;
         private static Il2CppDomainGetAssembliesDelegate _domainGetAssemblies;
         private static Il2CppAssemblyGetImageDelegate _assemblyGetImage;
         private static Il2CppImageGetNameDelegate _imageGetName;
@@ -9608,6 +9722,8 @@ namespace ArabicTranslatorRuntime
         private static Il2CppRuntimeInvokeDelegate _runtimeInvoke;
         private static Il2CppArrayLengthDelegate _arrayLength;
         private static Il2CppArrayObjectHeaderSizeDelegate _arrayHeaderSize;
+        private static Il2CppArrayNewDelegate _arrayNew;
+        private static Il2CppFieldGetTypeDelegate _fieldGetType;
         private static Il2CppStringNewDelegate _stringNew;
         private static Il2CppStringNewUtf16Delegate _stringNewUtf16;
         private static Il2CppStringCharsDelegate _stringChars;
@@ -9642,6 +9758,8 @@ namespace ArabicTranslatorRuntime
             {
                 _domainGet = BindExport(gameAsm, "il2cpp_domain_get", typeof(Il2CppDomainGetDelegate)) as Il2CppDomainGetDelegate;
                 _threadAttach = BindExport(gameAsm, "il2cpp_thread_attach", typeof(Il2CppThreadAttachDelegate)) as Il2CppThreadAttachDelegate;
+                _threadDetach = BindExport(gameAsm, "il2cpp_thread_detach", typeof(Il2CppThreadDetachDelegate)) as Il2CppThreadDetachDelegate;
+                _threadCurrent = BindExport(gameAsm, "il2cpp_thread_current", typeof(Il2CppThreadCurrentDelegate)) as Il2CppThreadCurrentDelegate;
                 _domainGetAssemblies = BindExport(gameAsm, "il2cpp_domain_get_assemblies", typeof(Il2CppDomainGetAssembliesDelegate)) as Il2CppDomainGetAssembliesDelegate;
                 _assemblyGetImage = BindExport(gameAsm, "il2cpp_assembly_get_image", typeof(Il2CppAssemblyGetImageDelegate)) as Il2CppAssemblyGetImageDelegate;
                 _imageGetName = BindExport(gameAsm, "il2cpp_image_get_name", typeof(Il2CppImageGetNameDelegate)) as Il2CppImageGetNameDelegate;
@@ -9670,6 +9788,8 @@ namespace ArabicTranslatorRuntime
                 _runtimeInvoke = BindExport(gameAsm, "il2cpp_runtime_invoke", typeof(Il2CppRuntimeInvokeDelegate)) as Il2CppRuntimeInvokeDelegate;
                 _arrayLength = BindExport(gameAsm, "il2cpp_array_length", typeof(Il2CppArrayLengthDelegate)) as Il2CppArrayLengthDelegate;
                 _arrayHeaderSize = BindExport(gameAsm, "il2cpp_array_object_header_size", typeof(Il2CppArrayObjectHeaderSizeDelegate)) as Il2CppArrayObjectHeaderSizeDelegate;
+                _arrayNew = BindExport(gameAsm, "il2cpp_array_new", typeof(Il2CppArrayNewDelegate)) as Il2CppArrayNewDelegate;
+                _fieldGetType = BindExport(gameAsm, "il2cpp_field_get_type", typeof(Il2CppFieldGetTypeDelegate)) as Il2CppFieldGetTypeDelegate;
                 _stringNew = BindExport(gameAsm, "il2cpp_string_new", typeof(Il2CppStringNewDelegate)) as Il2CppStringNewDelegate;
                 _stringNewUtf16 = BindExport(gameAsm, "il2cpp_string_new_utf16", typeof(Il2CppStringNewUtf16Delegate)) as Il2CppStringNewUtf16Delegate;
                 _stringChars = BindExport(gameAsm, "il2cpp_string_chars", typeof(Il2CppStringCharsDelegate)) as Il2CppStringCharsDelegate;
@@ -9699,6 +9819,104 @@ namespace ArabicTranslatorRuntime
                 log("Attached to GameAssembly.dll IL2CPP domain successfully.");
             }
             return true;
+        }
+
+        public static void EnsureCurrentThreadAttached()
+        {
+            if (!IsAttached || _domain == IntPtr.Zero || _threadAttach == null || IsShuttingDown)
+            {
+                return;
+            }
+            if (_threadCurrent != null)
+            {
+                if (_threadCurrent() != IntPtr.Zero)
+                {
+                    return;
+                }
+            }
+            _threadAttach(_domain);
+        }
+
+        public static void DetachCurrentThread()
+        {
+            if (!IsAttached || _threadCurrent == null || _threadDetach == null || IsShuttingDown)
+            {
+                return;
+            }
+            try
+            {
+                IntPtr cur = _threadCurrent();
+                if (cur != IntPtr.Zero)
+                {
+                    _threadDetach(cur);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static string DescribeIl2CppException(IntPtr exc)
+        {
+            if (exc == IntPtr.Zero)
+            {
+                return null;
+            }
+            string clsName = "Exception";
+            try
+            {
+                if (_objectGetClass != null && _classGetName != null)
+                {
+                    IntPtr cls = _objectGetClass(exc);
+                    if (cls != IntPtr.Zero)
+                    {
+                        IntPtr nPtr = _classGetName(cls);
+                        string n = nPtr != IntPtr.Zero ? Marshal.PtrToStringAnsi(nPtr) : null;
+                        if (!string.IsNullOrEmpty(n))
+                        {
+                            string ns = null;
+                            if (_classGetNamespace != null)
+                            {
+                                IntPtr nsPtr = _classGetNamespace(cls);
+                                if (nsPtr != IntPtr.Zero) ns = Marshal.PtrToStringAnsi(nsPtr);
+                            }
+                            clsName = string.IsNullOrEmpty(ns) ? n : (ns + "." + n);
+                        }
+                        IntPtr msgMethod = FindMethodInHierarchy(cls, "get_Message", 0);
+                        if (msgMethod != IntPtr.Zero)
+                        {
+                            IntPtr mExc;
+                            IntPtr mStr = InvokeMethod(msgMethod, exc, null, out mExc);
+                            if (mExc == IntPtr.Zero && mStr != IntPtr.Zero)
+                            {
+                                string msg = ReadIl2CppString(mStr);
+                                if (!string.IsNullOrEmpty(msg))
+                                {
+                                    return clsName + ": " + msg;
+                                }
+                            }
+                        }
+                        IntPtr toStrMethod = FindMethodInHierarchy(cls, "ToString", 0);
+                        if (toStrMethod != IntPtr.Zero)
+                        {
+                            IntPtr tExc;
+                            IntPtr tStr = InvokeMethod(toStrMethod, exc, null, out tExc);
+                            if (tExc == IntPtr.Zero && tStr != IntPtr.Zero)
+                            {
+                                string ts = ReadIl2CppString(tStr);
+                                if (!string.IsNullOrEmpty(ts))
+                                {
+                                    return ts;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return clsName;
         }
 
         public static IntPtr FindClass(string namespaze, string className)
@@ -10006,7 +10224,7 @@ namespace ArabicTranslatorRuntime
 
             try
             {
-                _threadAttach(_domain);
+                EnsureCurrentThreadAttached();
                 IntPtr locMgr = FindClass("I2.Loc", "LocalizationManager");
                 if (locMgr == IntPtr.Zero)
                 {
@@ -10206,12 +10424,17 @@ namespace ArabicTranslatorRuntime
 
         public static void TryInstallMainThreadHook(Action callback, Action<string> log)
         {
-            if (!IsAttached || callback == null)
+            if (!IsAttached || callback == null || IsShuttingDown)
             {
                 return;
             }
             _mainThreadCallback = callback;
             _mainThreadLog = log;
+
+            if (_quitHookedMethodInfo == IntPtr.Zero)
+            {
+                TryInstallApplicationQuitHook(log);
+            }
 
             if (_mainThreadHookState == 2 && _gameWindowHwnd != IntPtr.Zero)
             {
@@ -10245,6 +10468,141 @@ namespace ArabicTranslatorRuntime
             if (TryInstallWndProcHook(log))
             {
                 PostMessageW(_gameWindowHwnd, WM_ARABIC_MAIN_TICK, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        private static void TryInstallApplicationQuitHook(Action<string> log)
+        {
+            if (_quitHookedMethodInfo != IntPtr.Zero || IsShuttingDown)
+            {
+                return;
+            }
+            try
+            {
+                IntPtr appClass = FindClass("UnityEngine", "Application");
+                if (appClass == IntPtr.Zero)
+                {
+                    return;
+                }
+                IntPtr methodInfo = FindMethodInHierarchy(appClass, "Internal_ApplicationQuit", 0);
+                if (methodInfo == IntPtr.Zero)
+                {
+                    return;
+                }
+                IntPtr origPtr = Marshal.ReadIntPtr(methodInfo);
+                if (!IsExecutableCodePointer(origPtr))
+                {
+                    return;
+                }
+                _quitOrigDelegate = Marshal.GetDelegateForFunctionPointer(
+                    origPtr, typeof(Il2CppStaticVoidMethodDelegate)
+                ) as Il2CppStaticVoidMethodDelegate;
+                _pinnedQuitHook = new Il2CppStaticVoidMethodDelegate(HookedApplicationQuit);
+                IntPtr hookPtr = Marshal.GetFunctionPointerForDelegate(_pinnedQuitHook);
+
+                uint oldProt;
+                if (!VirtualProtect(methodInfo, (UIntPtr)(uint)IntPtr.Size, 0x04u, out oldProt))
+                {
+                    return;
+                }
+                try
+                {
+                    Marshal.WriteIntPtr(methodInfo, hookPtr);
+                }
+                finally
+                {
+                    uint dummy;
+                    VirtualProtect(methodInfo, (UIntPtr)(uint)IntPtr.Size, oldProt, out dummy);
+                }
+                _quitHookedMethodInfo = methodInfo;
+                _quitOrigMethodPtr = origPtr;
+                if (log != null)
+                {
+                    log("Installed IL2CPP shutdown hook on UnityEngine.Application.Internal_ApplicationQuit.");
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static void RestoreApplicationQuitHook()
+        {
+            IntPtr methodInfo = _quitHookedMethodInfo;
+            IntPtr origPtr = _quitOrigMethodPtr;
+            if (methodInfo == IntPtr.Zero || origPtr == IntPtr.Zero)
+            {
+                return;
+            }
+            _quitHookedMethodInfo = IntPtr.Zero;
+            _quitOrigMethodPtr = IntPtr.Zero;
+            uint oldProt;
+            if (!VirtualProtect(methodInfo, (UIntPtr)(uint)IntPtr.Size, 0x04u, out oldProt))
+            {
+                return;
+            }
+            try
+            {
+                Marshal.WriteIntPtr(methodInfo, origPtr);
+            }
+            finally
+            {
+                uint dummy;
+                VirtualProtect(methodInfo, (UIntPtr)(uint)IntPtr.Size, oldProt, out dummy);
+            }
+        }
+
+        private static void HookedApplicationQuit(IntPtr methodInfo)
+        {
+            Il2CppStaticVoidMethodDelegate orig = _quitOrigDelegate;
+            try
+            {
+                BeginShutdown(true);
+            }
+            catch
+            {
+            }
+            try
+            {
+                if (orig != null)
+                {
+                    orig(methodInfo);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void BeginShutdown(bool il2cppStillAlive)
+        {
+            Interlocked.Exchange(ref _shuttingDown, 1);
+            try
+            {
+                RestoreMethodInfoHook();
+            }
+            catch
+            {
+            }
+            try
+            {
+                RestoreApplicationQuitHook();
+            }
+            catch
+            {
+            }
+            if (il2cppStillAlive && _gchandleFree != null)
+            {
+                IntPtr hFont = Interlocked.Exchange(ref _nativeArabicFontAssetGcHandle, IntPtr.Zero);
+                if (hFont != IntPtr.Zero)
+                {
+                    try { _gchandleFree(hFont); } catch { }
+                }
+                IntPtr hOs = Interlocked.Exchange(ref _nativeArabicOsFontGcHandle, IntPtr.Zero);
+                if (hOs != IntPtr.Zero)
+                {
+                    try { _gchandleFree(hOs); } catch { }
+                }
             }
         }
 
@@ -10397,6 +10755,10 @@ namespace ArabicTranslatorRuntime
             catch
             {
             }
+            if (IsShuttingDown)
+            {
+                return;
+            }
             try
             {
                 _mainThreadHookFired = true;
@@ -10418,6 +10780,10 @@ namespace ArabicTranslatorRuntime
             }
             catch
             {
+            }
+            if (IsShuttingDown)
+            {
+                return;
             }
             try
             {
@@ -10489,15 +10855,26 @@ namespace ArabicTranslatorRuntime
 
         private static IntPtr HookedWndProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
         {
-            if (msg == WM_ARABIC_MAIN_TICK)
+            if (msg == 0x0010u || msg == 0x0002u) // WM_CLOSE / WM_DESTROY
             {
                 try
                 {
+                    BeginShutdown(true);
+                }
+                catch
+                {
+                }
+            }
+            if (msg == WM_ARABIC_MAIN_TICK)
+            {
+                if (IsShuttingDown)
+                {
+                    return IntPtr.Zero;
+                }
+                try
+                {
                     _mainThreadHookFired = true;
-                    if (IsAttached && _domain != IntPtr.Zero && _threadAttach != null)
-                    {
-                        _threadAttach(_domain);
-                    }
+                    EnsureCurrentThreadAttached();
                     InvokeThrottledMainThreadCallback();
                 }
                 catch
@@ -10515,8 +10892,46 @@ namespace ArabicTranslatorRuntime
             }
         }
 
+        private static bool IsUnityApplicationPlaying()
+        {
+            if (!IsAttached || _domain == IntPtr.Zero || _runtimeInvoke == null)
+            {
+                return true;
+            }
+            try
+            {
+                if (!_isPlayingChecked)
+                {
+                    _isPlayingChecked = true;
+                    IntPtr appClass = FindClass("UnityEngine", "Application");
+                    if (appClass != IntPtr.Zero)
+                    {
+                        _isPlayingMethod = FindMethodInHierarchy(appClass, "get_isPlaying", 0);
+                    }
+                }
+                if (_isPlayingMethod == IntPtr.Zero)
+                {
+                    return true;
+                }
+                IntPtr exc;
+                IntPtr ret = InvokeMethod(_isPlayingMethod, IntPtr.Zero, null, out exc);
+                if (exc == IntPtr.Zero && ret != IntPtr.Zero)
+                {
+                    return Marshal.ReadByte(UnboxNativeValue(ret), 0) != 0;
+                }
+            }
+            catch
+            {
+            }
+            return true;
+        }
+
         private static void InvokeThrottledMainThreadCallback()
         {
+            if (IsShuttingDown)
+            {
+                return;
+            }
             int now = Environment.TickCount;
             int elapsed = unchecked(now - _lastMainThreadTickMs);
             if (_lastMainThreadTickMs != 0 && elapsed >= 0 && elapsed < 500)
@@ -10529,6 +10944,15 @@ namespace ArabicTranslatorRuntime
             }
             try
             {
+                if (IsShuttingDown)
+                {
+                    return;
+                }
+                if (!IsUnityApplicationPlaying())
+                {
+                    BeginShutdown(true);
+                    return;
+                }
                 _lastMainThreadTickMs = now;
                 Action cb = _mainThreadCallback;
                 if (cb != null)
@@ -10552,14 +10976,21 @@ namespace ArabicTranslatorRuntime
         private static IntPtr CreateNativeTmpFontAsset(IntPtr tmpFontAssetClass, IntPtr unityFontClass, Action<string> log)
         {
             string bundledFont = OverrideTranslationStore.FindAndRegisterBundledArabicFont(log);
-            // 1) Try TMP_FontAsset.CreateFontAsset(string fontFilePath, int faceIndex, int samplingPointSize, int atlasPadding, GlyphRenderMode renderMode, int atlasWidth, int atlasHeight)
-            // Disambiguate strictly by parameter types so the 7-arg (UnityEngine.Font, ...) overload is never called with Il2CppString*.
+            // 1) Try TMP_FontAsset.CreateFontAsset(string fontFilePath, int faceIndex, int samplingPointSize, int atlasPadding, GlyphRenderMode renderMode, int atlasWidth, int atlasHeight[, AtlasPopulationMode, bool])
+            // Disambiguate strictly by parameter types so the (UnityEngine.Font, ...) overloads are never called with Il2CppString*.
             IntPtr create7Str = FindMethodByParamTypesInHierarchy(
                 tmpFontAssetClass,
                 "CreateFontAsset",
                 new string[] { "System.String", "System.Int32", "System.Int32", "System.Int32", null, "System.Int32", "System.Int32" }
             );
-            if (create7Str != IntPtr.Zero)
+            IntPtr create9Str = (create7Str == IntPtr.Zero)
+                ? FindMethodByParamTypesInHierarchy(
+                    tmpFontAssetClass,
+                    "CreateFontAsset",
+                    new string[] { "System.String", "System.Int32", "System.Int32", "System.Int32", null, "System.Int32", "System.Int32", null, "System.Boolean" }
+                )
+                : IntPtr.Zero;
+            if (create7Str != IntPtr.Zero || create9Str != IntPtr.Zero)
             {
                 string winFonts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
                 string[] ttfCandidates = new string[]
@@ -10569,7 +11000,7 @@ namespace ArabicTranslatorRuntime
                     Path.Combine(winFonts, "tahoma.ttf"),
                     Path.Combine(winFonts, "segoeui.ttf")
                 };
-                IntPtr intBuf = Marshal.AllocHGlobal(24);
+                IntPtr intBuf = Marshal.AllocHGlobal(32);
                 try
                 {
                     Marshal.WriteInt32(intBuf, 0, 0);      // faceIndex
@@ -10578,6 +11009,8 @@ namespace ArabicTranslatorRuntime
                     Marshal.WriteInt32(intBuf, 12, 4165);  // GlyphRenderMode.SDFAA
                     Marshal.WriteInt32(intBuf, 16, 1024);  // atlasWidth
                     Marshal.WriteInt32(intBuf, 20, 1024);  // atlasHeight
+                    Marshal.WriteInt32(intBuf, 24, 1);     // AtlasPopulationMode.Dynamic
+                    Marshal.WriteByte(intBuf, 28, 1);      // enableMultiAtlasSupport = true
 
                     for (int i = 0; i < ttfCandidates.Length; i++)
                     {
@@ -10585,21 +11018,45 @@ namespace ArabicTranslatorRuntime
                         IntPtr pathStr = NewIl2CppString(ttfCandidates[i]);
                         if (pathStr == IntPtr.Zero) continue;
                         IntPtr exc;
-                        IntPtr fa = InvokeMethod(
-                            create7Str,
-                            IntPtr.Zero,
-                            new IntPtr[]
-                            {
-                                pathStr,
-                                intBuf,
-                                (IntPtr)((long)intBuf + 4),
-                                (IntPtr)((long)intBuf + 8),
-                                (IntPtr)((long)intBuf + 12),
-                                (IntPtr)((long)intBuf + 16),
-                                (IntPtr)((long)intBuf + 20)
-                            },
-                            out exc
-                        );
+                        IntPtr fa;
+                        if (create7Str != IntPtr.Zero)
+                        {
+                            fa = InvokeMethod(
+                                create7Str,
+                                IntPtr.Zero,
+                                new IntPtr[]
+                                {
+                                    pathStr,
+                                    intBuf,
+                                    (IntPtr)((long)intBuf + 4),
+                                    (IntPtr)((long)intBuf + 8),
+                                    (IntPtr)((long)intBuf + 12),
+                                    (IntPtr)((long)intBuf + 16),
+                                    (IntPtr)((long)intBuf + 20)
+                                },
+                                out exc
+                            );
+                        }
+                        else
+                        {
+                            fa = InvokeMethod(
+                                create9Str,
+                                IntPtr.Zero,
+                                new IntPtr[]
+                                {
+                                    pathStr,
+                                    intBuf,
+                                    (IntPtr)((long)intBuf + 4),
+                                    (IntPtr)((long)intBuf + 8),
+                                    (IntPtr)((long)intBuf + 12),
+                                    (IntPtr)((long)intBuf + 16),
+                                    (IntPtr)((long)intBuf + 20),
+                                    (IntPtr)((long)intBuf + 24),
+                                    (IntPtr)((long)intBuf + 28)
+                                },
+                                out exc
+                            );
+                        }
                         if (exc == IntPtr.Zero && fa != IntPtr.Zero)
                         {
                             return fa;
@@ -10648,7 +11105,7 @@ namespace ArabicTranslatorRuntime
                 }
             }
 
-            // 3) Try creating UnityEngine.Font + TMP_FontAsset.CreateFontAsset(Font) or CreateFontAsset(Font, ...)
+            // 3) Try creating UnityEngine.Font + TMP_FontAsset.CreateFontAsset(Font) or CreateFontAsset(Font, ...) (7-arg or 8-arg)
             IntPtr create1 = FindMethodByParamTypesInHierarchy(
                 tmpFontAssetClass,
                 "CreateFontAsset",
@@ -10663,165 +11120,1277 @@ namespace ArabicTranslatorRuntime
                 "CreateFontAsset",
                 new string[] { "UnityEngine.Font", "System.Int32", "System.Int32", null, "System.Int32", "System.Int32", null }
             );
-            if (create1 == IntPtr.Zero && create7Font == IntPtr.Zero)
+            IntPtr create8Font = FindMethodByParamTypesInHierarchy(
+                tmpFontAssetClass,
+                "CreateFontAsset",
+                new string[] { "UnityEngine.Font", "System.Int32", "System.Int32", null, "System.Int32", "System.Int32", null, "System.Boolean" }
+            );
+            if (create1 != IntPtr.Zero || create7Font != IntPtr.Zero || create8Font != IntPtr.Zero)
             {
-                return IntPtr.Zero;
-            }
-
-            if (_nativeArabicOsFont == IntPtr.Zero)
-            {
-                string[] fontNames = OverrideTranslationStore.GetBundledArabicFontFamilies(true, true);
-                IntPtr createOsFont = FindMethodByParamTypesInHierarchy(
-                    unityFontClass,
-                    "CreateDynamicFontFromOSFont",
-                    new string[] { "System.String", "System.Int32" }
-                );
-                if (createOsFont == IntPtr.Zero && _classGetMethods == null)
+                if (_nativeArabicOsFont == IntPtr.Zero)
                 {
-                    createOsFont = FindMethodInHierarchy(unityFontClass, "CreateDynamicFontFromOSFont", 2);
-                }
-                if (createOsFont != IntPtr.Zero)
-                {
-                    IntPtr sizePtr = Marshal.AllocHGlobal(4);
-                    Marshal.WriteInt32(sizePtr, 32);
-                    try
-                    {
-                        for (int i = 0; i < fontNames.Length; i++)
-                        {
-                            IntPtr fnStr = NewIl2CppString(fontNames[i]);
-                            if (fnStr == IntPtr.Zero) continue;
-                            IntPtr fExc;
-                            IntPtr osFont = InvokeMethod(createOsFont, IntPtr.Zero, new IntPtr[] { fnStr, sizePtr }, out fExc);
-                            if (fExc == IntPtr.Zero && osFont != IntPtr.Zero)
-                            {
-                                _nativeArabicOsFont = osFont;
-                                PinIl2CppObject(_nativeArabicOsFont, ref _nativeArabicOsFontGcHandle);
-                                break;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        Marshal.FreeHGlobal(sizePtr);
-                    }
-                }
-
-                if (_nativeArabicOsFont == IntPtr.Zero && _objectNew != null)
-                {
-                    IntPtr ctorStr = FindMethodByParamTypesInHierarchy(
+                    string[] fontNames = OverrideTranslationStore.GetBundledArabicFontFamilies(true, true);
+                    IntPtr createOsFont = FindMethodByParamTypesInHierarchy(
                         unityFontClass,
-                        ".ctor",
-                        new string[] { "System.String" }
+                        "CreateDynamicFontFromOSFont",
+                        new string[] { "System.String", "System.Int32" }
                     );
-                    if (ctorStr == IntPtr.Zero && _classGetMethods == null)
+                    if (createOsFont == IntPtr.Zero && _classGetMethods == null)
                     {
-                        ctorStr = FindMethodInHierarchy(unityFontClass, ".ctor", 1);
+                        createOsFont = FindMethodInHierarchy(unityFontClass, "CreateDynamicFontFromOSFont", 2);
                     }
-                    if (ctorStr != IntPtr.Zero)
+                    if (createOsFont != IntPtr.Zero)
                     {
-                        for (int i = 0; i < fontNames.Length; i++)
+                        IntPtr sizePtr = Marshal.AllocHGlobal(4);
+                        Marshal.WriteInt32(sizePtr, 32);
+                        try
                         {
-                            IntPtr fontObj = _objectNew(unityFontClass);
-                            if (fontObj == IntPtr.Zero) break;
-                            IntPtr cExc;
-                            InvokeMethod(ctorStr, fontObj, new IntPtr[] { NewIl2CppString(fontNames[i]) }, out cExc);
-                            if (cExc == IntPtr.Zero)
+                            for (int i = 0; i < fontNames.Length; i++)
                             {
-                                _nativeArabicOsFont = fontObj;
-                                PinIl2CppObject(_nativeArabicOsFont, ref _nativeArabicOsFontGcHandle);
-                                break;
+                                IntPtr fnStr = NewIl2CppString(fontNames[i]);
+                                if (fnStr == IntPtr.Zero) continue;
+                                IntPtr fExc;
+                                IntPtr osFont = InvokeMethod(createOsFont, IntPtr.Zero, new IntPtr[] { fnStr, sizePtr }, out fExc);
+                                if (fExc == IntPtr.Zero && osFont != IntPtr.Zero)
+                                {
+                                    _nativeArabicOsFont = osFont;
+                                    PinIl2CppObject(_nativeArabicOsFont, ref _nativeArabicOsFontGcHandle);
+                                    break;
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(sizePtr);
+                        }
+                    }
+
+                    if (_nativeArabicOsFont == IntPtr.Zero && _arrayNew != null && _arrayHeaderSize != null)
+                    {
+                        IntPtr createOsFontArr = FindMethodByParamTypesInHierarchy(
+                            unityFontClass,
+                            "CreateDynamicFontFromOSFont",
+                            new string[] { "System.String[]", "System.Int32" }
+                        );
+                        IntPtr strClass = FindClass("System", "String");
+                        if (createOsFontArr != IntPtr.Zero && strClass != IntPtr.Zero && fontNames.Length > 0)
+                        {
+                            IntPtr strArr = _arrayNew(strClass, (UIntPtr)(uint)fontNames.Length);
+                            if (strArr != IntPtr.Zero)
+                            {
+                                int hSz = _arrayHeaderSize();
+                                for (int i = 0; i < fontNames.Length; i++)
+                                {
+                                    IntPtr fnStr = NewIl2CppString(fontNames[i]);
+                                    WriteIl2CppManagedRef(strArr, new IntPtr(strArr.ToInt64() + hSz + i * IntPtr.Size), fnStr);
+                                }
+                                IntPtr sizePtr = Marshal.AllocHGlobal(4);
+                                Marshal.WriteInt32(sizePtr, 32);
+                                try
+                                {
+                                    IntPtr fExc;
+                                    IntPtr osFont = InvokeMethod(createOsFontArr, IntPtr.Zero, new IntPtr[] { strArr, sizePtr }, out fExc);
+                                    if (fExc == IntPtr.Zero && osFont != IntPtr.Zero)
+                                    {
+                                        _nativeArabicOsFont = osFont;
+                                        PinIl2CppObject(_nativeArabicOsFont, ref _nativeArabicOsFontGcHandle);
+                                    }
+                                }
+                                finally
+                                {
+                                    Marshal.FreeHGlobal(sizePtr);
+                                }
                             }
                         }
                     }
-                }
 
-                if (_nativeArabicOsFont == IntPtr.Zero && _objectNew != null)
-                {
-                    IntPtr ctor0 = FindMethodInHierarchy(unityFontClass, ".ctor", 0);
-                    IntPtr fromPath = FindMethodInHierarchy(unityFontClass, "Internal_CreateFontFromPath", 2);
-                    if (fromPath != IntPtr.Zero)
+                    if (_nativeArabicOsFont == IntPtr.Zero && _objectNew != null)
                     {
-                        string winFonts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
-                        string fallbackPath = (!string.IsNullOrEmpty(bundledFont) && File.Exists(bundledFont))
-                            ? bundledFont
-                            : Path.Combine(winFonts, "arial.ttf");
-                        if (File.Exists(fallbackPath))
+                        IntPtr ctorStr = FindMethodByParamTypesInHierarchy(
+                            unityFontClass,
+                            ".ctor",
+                            new string[] { "System.String" }
+                        );
+                        if (ctorStr == IntPtr.Zero && _classGetMethods == null)
                         {
-                            IntPtr fontObj = _objectNew(unityFontClass);
-                            if (fontObj != IntPtr.Zero)
+                            ctorStr = FindMethodInHierarchy(unityFontClass, ".ctor", 1);
+                        }
+                        if (ctorStr != IntPtr.Zero)
+                        {
+                            for (int i = 0; i < fontNames.Length; i++)
                             {
-                                if (ctor0 != IntPtr.Zero)
-                                {
-                                    IntPtr c0Exc;
-                                    InvokeMethod(ctor0, fontObj, null, out c0Exc);
-                                }
-                                IntPtr pExc;
-                                InvokeMethod(fromPath, IntPtr.Zero, new IntPtr[] { fontObj, NewIl2CppString(fallbackPath) }, out pExc);
-                                if (pExc == IntPtr.Zero)
+                                IntPtr fontObj = _objectNew(unityFontClass);
+                                if (fontObj == IntPtr.Zero) break;
+                                IntPtr cExc;
+                                InvokeMethod(ctorStr, fontObj, new IntPtr[] { NewIl2CppString(fontNames[i]) }, out cExc);
+                                if (cExc == IntPtr.Zero)
                                 {
                                     _nativeArabicOsFont = fontObj;
                                     PinIl2CppObject(_nativeArabicOsFont, ref _nativeArabicOsFontGcHandle);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (_nativeArabicOsFont == IntPtr.Zero && _objectNew != null)
+                    {
+                        IntPtr ctor0 = FindMethodInHierarchy(unityFontClass, ".ctor", 0);
+                        IntPtr fromPath2 = FindMethodInHierarchy(unityFontClass, "Internal_CreateFontFromPath", 2);
+                        IntPtr fromPath1 = FindMethodInHierarchy(unityFontClass, "Internal_CreateFontFromPath", 1);
+                        if (fromPath2 != IntPtr.Zero || fromPath1 != IntPtr.Zero)
+                        {
+                            string winFonts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+                            string fallbackPath = (!string.IsNullOrEmpty(bundledFont) && File.Exists(bundledFont))
+                                ? bundledFont
+                                : Path.Combine(winFonts, "arial.ttf");
+                            if (File.Exists(fallbackPath))
+                            {
+                                IntPtr fontObj = _objectNew(unityFontClass);
+                                if (fontObj != IntPtr.Zero)
+                                {
+                                    if (ctor0 != IntPtr.Zero)
+                                    {
+                                        IntPtr c0Exc;
+                                        InvokeMethod(ctor0, fontObj, null, out c0Exc);
+                                    }
+                                    IntPtr pExc;
+                                    if (fromPath2 != IntPtr.Zero)
+                                    {
+                                        InvokeMethod(fromPath2, IntPtr.Zero, new IntPtr[] { fontObj, NewIl2CppString(fallbackPath) }, out pExc);
+                                    }
+                                    else
+                                    {
+                                        InvokeMethod(fromPath1, fontObj, new IntPtr[] { NewIl2CppString(fallbackPath) }, out pExc);
+                                    }
+                                    if (pExc == IntPtr.Zero)
+                                    {
+                                        _nativeArabicOsFont = fontObj;
+                                        PinIl2CppObject(_nativeArabicOsFont, ref _nativeArabicOsFontGcHandle);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if (_nativeArabicOsFont != IntPtr.Zero)
-            {
-                if (create1 != IntPtr.Zero)
+                if (_nativeArabicOsFont != IntPtr.Zero)
                 {
-                    IntPtr faExc;
-                    IntPtr fa = InvokeMethod(create1, IntPtr.Zero, new IntPtr[] { _nativeArabicOsFont }, out faExc);
-                    if (faExc == IntPtr.Zero && fa != IntPtr.Zero)
+                    if (create1 != IntPtr.Zero)
                     {
-                        return fa;
-                    }
-                }
-                if (create7Font != IntPtr.Zero)
-                {
-                    IntPtr intBuf = Marshal.AllocHGlobal(20);
-                    try
-                    {
-                        Marshal.WriteInt32(intBuf, 0, 64);     // samplingPointSize
-                        Marshal.WriteInt32(intBuf, 4, 6);      // atlasPadding
-                        Marshal.WriteInt32(intBuf, 8, 4165);   // GlyphRenderMode.SDFAA
-                        Marshal.WriteInt32(intBuf, 12, 1024);  // atlasWidth
-                        Marshal.WriteInt32(intBuf, 16, 1);     // AtlasPopulationMode.Dynamic
-                        IntPtr fa7Exc;
-                        IntPtr fa7 = InvokeMethod(
-                            create7Font,
-                            IntPtr.Zero,
-                            new IntPtr[]
-                            {
-                                _nativeArabicOsFont,
-                                intBuf,
-                                (IntPtr)((long)intBuf + 4),
-                                (IntPtr)((long)intBuf + 8),
-                                (IntPtr)((long)intBuf + 12),
-                                (IntPtr)((long)intBuf + 12),
-                                (IntPtr)((long)intBuf + 16)
-                            },
-                            out fa7Exc
-                        );
-                        if (fa7Exc == IntPtr.Zero && fa7 != IntPtr.Zero)
+                        IntPtr faExc;
+                        IntPtr fa = InvokeMethod(create1, IntPtr.Zero, new IntPtr[] { _nativeArabicOsFont }, out faExc);
+                        if (faExc == IntPtr.Zero && fa != IntPtr.Zero)
                         {
-                            return fa7;
+                            return fa;
                         }
                     }
-                    finally
+                    if (create7Font != IntPtr.Zero || create8Font != IntPtr.Zero)
                     {
-                        Marshal.FreeHGlobal(intBuf);
+                        IntPtr intBuf = Marshal.AllocHGlobal(24);
+                        try
+                        {
+                            Marshal.WriteInt32(intBuf, 0, 64);     // samplingPointSize
+                            Marshal.WriteInt32(intBuf, 4, 6);      // atlasPadding
+                            Marshal.WriteInt32(intBuf, 8, 4165);   // GlyphRenderMode.SDFAA
+                            Marshal.WriteInt32(intBuf, 12, 1024);  // atlasWidth/Height
+                            Marshal.WriteInt32(intBuf, 16, 1);     // AtlasPopulationMode.Dynamic
+                            Marshal.WriteByte(intBuf, 20, 1);      // enableMultiAtlasSupport = true
+                            IntPtr faExc;
+                            IntPtr faObj;
+                            if (create7Font != IntPtr.Zero)
+                            {
+                                faObj = InvokeMethod(
+                                    create7Font,
+                                    IntPtr.Zero,
+                                    new IntPtr[]
+                                    {
+                                        _nativeArabicOsFont,
+                                        intBuf,
+                                        (IntPtr)((long)intBuf + 4),
+                                        (IntPtr)((long)intBuf + 8),
+                                        (IntPtr)((long)intBuf + 12),
+                                        (IntPtr)((long)intBuf + 12),
+                                        (IntPtr)((long)intBuf + 16)
+                                    },
+                                    out faExc
+                                );
+                            }
+                            else
+                            {
+                                faObj = InvokeMethod(
+                                    create8Font,
+                                    IntPtr.Zero,
+                                    new IntPtr[]
+                                    {
+                                        _nativeArabicOsFont,
+                                        intBuf,
+                                        (IntPtr)((long)intBuf + 4),
+                                        (IntPtr)((long)intBuf + 8),
+                                        (IntPtr)((long)intBuf + 12),
+                                        (IntPtr)((long)intBuf + 12),
+                                        (IntPtr)((long)intBuf + 16),
+                                        (IntPtr)((long)intBuf + 20)
+                                    },
+                                    out faExc
+                                );
+                            }
+                            if (faExc == IntPtr.Zero && faObj != IntPtr.Zero)
+                            {
+                                return faObj;
+                            }
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(intBuf);
+                        }
                     }
                 }
+            }
+
+            // 4) Fallback when UnityEngine.Font constructors/OS loaders and TMP CreateFontAsset(string, ...) are stripped:
+            // build a static SDF TMP_FontAsset directly via UnityEngine.TextCore.LowLevel.FontEngine + ScriptableObject.CreateInstance.
+            IntPtr feFontAsset = CreateNativeTmpFontAssetViaFontEngine(tmpFontAssetClass, bundledFont, log);
+            if (feFontAsset != IntPtr.Zero)
+            {
+                return feFontAsset;
             }
 
             if (log != null)
             {
-                log("WARNING in CreateNativeTmpFontAsset: create7Str=" + (create7Str != IntPtr.Zero) + ", create7Font=" + (create7Font != IntPtr.Zero) + ", create3=" + (create3 != IntPtr.Zero) + ", create1=" + (create1 != IntPtr.Zero) + ", osFont=" + (_nativeArabicOsFont != IntPtr.Zero));
+                log("WARNING in CreateNativeTmpFontAsset: create7Str=" + (create7Str != IntPtr.Zero) + ", create9Str=" + (create9Str != IntPtr.Zero) + ", create7Font=" + (create7Font != IntPtr.Zero) + ", create8Font=" + (create8Font != IntPtr.Zero) + ", create3=" + (create3 != IntPtr.Zero) + ", create1=" + (create1 != IntPtr.Zero) + ", osFont=" + (_nativeArabicOsFont != IntPtr.Zero));
             }
             return IntPtr.Zero;
+        }
+
+        private static IntPtr GetOrCreateNativeListField(IntPtr ownerObj, IntPtr ownerClass, string fieldName, out IntPtr listClass)
+        {
+            listClass = IntPtr.Zero;
+            if (ownerObj == IntPtr.Zero || ownerClass == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+            IntPtr fld = FindFieldInHierarchy(ownerClass, fieldName);
+            if (fld == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+            IntPtr ptrBuf = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                Marshal.WriteIntPtr(ptrBuf, IntPtr.Zero);
+                if (_fieldGet != null)
+                {
+                    _fieldGet(ownerObj, fld, ptrBuf);
+                }
+                IntPtr existing = Marshal.ReadIntPtr(ptrBuf);
+                if (existing != IntPtr.Zero)
+                {
+                    listClass = _objectGetClass != null ? _objectGetClass(existing) : IntPtr.Zero;
+                    return existing;
+                }
+                if (_fieldGetType != null && _classFromType != null && _objectNew != null && _fieldSet != null)
+                {
+                    IntPtr ft = _fieldGetType(fld);
+                    if (ft != IntPtr.Zero)
+                    {
+                        IntPtr lc = _classFromType(ft);
+                        if (lc != IntPtr.Zero)
+                        {
+                            IntPtr created = _objectNew(lc);
+                            if (created != IntPtr.Zero)
+                            {
+                                IntPtr ctor0 = FindMethodInHierarchy(lc, ".ctor", 0);
+                                if (ctor0 != IntPtr.Zero)
+                                {
+                                    IntPtr cExc;
+                                    InvokeMethod(ctor0, created, null, out cExc);
+                                }
+                                _fieldSet(ownerObj, fld, created);
+                                listClass = lc;
+                                return created;
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptrBuf);
+            }
+            return IntPtr.Zero;
+        }
+
+        private static void SetNativePropOrFieldObj(IntPtr obj, IntPtr klass, string setterName, string fieldName, IntPtr value)
+        {
+            if (obj == IntPtr.Zero || klass == IntPtr.Zero) return;
+            if (!string.IsNullOrEmpty(setterName))
+            {
+                IntPtr setter = FindMethodInHierarchy(klass, setterName, 1);
+                if (setter != IntPtr.Zero)
+                {
+                    IntPtr exc;
+                    InvokeMethod(setter, obj, new IntPtr[] { value }, out exc);
+                    if (exc == IntPtr.Zero) return;
+                }
+            }
+            if (!string.IsNullOrEmpty(fieldName) && _fieldSet != null)
+            {
+                IntPtr fld = FindFieldInHierarchy(klass, fieldName);
+                if (fld != IntPtr.Zero)
+                {
+                    _fieldSet(obj, fld, value);
+                }
+            }
+        }
+
+        private static void SetNativePropOrFieldInt(IntPtr obj, IntPtr klass, string setterName, string fieldName, int value)
+        {
+            if (obj == IntPtr.Zero || klass == IntPtr.Zero) return;
+            IntPtr buf = Marshal.AllocHGlobal(4);
+            Marshal.WriteInt32(buf, value);
+            try
+            {
+                if (!string.IsNullOrEmpty(setterName))
+                {
+                    IntPtr setter = FindMethodInHierarchy(klass, setterName, 1);
+                    if (setter != IntPtr.Zero)
+                    {
+                        IntPtr exc;
+                        InvokeMethod(setter, obj, new IntPtr[] { buf }, out exc);
+                        if (exc == IntPtr.Zero) return;
+                    }
+                }
+                if (!string.IsNullOrEmpty(fieldName) && _fieldSet != null)
+                {
+                    IntPtr fld = FindFieldInHierarchy(klass, fieldName);
+                    if (fld != IntPtr.Zero)
+                    {
+                        _fieldSet(obj, fld, buf);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private static void SetNativePropOrFieldBool(IntPtr obj, IntPtr klass, string setterName, string fieldName, bool value)
+        {
+            if (obj == IntPtr.Zero || klass == IntPtr.Zero) return;
+            IntPtr buf = Marshal.AllocHGlobal(1);
+            Marshal.WriteByte(buf, value ? (byte)1 : (byte)0);
+            try
+            {
+                if (!string.IsNullOrEmpty(setterName))
+                {
+                    IntPtr setter = FindMethodInHierarchy(klass, setterName, 1);
+                    if (setter != IntPtr.Zero)
+                    {
+                        IntPtr exc;
+                        InvokeMethod(setter, obj, new IntPtr[] { buf }, out exc);
+                        if (exc == IntPtr.Zero) return;
+                    }
+                }
+                if (!string.IsNullOrEmpty(fieldName) && _fieldSet != null)
+                {
+                    IntPtr fld = FindFieldInHierarchy(klass, fieldName);
+                    if (fld != IntPtr.Zero)
+                    {
+                        _fieldSet(obj, fld, buf);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+        }
+
+        private static IntPtr GetNativeMobileSdfShader(IntPtr tmpSettingsClass, IntPtr tmpFontAssetClass, Action<string> log)
+        {
+            IntPtr shaderUtilClass = FindClass("TMPro", "ShaderUtilities");
+            if (shaderUtilClass != IntPtr.Zero)
+            {
+                IntPtr getRef = FindMethodInHierarchy(shaderUtilClass, "get_ShaderRef_MobileSDF", 0);
+                if (getRef != IntPtr.Zero)
+                {
+                    IntPtr exc;
+                    IntPtr s = InvokeMethod(getRef, IntPtr.Zero, null, out exc);
+                    if (exc == IntPtr.Zero && s != IntPtr.Zero) return s;
+                }
+            }
+
+            IntPtr shaderClass = FindClass("UnityEngine", "Shader");
+            if (shaderClass != IntPtr.Zero)
+            {
+                IntPtr findMethod = FindMethodByParamTypesInHierarchy(shaderClass, "Find", new string[] { "System.String" });
+                if (findMethod == IntPtr.Zero) findMethod = FindMethodInHierarchy(shaderClass, "Find", 1);
+                if (findMethod != IntPtr.Zero)
+                {
+                    string[] names = new string[] { "TextMeshPro/Mobile/Distance Field", "TextMeshPro/Distance Field" };
+                    for (int i = 0; i < names.Length; i++)
+                    {
+                        IntPtr exc;
+                        IntPtr s = InvokeMethod(findMethod, IntPtr.Zero, new IntPtr[] { NewIl2CppString(names[i]) }, out exc);
+                        if (exc == IntPtr.Zero && s != IntPtr.Zero) return s;
+                    }
+                }
+            }
+
+            IntPtr materialField = FindFieldInHierarchy(tmpFontAssetClass, "material");
+            IntPtr getMatMethod = FindMethodInHierarchy(tmpFontAssetClass, "get_material", 0);
+            IntPtr matClass = FindClass("UnityEngine", "Material");
+            IntPtr getShaderMethod = matClass != IntPtr.Zero ? FindMethodInHierarchy(matClass, "get_shader", 0) : IntPtr.Zero;
+            if (getShaderMethod == IntPtr.Zero)
+            {
+                return IntPtr.Zero;
+            }
+
+            IntPtr ptrBuf = Marshal.AllocHGlobal(IntPtr.Size);
+            try
+            {
+                if (tmpSettingsClass != IntPtr.Zero)
+                {
+                    IntPtr getDefFont = FindMethodInHierarchy(tmpSettingsClass, "get_defaultFontAsset", 0);
+                    if (getDefFont != IntPtr.Zero)
+                    {
+                        IntPtr dfExc;
+                        IntPtr defFa = InvokeMethod(getDefFont, IntPtr.Zero, null, out dfExc);
+                        if (dfExc == IntPtr.Zero && defFa != IntPtr.Zero)
+                        {
+                            IntPtr mat = IntPtr.Zero;
+                            if (getMatMethod != IntPtr.Zero)
+                            {
+                                IntPtr mExc;
+                                mat = InvokeMethod(getMatMethod, defFa, null, out mExc);
+                                if (mExc != IntPtr.Zero) mat = IntPtr.Zero;
+                            }
+                            if (mat == IntPtr.Zero && materialField != IntPtr.Zero && _fieldGet != null)
+                            {
+                                Marshal.WriteIntPtr(ptrBuf, IntPtr.Zero);
+                                _fieldGet(defFa, materialField, ptrBuf);
+                                mat = Marshal.ReadIntPtr(ptrBuf);
+                            }
+                            if (mat != IntPtr.Zero)
+                            {
+                                IntPtr sExc;
+                                IntPtr s = InvokeMethod(getShaderMethod, mat, null, out sExc);
+                                if (sExc == IntPtr.Zero && s != IntPtr.Zero) return s;
+                            }
+                        }
+                    }
+                }
+
+                IntPtr resClass = FindClass("UnityEngine", "Resources");
+                IntPtr findAll = FindMethodInHierarchy(resClass, "FindObjectsOfTypeAll", 1);
+                if (findAll == IntPtr.Zero)
+                {
+                    IntPtr apiClass = FindClass("UnityEngine", "ResourcesAPIInternal");
+                    findAll = FindMethodInHierarchy(apiClass, "FindObjectsOfTypeAll", 1);
+                }
+                if (findAll != IntPtr.Zero && _classGetType != null && _typeGetObject != null && _arrayLength != null && _arrayHeaderSize != null)
+                {
+                    IntPtr faType = _classGetType(tmpFontAssetClass);
+                    IntPtr faTypeObj = faType != IntPtr.Zero ? _typeGetObject(faType) : IntPtr.Zero;
+                    if (faTypeObj != IntPtr.Zero)
+                    {
+                        IntPtr arrExc;
+                        IntPtr arr = InvokeMethod(findAll, IntPtr.Zero, new IntPtr[] { faTypeObj }, out arrExc);
+                        if (arrExc == IntPtr.Zero && arr != IntPtr.Zero)
+                        {
+                            int cnt = (int)_arrayLength(arr);
+                            int hSz = _arrayHeaderSize();
+                            for (int i = 0; i < cnt; i++)
+                            {
+                                IntPtr faObj = Marshal.ReadIntPtr(arr, hSz + i * IntPtr.Size);
+                                if (faObj == IntPtr.Zero) continue;
+                                IntPtr mat = IntPtr.Zero;
+                                if (getMatMethod != IntPtr.Zero)
+                                {
+                                    IntPtr mExc;
+                                    mat = InvokeMethod(getMatMethod, faObj, null, out mExc);
+                                    if (mExc != IntPtr.Zero) mat = IntPtr.Zero;
+                                }
+                                if (mat == IntPtr.Zero && materialField != IntPtr.Zero && _fieldGet != null)
+                                {
+                                    Marshal.WriteIntPtr(ptrBuf, IntPtr.Zero);
+                                    _fieldGet(faObj, materialField, ptrBuf);
+                                    mat = Marshal.ReadIntPtr(ptrBuf);
+                                }
+                                if (mat != IntPtr.Zero)
+                                {
+                                    IntPtr sExc;
+                                    IntPtr s = InvokeMethod(getShaderMethod, mat, null, out sExc);
+                                    if (sExc == IntPtr.Zero && s != IntPtr.Zero) return s;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(ptrBuf);
+            }
+
+            if (log != null) log("WARNING in GetNativeMobileSdfShader: No SDF shader found.");
+            return IntPtr.Zero;
+        }
+
+        private static List<uint> BuildPrioritizedArabicCodepoints()
+        {
+            List<uint> ordered = new List<uint>();
+            Dictionary<uint, bool> seen = new Dictionary<uint, bool>();
+
+            // 1) Arabic Presentation Forms-B first (excluding U+FEFF BOM)
+            for (uint cp = 0xFE70; cp <= 0xFEFE; cp++)
+            {
+                if (!seen.ContainsKey(cp))
+                {
+                    seen[cp] = true;
+                    ordered.Add(cp);
+                }
+            }
+
+            // 2) Core Arabic punctuation, letters, and Eastern digits
+            uint[] corePunct = new uint[] { 0x060C, 0x061B, 0x061F, 0x0640 };
+            for (int i = 0; i < corePunct.Length; i++)
+            {
+                uint cp = corePunct[i];
+                if (!seen.ContainsKey(cp))
+                {
+                    seen[cp] = true;
+                    ordered.Add(cp);
+                }
+            }
+            for (uint cp = 0x0621; cp <= 0x064A; cp++)
+            {
+                if (!seen.ContainsKey(cp))
+                {
+                    seen[cp] = true;
+                    ordered.Add(cp);
+                }
+            }
+            for (uint cp = 0x0660; cp <= 0x0669; cp++)
+            {
+                if (!seen.ContainsKey(cp))
+                {
+                    seen[cp] = true;
+                    ordered.Add(cp);
+                }
+            }
+
+            // 3) Remaining codepoints from OverrideTranslationStore (skip U+061C & U+FEFF zero-width marks)
+            List<uint> all = OverrideTranslationStore.GetArabicTargetCodepoints();
+            for (int i = 0; i < all.Count; i++)
+            {
+                uint cp = all[i];
+                if (cp == 0x061C || cp == 0xFEFF) continue;
+                if (!seen.ContainsKey(cp))
+                {
+                    seen[cp] = true;
+                    ordered.Add(cp);
+                }
+            }
+            return ordered;
+        }
+
+        private static IntPtr GetNativeDictFromPropOrField(IntPtr obj, IntPtr klass, string getterName, string fieldName)
+        {
+            if (obj == IntPtr.Zero || klass == IntPtr.Zero) return IntPtr.Zero;
+            if (!string.IsNullOrEmpty(getterName))
+            {
+                IntPtr getter = FindMethodInHierarchy(klass, getterName, 0);
+                if (getter != IntPtr.Zero)
+                {
+                    IntPtr exc;
+                    IntPtr val = InvokeMethod(getter, obj, null, out exc);
+                    if (exc == IntPtr.Zero && val != IntPtr.Zero) return val;
+                }
+            }
+            if (!string.IsNullOrEmpty(fieldName) && _fieldGet != null)
+            {
+                IntPtr fld = FindFieldInHierarchy(klass, fieldName);
+                if (fld != IntPtr.Zero)
+                {
+                    IntPtr ptrBuf = Marshal.AllocHGlobal(IntPtr.Size);
+                    try
+                    {
+                        Marshal.WriteIntPtr(ptrBuf, IntPtr.Zero);
+                        _fieldGet(obj, fld, ptrBuf);
+                        return Marshal.ReadIntPtr(ptrBuf);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(ptrBuf);
+                    }
+                }
+            }
+            return IntPtr.Zero;
+        }
+
+        private static int GetNativeDictCount(IntPtr dictObj)
+        {
+            if (dictObj == IntPtr.Zero || _objectGetClass == null) return -1;
+            IntPtr dc = _objectGetClass(dictObj);
+            if (dc == IntPtr.Zero) return -1;
+            IntPtr getCount = FindMethodInHierarchy(dc, "get_Count", 0);
+            if (getCount == IntPtr.Zero) return -1;
+            IntPtr exc;
+            IntPtr ret = InvokeMethod(getCount, dictObj, null, out exc);
+            if (exc != IntPtr.Zero || ret == IntPtr.Zero) return -1;
+            return Marshal.ReadInt32(UnboxNativeValue(ret), 0);
+        }
+
+        private static bool NativeDictContainsUIntKey(IntPtr dictObj, IntPtr containsMethod, IntPtr keyBuf, uint key)
+        {
+            if (dictObj == IntPtr.Zero || containsMethod == IntPtr.Zero) return false;
+            Marshal.WriteInt32(keyBuf, 0, unchecked((int)key));
+            IntPtr exc;
+            IntPtr ret = InvokeMethod(containsMethod, dictObj, new IntPtr[] { keyBuf }, out exc);
+            if (exc != IntPtr.Zero || ret == IntPtr.Zero) return false;
+            return Marshal.ReadByte(UnboxNativeValue(ret), 0) != 0;
+        }
+
+        private static bool NativeDictAddUIntKey(IntPtr dictObj, IntPtr addMethod, IntPtr keyBuf, uint key, IntPtr valObj)
+        {
+            if (dictObj == IntPtr.Zero || addMethod == IntPtr.Zero || valObj == IntPtr.Zero) return false;
+            Marshal.WriteInt32(keyBuf, 0, unchecked((int)key));
+            IntPtr exc;
+            InvokeMethod(addMethod, dictObj, new IntPtr[] { keyBuf, valObj }, out exc);
+            return exc == IntPtr.Zero;
+        }
+
+        private static IntPtr CreateNativeTmpFontAssetViaFontEngine(IntPtr tmpFontAssetClass, string bundledFont, Action<string> log)
+        {
+            if (tmpFontAssetClass == IntPtr.Zero || _objectNew == null || _arrayNew == null || _arrayHeaderSize == null || _classGetType == null || _typeGetObject == null)
+            {
+                return IntPtr.Zero;
+            }
+
+            try
+            {
+                string fontPath = bundledFont;
+                if (string.IsNullOrEmpty(fontPath) || !File.Exists(fontPath))
+                {
+                    string winFonts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Fonts");
+                    string[] fallbacks = new string[]
+                    {
+                        Path.Combine(winFonts, "arial.ttf"),
+                        Path.Combine(winFonts, "tahoma.ttf"),
+                        Path.Combine(winFonts, "segoeui.ttf")
+                    };
+                    for (int i = 0; i < fallbacks.Length; i++)
+                    {
+                        if (File.Exists(fallbacks[i]))
+                        {
+                            fontPath = fallbacks[i];
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(fontPath) || !File.Exists(fontPath))
+                {
+                    return IntPtr.Zero;
+                }
+
+                IntPtr fontEngineClass = FindClass("UnityEngine.TextCore.LowLevel", "FontEngine");
+                IntPtr scriptableObjClass = FindClass("UnityEngine", "ScriptableObject");
+                IntPtr texClass = FindClass("UnityEngine", "Texture2D");
+                IntPtr matClass = FindClass("UnityEngine", "Material");
+                IntPtr glyphClass = FindClass("UnityEngine.TextCore", "Glyph");
+                IntPtr glyphRectClass = FindClass("UnityEngine.TextCore", "GlyphRect");
+                IntPtr tmpCharClass = FindClass("TMPro", "TMP_Character");
+                IntPtr tmpSettingsClass = FindClass("TMPro", "TMP_Settings");
+                if (fontEngineClass == IntPtr.Zero || scriptableObjClass == IntPtr.Zero || texClass == IntPtr.Zero ||
+                    matClass == IntPtr.Zero || glyphClass == IntPtr.Zero || glyphRectClass == IntPtr.Zero || tmpCharClass == IntPtr.Zero)
+                {
+                    return IntPtr.Zero;
+                }
+
+                IntPtr initFeMethod = FindMethodInHierarchy(fontEngineClass, "InitializeFontEngine", 0);
+                IntPtr loadFace3Method = FindMethodByParamTypesInHierarchy(fontEngineClass, "LoadFontFace", new string[] { "System.String", "System.Int32", "System.Int32" });
+                IntPtr loadFace2Method = loadFace3Method == IntPtr.Zero
+                    ? FindMethodByParamTypesInHierarchy(fontEngineClass, "LoadFontFace", new string[] { "System.String", "System.Int32" })
+                    : IntPtr.Zero;
+                IntPtr getFaceInfoMethod = FindMethodInHierarchy(fontEngineClass, "GetFaceInfo", 0);
+                IntPtr getGlyphIdxMethod = FindMethodByParamTypesInHierarchy(fontEngineClass, "GetGlyphIndex", new string[] { "System.UInt32" });
+                if (getGlyphIdxMethod == IntPtr.Zero) getGlyphIdxMethod = FindMethodInHierarchy(fontEngineClass, "GetGlyphIndex", 1);
+                IntPtr tryAddGlyphMethod = FindMethodByParamTypesInHierarchy(
+                    fontEngineClass,
+                    "TryAddGlyphToTexture",
+                    new string[] { "System.UInt32", "System.Int32", null, null, null, null, "UnityEngine.Texture2D", null }
+                );
+                IntPtr resetAtlasMethod = FindMethodInHierarchy(fontEngineClass, "ResetAtlasTexture", 1);
+
+                IntPtr createInstanceMethod = FindMethodByParamTypesInHierarchy(scriptableObjClass, "CreateInstance", new string[] { "System.Type" });
+                IntPtr texCtor4 = FindMethodByParamTypesInHierarchy(texClass, ".ctor", new string[] { "System.Int32", "System.Int32", "UnityEngine.TextureFormat", "System.Boolean" });
+                IntPtr texApply2 = FindMethodByParamTypesInHierarchy(texClass, "Apply", new string[] { "System.Boolean", "System.Boolean" });
+                IntPtr matCtorShader = FindMethodByParamTypesInHierarchy(matClass, ".ctor", new string[] { "UnityEngine.Shader" });
+                IntPtr matSetTexStr = FindMethodByParamTypesInHierarchy(matClass, "SetTexture", new string[] { "System.String", "UnityEngine.Texture" });
+                IntPtr matSetFloatStr = FindMethodByParamTypesInHierarchy(matClass, "SetFloat", new string[] { "System.String", "System.Single" });
+                IntPtr glyphRectCtor4 = FindMethodByParamTypesInHierarchy(glyphRectClass, ".ctor", new string[] { "System.Int32", "System.Int32", "System.Int32", "System.Int32" });
+                IntPtr charCtor3 = FindMethodByParamTypesInHierarchy(tmpCharClass, ".ctor", new string[] { "System.UInt32", "TMPro.TMP_FontAsset", "UnityEngine.TextCore.Glyph" });
+                IntPtr charCtor2 = charCtor3 == IntPtr.Zero
+                    ? FindMethodByParamTypesInHierarchy(tmpCharClass, ".ctor", new string[] { "System.UInt32", "UnityEngine.TextCore.Glyph" })
+                    : IntPtr.Zero;
+
+                if ((loadFace3Method == IntPtr.Zero && loadFace2Method == IntPtr.Zero) || getFaceInfoMethod == IntPtr.Zero ||
+                    getGlyphIdxMethod == IntPtr.Zero || tryAddGlyphMethod == IntPtr.Zero || createInstanceMethod == IntPtr.Zero ||
+                    texCtor4 == IntPtr.Zero || matCtorShader == IntPtr.Zero || glyphRectCtor4 == IntPtr.Zero ||
+                    (charCtor3 == IntPtr.Zero && charCtor2 == IntPtr.Zero))
+                {
+                    if (log != null)
+                    {
+                        log("WARNING in CreateNativeTmpFontAssetViaFontEngine: missing FontEngine/TMP APIs (load=" + (loadFace3Method != IntPtr.Zero || loadFace2Method != IntPtr.Zero) + ", tryAdd=" + (tryAddGlyphMethod != IntPtr.Zero) + ", charCtor=" + (charCtor3 != IntPtr.Zero || charCtor2 != IntPtr.Zero) + ").");
+                    }
+                    return IntPtr.Zero;
+                }
+
+                IntPtr sdfShader = GetNativeMobileSdfShader(tmpSettingsClass, tmpFontAssetClass, log);
+                if (sdfShader == IntPtr.Zero)
+                {
+                    return IntPtr.Zero;
+                }
+
+                const int pointSize = 48;
+                const int padding = 5;
+                const int atlasW = 2048;
+                const int atlasH = 2048;
+                const int glyphPackingBestShortSide = 0;
+                const int glyphRenderModeSdfaa = 4165;
+                const int textureFormatAlpha8 = 1;
+
+                if (initFeMethod != IntPtr.Zero)
+                {
+                    IntPtr initExc;
+                    InvokeMethod(initFeMethod, IntPtr.Zero, null, out initExc);
+                }
+
+                IntPtr workBuf = Marshal.AllocHGlobal(64);
+                IntPtr tempFaPin = IntPtr.Zero;
+                IntPtr tempTexPin = IntPtr.Zero;
+                try
+                {
+                    // Load font face from TTF file
+                    Marshal.WriteInt32(workBuf, 0, pointSize);
+                    Marshal.WriteInt32(workBuf, 4, 0); // faceIndex
+                    IntPtr pathStr = NewIl2CppString(fontPath);
+                    IntPtr loadExc;
+                    IntPtr loadRet = (loadFace3Method != IntPtr.Zero)
+                        ? InvokeMethod(loadFace3Method, IntPtr.Zero, new IntPtr[] { pathStr, workBuf, (IntPtr)((long)workBuf + 4) }, out loadExc)
+                        : InvokeMethod(loadFace2Method, IntPtr.Zero, new IntPtr[] { pathStr, workBuf }, out loadExc);
+                    if (loadExc != IntPtr.Zero || loadRet == IntPtr.Zero)
+                    {
+                        if (log != null) log("WARNING in CreateNativeTmpFontAssetViaFontEngine: FontEngine.LoadFontFace threw exception.");
+                        return IntPtr.Zero;
+                    }
+                    int loadErr = Marshal.ReadInt32(UnboxNativeValue(loadRet), 0);
+                    if (loadErr != 0)
+                    {
+                        if (log != null) log("WARNING in CreateNativeTmpFontAssetViaFontEngine: FontEngine.LoadFontFace returned error " + loadErr);
+                        return IntPtr.Zero;
+                    }
+
+                    IntPtr fiExc;
+                    IntPtr boxedFaceInfo = InvokeMethod(getFaceInfoMethod, IntPtr.Zero, null, out fiExc);
+                    if (fiExc != IntPtr.Zero || boxedFaceInfo == IntPtr.Zero)
+                    {
+                        return IntPtr.Zero;
+                    }
+
+                    // Create TMP_FontAsset via ScriptableObject.CreateInstance(typeof(TMP_FontAsset))
+                    IntPtr faTypeObj = _typeGetObject(_classGetType(tmpFontAssetClass));
+                    IntPtr ciExc;
+                    IntPtr fa = InvokeMethod(createInstanceMethod, IntPtr.Zero, new IntPtr[] { faTypeObj }, out ciExc);
+                    if (ciExc != IntPtr.Zero || fa == IntPtr.Zero)
+                    {
+                        return IntPtr.Zero;
+                    }
+                    PinIl2CppObject(fa, ref tempFaPin);
+
+                    // Create Texture2D(atlasW, atlasH, Alpha8, false)
+                    IntPtr tex = _objectNew(texClass);
+                    if (tex == IntPtr.Zero) return IntPtr.Zero;
+                    PinIl2CppObject(tex, ref tempTexPin);
+                    Marshal.WriteInt32(workBuf, 0, atlasW);
+                    Marshal.WriteInt32(workBuf, 4, atlasH);
+                    Marshal.WriteInt32(workBuf, 8, textureFormatAlpha8);
+                    Marshal.WriteByte(workBuf, 12, 0); // mipChain = false
+                    IntPtr texExc;
+                    InvokeMethod(texCtor4, tex, new IntPtr[] { workBuf, (IntPtr)((long)workBuf + 4), (IntPtr)((long)workBuf + 8), (IntPtr)((long)workBuf + 12) }, out texExc);
+                    if (texExc != IntPtr.Zero) return IntPtr.Zero;
+
+                    if (resetAtlasMethod != IntPtr.Zero)
+                    {
+                        IntPtr raExc;
+                        InvokeMethod(resetAtlasMethod, IntPtr.Zero, new IntPtr[] { tex }, out raExc);
+                    }
+
+                    IntPtr freeListClass, usedListClass, glyphListClass, charListClass;
+                    IntPtr freeRects = GetOrCreateNativeListField(fa, tmpFontAssetClass, "m_FreeGlyphRects", out freeListClass);
+                    IntPtr usedRects = GetOrCreateNativeListField(fa, tmpFontAssetClass, "m_UsedGlyphRects", out usedListClass);
+                    IntPtr glyphList = GetOrCreateNativeListField(fa, tmpFontAssetClass, "m_GlyphTable", out glyphListClass);
+                    IntPtr charList = GetOrCreateNativeListField(fa, tmpFontAssetClass, "m_CharacterTable", out charListClass);
+                    if (freeRects == IntPtr.Zero || usedRects == IntPtr.Zero || glyphList == IntPtr.Zero || charList == IntPtr.Zero ||
+                        freeListClass == IntPtr.Zero || glyphListClass == IntPtr.Zero || charListClass == IntPtr.Zero)
+                    {
+                        if (log != null) log("WARNING in CreateNativeTmpFontAssetViaFontEngine: Failed to resolve TMP_FontAsset list fields.");
+                        return IntPtr.Zero;
+                    }
+
+                    IntPtr freeAdd = FindMethodInHierarchy(freeListClass, "Add", 1);
+                    IntPtr glyphAdd = FindMethodInHierarchy(glyphListClass, "Add", 1);
+                    IntPtr charAdd = FindMethodInHierarchy(charListClass, "Add", 1);
+                    if (freeAdd == IntPtr.Zero || glyphAdd == IntPtr.Zero || charAdd == IntPtr.Zero)
+                    {
+                        return IntPtr.Zero;
+                    }
+
+                    // Clear lists if needed and seed initial free rect (0, 0, atlasW - 1, atlasH - 1)
+                    IntPtr freeClear = FindMethodInHierarchy(freeListClass, "Clear", 0);
+                    if (freeClear != IntPtr.Zero) { IntPtr ce; InvokeMethod(freeClear, freeRects, null, out ce); }
+                    IntPtr usedClear = usedListClass != IntPtr.Zero ? FindMethodInHierarchy(usedListClass, "Clear", 0) : IntPtr.Zero;
+                    if (usedClear != IntPtr.Zero) { IntPtr ce; InvokeMethod(usedClear, usedRects, null, out ce); }
+                    IntPtr glyphClear = FindMethodInHierarchy(glyphListClass, "Clear", 0);
+                    if (glyphClear != IntPtr.Zero) { IntPtr ce; InvokeMethod(glyphClear, glyphList, null, out ce); }
+                    IntPtr charClear = FindMethodInHierarchy(charListClass, "Clear", 0);
+                    if (charClear != IntPtr.Zero) { IntPtr ce; InvokeMethod(charClear, charList, null, out ce); }
+
+                    IntPtr boxedRect = _objectNew(glyphRectClass);
+                    if (boxedRect == IntPtr.Zero) return IntPtr.Zero;
+                    IntPtr rectPtr = UnboxNativeValue(boxedRect);
+                    Marshal.WriteInt32(workBuf, 0, 0);
+                    Marshal.WriteInt32(workBuf, 4, 0);
+                    Marshal.WriteInt32(workBuf, 8, atlasW - 1);
+                    Marshal.WriteInt32(workBuf, 12, atlasH - 1);
+                    IntPtr rCtorExc;
+                    InvokeMethod(glyphRectCtor4, rectPtr, new IntPtr[] { workBuf, (IntPtr)((long)workBuf + 4), (IntPtr)((long)workBuf + 8), (IntPtr)((long)workBuf + 12) }, out rCtorExc);
+                    if (rCtorExc != IntPtr.Zero) return IntPtr.Zero;
+                    IntPtr rAddExc;
+                    InvokeMethod(freeAdd, freeRects, new IntPtr[] { rectPtr }, out rAddExc);
+                    if (rAddExc != IntPtr.Zero) return IntPtr.Zero;
+
+                    // Pack target Arabic codepoints (Presentation Forms-B first)
+                    IntPtr setAtlasIndexMethod = FindMethodInHierarchy(glyphClass, "set_atlasIndex", 1);
+                    IntPtr getGlyphIdProp = FindMethodInHierarchy(glyphClass, "get_index", 0);
+                    IntPtr setTextAssetMethod = FindMethodInHierarchy(tmpCharClass, "set_textAsset", 1);
+                    IntPtr setCharGlyphMethod = FindMethodInHierarchy(tmpCharClass, "set_glyph", 1);
+
+                    List<uint> targetCps = BuildPrioritizedArabicCodepoints();
+                    Dictionary<uint, IntPtr> glyphByIndex = new Dictionary<uint, IntPtr>();
+                    List<uint> packedCps = new List<uint>();
+                    List<IntPtr> packedChars = new List<IntPtr>();
+                    List<IntPtr> packedGlyphs = new List<IntPtr>();
+                    List<uint> packedGids = new List<uint>();
+
+                    Marshal.WriteInt32(workBuf, 8, padding);
+                    Marshal.WriteInt32(workBuf, 12, glyphPackingBestShortSide);
+                    Marshal.WriteInt32(workBuf, 16, glyphRenderModeSdfaa);
+                    Marshal.WriteInt32(workBuf, 20, 0); // zero int for atlasIndex
+
+                    IntPtr outGlyphSlot = (IntPtr)((long)workBuf + 32);
+                    int uniqueCount = 0;
+                    int charCount = 0;
+                    int giExcCount = 0, agExcCount = 0, gaExcCount = 0, chExcCount = 0, caExcCount = 0;
+
+                    for (int i = 0; i < targetCps.Count; i++)
+                    {
+                        uint cp = targetCps[i];
+                        Marshal.WriteInt32(workBuf, 0, unchecked((int)cp));
+                        IntPtr giExc;
+                        IntPtr giRet = InvokeMethod(getGlyphIdxMethod, IntPtr.Zero, new IntPtr[] { workBuf }, out giExc);
+                        if (giExc != IntPtr.Zero || giRet == IntPtr.Zero)
+                        {
+                            if (giExc != IntPtr.Zero) giExcCount++;
+                            continue;
+                        }
+                        uint glyphIndex = unchecked((uint)Marshal.ReadInt32(UnboxNativeValue(giRet), 0));
+                        if (glyphIndex == 0) continue;
+
+                        IntPtr glyphObj;
+                        if (!glyphByIndex.TryGetValue(glyphIndex, out glyphObj))
+                        {
+                            Marshal.WriteInt32(workBuf, 4, unchecked((int)glyphIndex));
+                            Marshal.WriteIntPtr(outGlyphSlot, IntPtr.Zero);
+                            IntPtr agExc;
+                            IntPtr agRet = InvokeMethod(
+                                tryAddGlyphMethod,
+                                IntPtr.Zero,
+                                new IntPtr[]
+                                {
+                                    (IntPtr)((long)workBuf + 4),
+                                    (IntPtr)((long)workBuf + 8),
+                                    (IntPtr)((long)workBuf + 12),
+                                    freeRects,
+                                    usedRects,
+                                    (IntPtr)((long)workBuf + 16),
+                                    tex,
+                                    outGlyphSlot
+                                },
+                                out agExc
+                            );
+                            if (agExc != IntPtr.Zero || agRet == IntPtr.Zero)
+                            {
+                                if (agExc != IntPtr.Zero) agExcCount++;
+                                continue;
+                            }
+                            if (Marshal.ReadByte(UnboxNativeValue(agRet), 0) == 0) continue;
+                            glyphObj = Marshal.ReadIntPtr(outGlyphSlot);
+                            if (glyphObj == IntPtr.Zero) continue;
+
+                            if (setAtlasIndexMethod != IntPtr.Zero)
+                            {
+                                IntPtr aiExc;
+                                InvokeMethod(setAtlasIndexMethod, glyphObj, new IntPtr[] { (IntPtr)((long)workBuf + 20) }, out aiExc);
+                            }
+                            IntPtr gaExc;
+                            InvokeMethod(glyphAdd, glyphList, new IntPtr[] { glyphObj }, out gaExc);
+                            if (gaExc != IntPtr.Zero)
+                            {
+                                gaExcCount++;
+                                continue;
+                            }
+
+                            uint actualGid = glyphIndex;
+                            if (getGlyphIdProp != IntPtr.Zero)
+                            {
+                                IntPtr gidExc;
+                                IntPtr gidRet = InvokeMethod(getGlyphIdProp, glyphObj, null, out gidExc);
+                                if (gidExc == IntPtr.Zero && gidRet != IntPtr.Zero)
+                                {
+                                    actualGid = unchecked((uint)Marshal.ReadInt32(UnboxNativeValue(gidRet), 0));
+                                }
+                            }
+                            glyphByIndex[glyphIndex] = glyphObj;
+                            packedGlyphs.Add(glyphObj);
+                            packedGids.Add(actualGid);
+                            uniqueCount++;
+                        }
+
+                        IntPtr chObj = _objectNew(tmpCharClass);
+                        if (chObj == IntPtr.Zero) continue;
+                        IntPtr chExc;
+                        if (charCtor3 != IntPtr.Zero)
+                        {
+                            InvokeMethod(charCtor3, chObj, new IntPtr[] { workBuf, fa, glyphObj }, out chExc);
+                        }
+                        else
+                        {
+                            InvokeMethod(charCtor2, chObj, new IntPtr[] { workBuf, glyphObj }, out chExc);
+                        }
+                        if (chExc != IntPtr.Zero)
+                        {
+                            chExcCount++;
+                            continue;
+                        }
+                        if (setTextAssetMethod != IntPtr.Zero)
+                        {
+                            IntPtr taExc;
+                            InvokeMethod(setTextAssetMethod, chObj, new IntPtr[] { fa }, out taExc);
+                        }
+                        if (setCharGlyphMethod != IntPtr.Zero)
+                        {
+                            IntPtr cgExc;
+                            InvokeMethod(setCharGlyphMethod, chObj, new IntPtr[] { glyphObj }, out cgExc);
+                        }
+
+                        IntPtr caExc;
+                        InvokeMethod(charAdd, charList, new IntPtr[] { chObj }, out caExc);
+                        if (caExc == IntPtr.Zero)
+                        {
+                            packedCps.Add(cp);
+                            packedChars.Add(chObj);
+                            charCount++;
+                        }
+                        else
+                        {
+                            caExcCount++;
+                        }
+                    }
+
+                    if (giExcCount > 0 || agExcCount > 0 || gaExcCount > 0 || chExcCount > 0 || caExcCount > 0)
+                    {
+                        if (log != null)
+                        {
+                            log("WARNING in CreateNativeTmpFontAssetViaFontEngine pack exceptions: gi=" + giExcCount + ", ag=" + agExcCount + ", ga=" + gaExcCount + ", ch=" + chExcCount + ", ca=" + caExcCount);
+                        }
+                    }
+
+                    if (charCount == 0)
+                    {
+                        if (log != null) log("WARNING in CreateNativeTmpFontAssetViaFontEngine: 0 Arabic glyphs packed from " + fontPath);
+                        return IntPtr.Zero;
+                    }
+
+                    if (texApply2 != IntPtr.Zero)
+                    {
+                        Marshal.WriteByte(workBuf, 0, 0);
+                        Marshal.WriteByte(workBuf, 1, 0);
+                        IntPtr apExc;
+                        InvokeMethod(texApply2, tex, new IntPtr[] { workBuf, (IntPtr)((long)workBuf + 1) }, out apExc);
+                    }
+
+                    // Create SDF Material
+                    IntPtr mat = _objectNew(matClass);
+                    if (mat == IntPtr.Zero) return IntPtr.Zero;
+                    IntPtr mCtorExc;
+                    InvokeMethod(matCtorShader, mat, new IntPtr[] { sdfShader }, out mCtorExc);
+                    if (mCtorExc != IntPtr.Zero) return IntPtr.Zero;
+
+                    if (matSetTexStr != IntPtr.Zero)
+                    {
+                        IntPtr stExc;
+                        InvokeMethod(matSetTexStr, mat, new IntPtr[] { NewIl2CppString("_MainTex"), tex }, out stExc);
+                    }
+                    if (matSetFloatStr != IntPtr.Zero)
+                    {
+                        float normalStyle = 0f;
+                        float boldStyle = 0.75f;
+                        IntPtr nsFld = FindFieldInHierarchy(tmpFontAssetClass, "normalStyle");
+                        IntPtr bsFld = FindFieldInHierarchy(tmpFontAssetClass, "boldStyle");
+                        if (nsFld != IntPtr.Zero && _fieldGet != null)
+                        {
+                            _fieldGet(fa, nsFld, workBuf);
+                            normalStyle = ReadFloatAt(workBuf, 0);
+                        }
+                        if (bsFld != IntPtr.Zero && _fieldGet != null)
+                        {
+                            _fieldGet(fa, bsFld, workBuf);
+                            boldStyle = ReadFloatAt(workBuf, 0);
+                        }
+
+                        string[] fNames = new string[] { "_TextureWidth", "_TextureHeight", "_GradientScale", "_WeightNormal", "_WeightBold" };
+                        float[] fVals = new float[] { (float)atlasW, (float)atlasH, (float)(padding + 1), normalStyle, boldStyle };
+                        for (int i = 0; i < fNames.Length; i++)
+                        {
+                            WriteFloatToPtr(workBuf, fVals[i]);
+                            IntPtr sfExc;
+                            InvokeMethod(matSetFloatStr, mat, new IntPtr[] { NewIl2CppString(fNames[i]), workBuf }, out sfExc);
+                        }
+                    }
+
+                    // Populate TMP_FontAsset properties & fields
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_version", "m_Version", NewIl2CppString("1.1.0"));
+                    IntPtr fiPtr = UnboxNativeValue(boxedFaceInfo);
+                    IntPtr setFaceInfoMethod = FindMethodInHierarchy(tmpFontAssetClass, "set_faceInfo", 1);
+                    if (setFaceInfoMethod != IntPtr.Zero)
+                    {
+                        IntPtr sfiExc;
+                        InvokeMethod(setFaceInfoMethod, fa, new IntPtr[] { fiPtr }, out sfiExc);
+                    }
+                    else if (_fieldSet != null)
+                    {
+                        IntPtr fiFld = FindFieldInHierarchy(tmpFontAssetClass, "m_FaceInfo");
+                        if (fiFld != IntPtr.Zero) _fieldSet(fa, fiFld, fiPtr);
+                    }
+                    NormalizeNativeTmpFaceInfo(fa, tmpFontAssetClass, log);
+
+                    SetNativePropOrFieldInt(fa, tmpFontAssetClass, "set_atlasPopulationMode", "m_AtlasPopulationMode", 0); // Static
+                    SetNativePropOrFieldInt(fa, tmpFontAssetClass, "set_atlasWidth", "m_AtlasWidth", atlasW);
+                    SetNativePropOrFieldInt(fa, tmpFontAssetClass, "set_atlasHeight", "m_AtlasHeight", atlasH);
+                    SetNativePropOrFieldInt(fa, tmpFontAssetClass, "set_atlasPadding", "m_AtlasPadding", padding);
+                    SetNativePropOrFieldInt(fa, tmpFontAssetClass, "set_atlasRenderMode", "m_AtlasRenderMode", glyphRenderModeSdfaa);
+                    SetNativePropOrFieldBool(fa, tmpFontAssetClass, "set_isMultiAtlasTexturesEnabled", "m_IsMultiAtlasTexturesEnabled", false);
+
+                    IntPtr texArr = _arrayNew(texClass, (UIntPtr)1);
+                    if (texArr != IntPtr.Zero)
+                    {
+                        WriteIl2CppManagedRef(texArr, new IntPtr(texArr.ToInt64() + _arrayHeaderSize()), tex);
+                        SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_atlasTextures", "m_AtlasTextures", texArr);
+                    }
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, null, "m_AtlasTexture", tex);
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, null, "atlas", tex);
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_material", "material", mat);
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, null, "m_Material", mat);
+
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_freeGlyphRects", "m_FreeGlyphRects", freeRects);
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_usedGlyphRects", "m_UsedGlyphRects", usedRects);
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_glyphTable", "m_GlyphTable", glyphList);
+                    SetNativePropOrFieldObj(fa, tmpFontAssetClass, "set_characterTable", "m_CharacterTable", charList);
+
+                    IntPtr readDefMethod = FindMethodInHierarchy(tmpFontAssetClass, "ReadFontAssetDefinition", 0);
+                    if (readDefMethod != IntPtr.Zero)
+                    {
+                        IntPtr rdExc;
+                        InvokeMethod(readDefMethod, fa, null, out rdExc);
+                        if (rdExc != IntPtr.Zero)
+                        {
+                            if (log != null)
+                            {
+                                log("WARNING in CreateNativeTmpFontAssetViaFontEngine: ReadFontAssetDefinition threw: " + DescribeIl2CppException(rdExc));
+                            }
+                            IntPtr initGlyphDict = FindMethodInHierarchy(tmpFontAssetClass, "InitializeGlyphLookupDictionary", 0);
+                            if (initGlyphDict != IntPtr.Zero)
+                            {
+                                IntPtr igExc;
+                                InvokeMethod(initGlyphDict, fa, null, out igExc);
+                                if (igExc != IntPtr.Zero && log != null)
+                                {
+                                    log("WARNING in InitializeGlyphLookupDictionary: " + DescribeIl2CppException(igExc));
+                                }
+                            }
+                            IntPtr initCharDict = FindMethodInHierarchy(tmpFontAssetClass, "InitializeCharacterLookupDictionary", 0);
+                            if (initCharDict != IntPtr.Zero)
+                            {
+                                IntPtr icExc;
+                                InvokeMethod(initCharDict, fa, null, out icExc);
+                                if (icExc != IntPtr.Zero && log != null)
+                                {
+                                    log("WARNING in InitializeCharacterLookupDictionary: " + DescribeIl2CppException(icExc));
+                                }
+                            }
+                        }
+                    }
+
+                    // Verify and unconditionally backfill glyph & character lookup dictionaries
+                    IntPtr glyphDict = GetNativeDictFromPropOrField(fa, tmpFontAssetClass, "get_glyphLookupTable", "m_GlyphLookupDictionary");
+                    IntPtr charDict = GetNativeDictFromPropOrField(fa, tmpFontAssetClass, "get_characterLookupTable", "m_CharacterLookupDictionary");
+                    int initialCharDictCount = GetNativeDictCount(charDict);
+                    int initialGlyphDictCount = GetNativeDictCount(glyphDict);
+
+                    if (glyphDict != IntPtr.Zero && _objectGetClass != null)
+                    {
+                        IntPtr gdc = _objectGetClass(glyphDict);
+                        IntPtr gContains = gdc != IntPtr.Zero ? FindMethodInHierarchy(gdc, "ContainsKey", 1) : IntPtr.Zero;
+                        IntPtr gAdd = gdc != IntPtr.Zero ? FindMethodInHierarchy(gdc, "Add", 2) : IntPtr.Zero;
+                        if (gContains != IntPtr.Zero && gAdd != IntPtr.Zero)
+                        {
+                            for (int i = 0; i < packedGids.Count; i++)
+                            {
+                                uint gid = packedGids[i];
+                                if (gid == 0) continue;
+                                if (!NativeDictContainsUIntKey(glyphDict, gContains, workBuf, gid))
+                                {
+                                    NativeDictAddUIntKey(glyphDict, gAdd, workBuf, gid, packedGlyphs[i]);
+                                }
+                            }
+                        }
+                    }
+
+                    int backfilledChars = 0;
+                    IntPtr addCacheMethod = FindMethodInHierarchy(tmpFontAssetClass, "AddCharacterToLookupCache", 2);
+                    IntPtr cdc = (charDict != IntPtr.Zero && _objectGetClass != null) ? _objectGetClass(charDict) : IntPtr.Zero;
+                    IntPtr cContains = cdc != IntPtr.Zero ? FindMethodInHierarchy(cdc, "ContainsKey", 1) : IntPtr.Zero;
+                    IntPtr cAdd = cdc != IntPtr.Zero ? FindMethodInHierarchy(cdc, "Add", 2) : IntPtr.Zero;
+
+                    if (charDict != IntPtr.Zero && cContains != IntPtr.Zero)
+                    {
+                        for (int i = 0; i < packedCps.Count; i++)
+                        {
+                            uint cp = packedCps[i];
+                            if (!NativeDictContainsUIntKey(charDict, cContains, workBuf, cp))
+                            {
+                                bool fixedEntry = false;
+                                if (addCacheMethod != IntPtr.Zero)
+                                {
+                                    Marshal.WriteInt32(workBuf, 0, unchecked((int)cp));
+                                    IntPtr acExc;
+                                    InvokeMethod(addCacheMethod, fa, new IntPtr[] { workBuf, packedChars[i] }, out acExc);
+                                    if (acExc == IntPtr.Zero && NativeDictContainsUIntKey(charDict, cContains, workBuf, cp))
+                                    {
+                                        fixedEntry = true;
+                                    }
+                                }
+                                if (!fixedEntry && cAdd != IntPtr.Zero)
+                                {
+                                    fixedEntry = NativeDictAddUIntKey(charDict, cAdd, workBuf, cp, packedChars[i]);
+                                }
+                                if (fixedEntry)
+                                {
+                                    backfilledChars++;
+                                }
+                            }
+                        }
+                    }
+
+                    int finalCharDictCount = GetNativeDictCount(charDict);
+                    int finalGlyphDictCount = GetNativeDictCount(glyphDict);
+                    if (log != null)
+                    {
+                        string probeInfo = string.Empty;
+                        if (charDict != IntPtr.Zero && cContains != IntPtr.Zero)
+                        {
+                            probeInfo =
+                                ", probes[FE8D=" + NativeDictContainsUIntKey(charDict, cContains, workBuf, 0xFE8Du) +
+                                ", FEB8=" + NativeDictContainsUIntKey(charDict, cContains, workBuf, 0xFEB8u) +
+                                ", FEBA=" + NativeDictContainsUIntKey(charDict, cContains, workBuf, 0xFEBAu) +
+                                ", FEDF=" + NativeDictContainsUIntKey(charDict, cContains, workBuf, 0xFEDFu) +
+                                ", FEE1=" + NativeDictContainsUIntKey(charDict, cContains, workBuf, 0xFEE1u) +
+                                ", FEF4=" + NativeDictContainsUIntKey(charDict, cContains, workBuf, 0xFEF4u) + "]";
+                        }
+                        log(
+                            "TMP_FontAsset lookup stats: glyphTable=" + uniqueCount +
+                            ", charTable=" + charCount +
+                            ", glyphDict=" + initialGlyphDictCount + "->" + finalGlyphDictCount +
+                            ", charDict=" + initialCharDictCount + "->" + finalCharDictCount +
+                            ", backfilled=" + backfilledChars +
+                            probeInfo
+                        );
+                    }
+
+                    IntPtr unityObjClass = FindClass("UnityEngine", "Object");
+                    if (unityObjClass != IntPtr.Zero)
+                    {
+                        IntPtr setName = FindMethodInHierarchy(unityObjClass, "set_name", 1);
+                        IntPtr setHide = FindMethodInHierarchy(unityObjClass, "set_hideFlags", 1);
+                        IntPtr ddol = FindMethodInHierarchy(unityObjClass, "DontDestroyOnLoad", 1);
+                        if (setName != IntPtr.Zero)
+                        {
+                            IntPtr e;
+                            InvokeMethod(setName, tex, new IntPtr[] { NewIl2CppString("ArabicFallbackSDF Atlas") }, out e);
+                            InvokeMethod(setName, mat, new IntPtr[] { NewIl2CppString("ArabicFallbackSDF Material") }, out e);
+                            InvokeMethod(setName, fa, new IntPtr[] { NewIl2CppString("ArabicFallbackSDF") }, out e);
+                        }
+                        if (setHide != IntPtr.Zero)
+                        {
+                            Marshal.WriteInt32(workBuf, 0, 52); // HideFlags.DontSave
+                            IntPtr e;
+                            InvokeMethod(setHide, tex, new IntPtr[] { workBuf }, out e);
+                            InvokeMethod(setHide, mat, new IntPtr[] { workBuf }, out e);
+                            InvokeMethod(setHide, fa, new IntPtr[] { workBuf }, out e);
+                        }
+                        if (ddol != IntPtr.Zero)
+                        {
+                            IntPtr e;
+                            InvokeMethod(ddol, IntPtr.Zero, new IntPtr[] { tex }, out e);
+                            InvokeMethod(ddol, IntPtr.Zero, new IntPtr[] { mat }, out e);
+                            InvokeMethod(ddol, IntPtr.Zero, new IntPtr[] { fa }, out e);
+                        }
+                    }
+
+                    if (log != null)
+                    {
+                        log("Created native ArabicFallbackSDF via FontEngine (glyphs=" + uniqueCount + ", chars=" + charCount + ").");
+                    }
+                    return fa;
+                }
+                finally
+                {
+                    if (_gchandleFree != null)
+                    {
+                        if (tempTexPin != IntPtr.Zero)
+                        {
+                            try { _gchandleFree(tempTexPin); } catch { }
+                        }
+                        if (tempFaPin != IntPtr.Zero)
+                        {
+                            try { _gchandleFree(tempFaPin); } catch { }
+                        }
+                    }
+                    Marshal.FreeHGlobal(workBuf);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (log != null)
+                {
+                    log("WARNING in CreateNativeTmpFontAssetViaFontEngine: " + ex.Message);
+                }
+                return IntPtr.Zero;
+            }
         }
 
         private static void WriteFloatToPtr(IntPtr buf, float val)
@@ -10986,9 +12555,149 @@ namespace ArabicTranslatorRuntime
             }
         }
 
+        private static void AttachNativeFallbackToLoadedFontAssets(IntPtr tmpFontAssetClass, IntPtr arabicFontAsset, Action<string> log)
+        {
+            if (tmpFontAssetClass == IntPtr.Zero || arabicFontAsset == IntPtr.Zero ||
+                _classGetType == null || _typeGetObject == null || _arrayLength == null || _arrayHeaderSize == null)
+            {
+                return;
+            }
+            try
+            {
+                IntPtr resClass = FindClass("UnityEngine", "Resources");
+                IntPtr findMethod = FindMethodInHierarchy(resClass, "FindObjectsOfTypeAll", 1);
+                if (findMethod == IntPtr.Zero)
+                {
+                    IntPtr apiClass = FindClass("UnityEngine", "ResourcesAPIInternal");
+                    findMethod = FindMethodInHierarchy(apiClass, "FindObjectsOfTypeAll", 1);
+                }
+                if (findMethod == IntPtr.Zero) return;
+
+                IntPtr faType = _classGetType(tmpFontAssetClass);
+                IntPtr faTypeObj = faType != IntPtr.Zero ? _typeGetObject(faType) : IntPtr.Zero;
+                if (faTypeObj == IntPtr.Zero) return;
+
+                IntPtr exc;
+                IntPtr arr = InvokeMethod(findMethod, IntPtr.Zero, new IntPtr[] { faTypeObj }, out exc);
+                if (exc != IntPtr.Zero || arr == IntPtr.Zero) return;
+
+                int count = (int)_arrayLength(arr);
+                int headerSz = _arrayHeaderSize();
+                _lastLoadedFontAssetCount = count;
+                if (count <= 0 || headerSz <= 0) return;
+
+                IntPtr getFbTable = FindMethodInHierarchy(tmpFontAssetClass, "get_fallbackFontAssetTable", 0);
+                if (getFbTable == IntPtr.Zero) return;
+
+                IntPtr idxBuf = Marshal.AllocHGlobal(4);
+                Marshal.WriteInt32(idxBuf, 0);
+                int attachedCount = 0;
+                try
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr faObj = Marshal.ReadIntPtr(arr, headerSz + i * IntPtr.Size);
+                        if (faObj == IntPtr.Zero || faObj == arabicFontAsset) continue;
+
+                        IntPtr tblExc;
+                        IntPtr tbl = InvokeMethod(getFbTable, faObj, null, out tblExc);
+                        if (tblExc != IntPtr.Zero || tbl == IntPtr.Zero) continue;
+
+                        IntPtr tblClass = _objectGetClass != null ? _objectGetClass(tbl) : IntPtr.Zero;
+                        if (tblClass == IntPtr.Zero) continue;
+
+                        IntPtr containsMethod = FindMethodInHierarchy(tblClass, "Contains", 1);
+                        if (containsMethod != IntPtr.Zero)
+                        {
+                            IntPtr cExc;
+                            IntPtr cRet = InvokeMethod(containsMethod, tbl, new IntPtr[] { arabicFontAsset }, out cExc);
+                            if (cExc == IntPtr.Zero && cRet != IntPtr.Zero && Marshal.ReadByte(UnboxNativeValue(cRet), 0) != 0)
+                            {
+                                continue;
+                            }
+                        }
+
+                        IntPtr insertMethod = FindMethodInHierarchy(tblClass, "Insert", 2);
+                        if (insertMethod != IntPtr.Zero)
+                        {
+                            IntPtr insExc;
+                            InvokeMethod(insertMethod, tbl, new IntPtr[] { idxBuf, arabicFontAsset }, out insExc);
+                            if (insExc == IntPtr.Zero)
+                            {
+                                attachedCount++;
+                                continue;
+                            }
+                        }
+                        IntPtr addMethod = FindMethodInHierarchy(tblClass, "Add", 1);
+                        if (addMethod != IntPtr.Zero)
+                        {
+                            IntPtr addExc;
+                            InvokeMethod(addMethod, tbl, new IntPtr[] { arabicFontAsset }, out addExc);
+                            if (addExc == IntPtr.Zero) attachedCount++;
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(idxBuf);
+                }
+                if (attachedCount > 0 && log != null)
+                {
+                    log("Attached ArabicFallbackSDF to fallbackFontAssetTable on " + attachedCount + " loaded TMP_FontAsset(s).");
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        public static void EnsureNativeFallbackOnLoadedFontAssets(Action<string> log)
+        {
+            if (!_nativeTmpFallbackAttached || _nativeArabicFontAsset == IntPtr.Zero || IsShuttingDown)
+            {
+                return;
+            }
+            if (!IsAttached || _domain == IntPtr.Zero || _classGetType == null || _typeGetObject == null || _arrayLength == null || _arrayHeaderSize == null)
+            {
+                return;
+            }
+            try
+            {
+                EnsureCurrentThreadAttached();
+                IntPtr tmpFontAssetClass = FindClass("TMPro", "TMP_FontAsset");
+                if (tmpFontAssetClass == IntPtr.Zero) return;
+
+                IntPtr resClass = FindClass("UnityEngine", "Resources");
+                IntPtr findMethod = FindMethodInHierarchy(resClass, "FindObjectsOfTypeAll", 1);
+                if (findMethod == IntPtr.Zero)
+                {
+                    IntPtr apiClass = FindClass("UnityEngine", "ResourcesAPIInternal");
+                    findMethod = FindMethodInHierarchy(apiClass, "FindObjectsOfTypeAll", 1);
+                }
+                if (findMethod == IntPtr.Zero) return;
+
+                IntPtr faType = _classGetType(tmpFontAssetClass);
+                IntPtr faTypeObj = faType != IntPtr.Zero ? _typeGetObject(faType) : IntPtr.Zero;
+                if (faTypeObj == IntPtr.Zero) return;
+
+                IntPtr exc;
+                IntPtr arr = InvokeMethod(findMethod, IntPtr.Zero, new IntPtr[] { faTypeObj }, out exc);
+                if (exc != IntPtr.Zero || arr == IntPtr.Zero) return;
+
+                int count = (int)_arrayLength(arr);
+                if (count > 0 && count != _lastLoadedFontAssetCount)
+                {
+                    AttachNativeFallbackToLoadedFontAssets(tmpFontAssetClass, _nativeArabicFontAsset, log);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         public static bool EnsureNativeTmpFallbackFont(Action<string> log)
         {
-            if (_nativeTmpFallbackAttached || _nativeTmpFallbackAttempted)
+            if (_nativeTmpFallbackAttached || _nativeTmpFallbackAttempted || IsShuttingDown)
             {
                 return false;
             }
@@ -10999,11 +12708,11 @@ namespace ArabicTranslatorRuntime
 
             try
             {
-                _threadAttach(_domain);
+                EnsureCurrentThreadAttached();
                 IntPtr tmpSettingsClass = FindClass("TMPro", "TMP_Settings");
                 IntPtr tmpFontAssetClass = FindClass("TMPro", "TMP_FontAsset");
                 IntPtr unityFontClass = FindClass("UnityEngine", "Font");
-                if (tmpSettingsClass == IntPtr.Zero || tmpFontAssetClass == IntPtr.Zero || unityFontClass == IntPtr.Zero)
+                if (tmpSettingsClass == IntPtr.Zero || tmpFontAssetClass == IntPtr.Zero)
                 {
                     return false;
                 }
@@ -11095,6 +12804,7 @@ namespace ArabicTranslatorRuntime
                 if (added)
                 {
                     _nativeTmpFallbackAttached = true;
+                    AttachNativeFallbackToLoadedFontAssets(tmpFontAssetClass, _nativeArabicFontAsset, log);
                     if (log != null)
                     {
                         log("Created and attached native ArabicFallbackSDF to TMP_Settings.fallbackFontAssets.");
@@ -11115,13 +12825,13 @@ namespace ArabicTranslatorRuntime
 
         public static void ForceAllNativeTmpMeshUpdates(Action<string> log)
         {
-            if (!IsAttached || _domain == IntPtr.Zero || _threadAttach == null || _classGetType == null || _typeGetObject == null)
+            if (!IsAttached || _domain == IntPtr.Zero || _threadAttach == null || _classGetType == null || _typeGetObject == null || IsShuttingDown)
             {
                 return;
             }
             try
             {
-                _threadAttach(_domain);
+                EnsureCurrentThreadAttached();
                 IntPtr resClass = FindClass("UnityEngine", "Resources");
                 IntPtr findMethod = FindMethodInHierarchy(resClass, "FindObjectsOfTypeAll", 1);
                 if (findMethod == IntPtr.Zero)
@@ -11197,7 +12907,7 @@ namespace ArabicTranslatorRuntime
 
         public static void ApplyNativeIl2CppOverrides(OverrideTranslationStore store, Action<string> log, bool forceRefreshTmpMesh)
         {
-            if (!IsAttached || _domain == IntPtr.Zero || _threadAttach == null)
+            if (!IsAttached || _domain == IntPtr.Zero || _threadAttach == null || IsShuttingDown)
             {
                 return;
             }
@@ -11208,7 +12918,7 @@ namespace ArabicTranslatorRuntime
 
             try
             {
-                _threadAttach(_domain);
+                EnsureCurrentThreadAttached();
                 IntPtr resClass = FindClass("UnityEngine", "Resources");
                 IntPtr findMethod = FindMethodInHierarchy(resClass, "FindObjectsOfTypeAll", 1);
                 if (findMethod == IntPtr.Zero)
@@ -11403,6 +13113,205 @@ namespace ArabicTranslatorRuntime
             return BitConverter.ToSingle(BitConverter.GetBytes(raw), 0);
         }
 
+        private static bool HasNativeComponentByType(IntPtr compObj, IntPtr getCompMethod, IntPtr targetClass)
+        {
+            if (compObj == IntPtr.Zero || getCompMethod == IntPtr.Zero || targetClass == IntPtr.Zero ||
+                _classGetType == null || _typeGetObject == null)
+            {
+                return false;
+            }
+            IntPtr t = _classGetType(targetClass);
+            IntPtr tObj = t != IntPtr.Zero ? _typeGetObject(t) : IntPtr.Zero;
+            if (tObj == IntPtr.Zero) return false;
+            IntPtr exc;
+            IntPtr c = InvokeMethod(getCompMethod, compObj, new IntPtr[] { tObj }, out exc);
+            return (exc == IntPtr.Zero && c != IntPtr.Zero);
+        }
+
+        private static bool HasNativeHorizontalPreferredFitter(IntPtr compObj, IntPtr compClass)
+        {
+            if (compObj == IntPtr.Zero || compClass == IntPtr.Zero || _classGetType == null || _typeGetObject == null)
+            {
+                return false;
+            }
+            try
+            {
+                IntPtr getTransform = FindMethodInHierarchy(compClass, "get_transform", 0);
+                IntPtr getComp = FindMethodByParamTypesInHierarchy(compClass, "GetComponent", new string[] { "System.Type" });
+                if (getTransform == IntPtr.Zero || getComp == IntPtr.Zero)
+                {
+                    return false;
+                }
+                IntPtr csfClass = FindClass("UnityEngine.UI", "ContentSizeFitter");
+                if (csfClass == IntPtr.Zero)
+                {
+                    return false;
+                }
+                IntPtr csfType = _classGetType(csfClass);
+                IntPtr csfTypeObj = csfType != IntPtr.Zero ? _typeGetObject(csfType) : IntPtr.Zero;
+                if (csfTypeObj == IntPtr.Zero)
+                {
+                    return false;
+                }
+                IntPtr getHorizFit = FindMethodInHierarchy(csfClass, "get_horizontalFit", 0);
+                IntPtr getActiveEnabled = FindMethodInHierarchy(csfClass, "get_isActiveAndEnabled", 0);
+                if (getHorizFit == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                IntPtr canvasClass = FindClass("UnityEngine", "Canvas");
+                IntPtr scrollRectClass = FindClass("UnityEngine.UI", "ScrollRect");
+                IntPtr maskClass = FindClass("UnityEngine.UI", "Mask");
+                IntPtr rectMaskClass = FindClass("UnityEngine.UI", "RectMask2D");
+
+                IntPtr tExc;
+                IntPtr cur = InvokeMethod(getTransform, compObj, null, out tExc);
+                if (tExc != IntPtr.Zero || cur == IntPtr.Zero)
+                {
+                    return false;
+                }
+
+                for (int depth = 0; depth < 6 && cur != IntPtr.Zero; depth++)
+                {
+                    if (depth > 0)
+                    {
+                        if (HasNativeComponentByType(cur, getComp, canvasClass) ||
+                            HasNativeComponentByType(cur, getComp, scrollRectClass) ||
+                            HasNativeComponentByType(cur, getComp, maskClass) ||
+                            HasNativeComponentByType(cur, getComp, rectMaskClass))
+                        {
+                            break;
+                        }
+                    }
+
+                    IntPtr cExc;
+                    IntPtr csf = InvokeMethod(getComp, cur, new IntPtr[] { csfTypeObj }, out cExc);
+                    if (cExc == IntPtr.Zero && csf != IntPtr.Zero)
+                    {
+                        bool enabled = true;
+                        if (getActiveEnabled != IntPtr.Zero)
+                        {
+                            IntPtr eExc;
+                            IntPtr eRet = InvokeMethod(getActiveEnabled, csf, null, out eExc);
+                            if (eExc == IntPtr.Zero && eRet != IntPtr.Zero)
+                            {
+                                enabled = Marshal.ReadByte(UnboxNativeValue(eRet), 0) != 0;
+                            }
+                        }
+                        if (enabled)
+                        {
+                            IntPtr hExc;
+                            IntPtr hRet = InvokeMethod(getHorizFit, csf, null, out hExc);
+                            if (hExc == IntPtr.Zero && hRet != IntPtr.Zero && Marshal.ReadInt32(UnboxNativeValue(hRet), 0) == 2)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+
+                    IntPtr curClass = _objectGetClass != null ? _objectGetClass(cur) : IntPtr.Zero;
+                    IntPtr getParent = curClass != IntPtr.Zero ? FindMethodInHierarchy(curClass, "get_parent", 0) : IntPtr.Zero;
+                    if (getParent == IntPtr.Zero) break;
+                    IntPtr pExc;
+                    cur = InvokeMethod(getParent, cur, null, out pExc);
+                    if (pExc != IntPtr.Zero) break;
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        private static void FitNativeSingleLineTmpText(IntPtr obj, IntPtr compClass, float availW, float prefW)
+        {
+            if (obj == IntPtr.Zero || compClass == IntPtr.Zero || availW <= 4f || prefW <= availW)
+            {
+                return;
+            }
+            try
+            {
+                // Disable wrapping so neither RtlLineWrapper nor TMP splits a 1-line button into overlapping rows.
+                IntPtr setWrapMode = FindMethodInHierarchy(compClass, "set_textWrappingMode", 1);
+                if (setWrapMode != IntPtr.Zero)
+                {
+                    IntPtr modeBuf = Marshal.AllocHGlobal(4);
+                    Marshal.WriteInt32(modeBuf, 0); // TextWrappingModes.NoWrap
+                    try
+                    {
+                        IntPtr e;
+                        InvokeMethod(setWrapMode, obj, new IntPtr[] { modeBuf }, out e);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(modeBuf);
+                    }
+                }
+                IntPtr setEw = FindMethodInHierarchy(compClass, "set_enableWordWrapping", 1);
+                if (setEw != IntPtr.Zero)
+                {
+                    IntPtr bBuf = Marshal.AllocHGlobal(1);
+                    Marshal.WriteByte(bBuf, 0);
+                    try
+                    {
+                        IntPtr e;
+                        InvokeMethod(setEw, obj, new IntPtr[] { bBuf }, out e);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(bBuf);
+                    }
+                }
+
+                float curFontSize = 0f;
+                TryInvokeNativeFloatGetter(obj, compClass, "get_fontSize", out curFontSize);
+                if (curFontSize > 10f)
+                {
+                    float minSize = (float)Math.Max(10.0, curFontSize * 0.45);
+                    float fittedSize = (float)Math.Max(minSize, curFontSize * (availW / prefW) * 0.96);
+
+                    IntPtr floatBuf = Marshal.AllocHGlobal(4);
+                    try
+                    {
+                        TryInvokeNativeFloatSetter(obj, compClass, "set_fontSizeMax", floatBuf, curFontSize);
+                        TryInvokeNativeFloatSetter(obj, compClass, "set_fontSizeMin", floatBuf, minSize);
+                        TryInvokeNativeFloatSetter(obj, compClass, "set_fontSize", floatBuf, fittedSize);
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(floatBuf);
+                    }
+
+                    IntPtr setAuto = FindMethodInHierarchy(compClass, "set_enableAutoSizing", 1);
+                    if (setAuto != IntPtr.Zero)
+                    {
+                        IntPtr bBuf = Marshal.AllocHGlobal(1);
+                        Marshal.WriteByte(bBuf, 1);
+                        try
+                        {
+                            IntPtr e;
+                            InvokeMethod(setAuto, obj, new IntPtr[] { bBuf }, out e);
+                        }
+                        finally
+                        {
+                            Marshal.FreeHGlobal(bBuf);
+                        }
+                    }
+                }
+
+                IntPtr forceMesh = FindMethodInHierarchy(compClass, "ForceMeshUpdate", 0);
+                if (forceMesh != IntPtr.Zero)
+                {
+                    IntPtr fmExc;
+                    InvokeMethod(forceMesh, obj, null, out fmExc);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static bool TryWrapNativeTmpText(IntPtr obj, IntPtr compClass, string text, out string wrapped)
         {
             wrapped = text;
@@ -11474,7 +13383,9 @@ namespace ArabicTranslatorRuntime
                 {
                     return false;
                 }
-                float availW = ReadFloatAt(UnboxNativeValue(rectBoxed), 8) - 2f;
+                IntPtr rectPtr = UnboxNativeValue(rectBoxed);
+                float availW = ReadFloatAt(rectPtr, 8) - 2f;
+                float availH = ReadFloatAt(rectPtr, 12);
 
                 IntPtr getMarginMethod = FindMethodInHierarchy(compClass, "get_margin", 0);
                 if (getMarginMethod != IntPtr.Zero)
@@ -11486,12 +13397,52 @@ namespace ArabicTranslatorRuntime
                         IntPtr mPtr = UnboxNativeValue(mBoxed);
                         availW -= ReadFloatAt(mPtr, 0);
                         availW -= ReadFloatAt(mPtr, 8);
+                        availH -= ReadFloatAt(mPtr, 4);
+                        availH -= ReadFloatAt(mPtr, 12);
                     }
                 }
 
-                if (availW <= 4f || availW >= 100000f)
+                if (availW <= 4f || availW >= 100000f || availH <= 4f)
                 {
                     return false;
+                }
+
+                if (HasNativeHorizontalPreferredFitter(obj, compClass))
+                {
+                    return false;
+                }
+
+                // Measure single-line preferred dimensions before deciding whether to wrap or auto-fit
+                bool hasExplicitBreak =
+                    text.IndexOf('\n') >= 0 ||
+                    text.IndexOf('\r') >= 0 ||
+                    text.IndexOf("<br", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    text.IndexOf("<page", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    text.IndexOf("<hpage", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!hasExplicitBreak)
+                {
+                    IntPtr origStrPtr = NewIl2CppString(text);
+                    if (origStrPtr != IntPtr.Zero)
+                    {
+                        IntPtr pvExc;
+                        IntPtr pvBoxed = InvokeMethod(getPrefMethod, obj, new IntPtr[] { origStrPtr }, out pvExc);
+                        if (pvExc == IntPtr.Zero && pvBoxed != IntPtr.Zero)
+                        {
+                            IntPtr pvPtr = UnboxNativeValue(pvBoxed);
+                            float prefW = ReadFloatAt(pvPtr, 0);
+                            float prefH = ReadFloatAt(pvPtr, 4);
+                            if (prefW <= availW)
+                            {
+                                return false;
+                            }
+                            if (prefH > 4f && availH < prefH * 1.80f)
+                            {
+                                FitNativeSingleLineTmpText(obj, compClass, availW, prefW);
+                                return false;
+                            }
+                        }
+                    }
                 }
 
                 long cacheKey = obj.ToInt64();
